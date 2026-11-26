@@ -1,7 +1,22 @@
 import { createAgentLoop } from '@crawler-agent/core/index.js'
-import { createSession, createToolExecutor, createToolRegistry } from '@crawler-agent/core/index.js'
-import { createContext, createEventDispatcher } from '@crawler-agent/runtime/index.js'
-import type { AgentRunResult, Provider, Session, ToolRegistry } from '@crawler-agent/core/index.js'
+import {
+  createSession,
+  createToolExecutor,
+  createToolRegistry,
+  toolRegistryToken,
+} from '@crawler-agent/core/index.js'
+import {
+  createContext,
+  createEventDispatcher,
+  installPlugins,
+} from '@crawler-agent/runtime/index.js'
+import type {
+  AgentEventMap,
+  AgentRunResult,
+  Provider,
+  Session,
+  ToolRegistry,
+} from '@crawler-agent/core/index.js'
 import type { EventDispatcher, Plugin } from '@crawler-agent/runtime/index.js'
 
 export interface MiniHarnessOptions {
@@ -12,13 +27,14 @@ export interface MiniHarnessOptions {
 }
 
 export interface MiniHarness {
-  readonly events: EventDispatcher
+  readonly events: EventDispatcher<AgentEventMap>
   readonly registry: ToolRegistry
   run(input: string): Promise<AgentRunResult>
+  dispose(): Promise<void>
 }
 
-export function createMiniHarness(options: MiniHarnessOptions): MiniHarness {
-  const events = createEventDispatcher()
+export async function createMiniHarness(options: MiniHarnessOptions): Promise<MiniHarness> {
+  const events = createEventDispatcher<AgentEventMap>()
   const context = createContext(events)
   const registry = createToolRegistry()
   const executor = createToolExecutor(registry)
@@ -30,17 +46,18 @@ export function createMiniHarness(options: MiniHarnessOptions): MiniHarness {
     systemPrompt: options.systemPrompt ?? 'You are a helpful agent.',
   })
 
-  context.set('toolRegistry', registry)
-  for (const plugin of options.plugins ?? []) {
-    context.use(plugin)
-  }
+  context.set(toolRegistryToken, registry)
+  await installPlugins(context, options.plugins ?? [])
 
   return {
     events,
     registry,
-    run(input) {
+    async run(input) {
       const session: Session = createSession(`tui-${Date.now()}`)
       return loop.run(session, input, { maxSteps: options.maxSteps ?? 4 })
+    },
+    dispose() {
+      return context.dispose()
     },
   }
 }

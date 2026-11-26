@@ -1,9 +1,9 @@
 import type { AssistantMessage } from '../session/index.js'
 import type { Provider } from '../llm.js'
 import type { ToolCall, ToolExecutor, ToolRegistry } from '../tools/index.js'
-import type { EventDispatcher } from '@crawler-agent/runtime/index.js'
+import type { AgentEventDispatcher } from '../events.js'
 import type { RunRecord, Session } from '../session/index.js'
-import type { AgentStatus } from '../session/index.js'
+import type { AgentStatus } from '../session/types.js'
 
 export interface AgentRunOptions {
   readonly maxSteps?: number
@@ -22,7 +22,7 @@ export interface AgentLoopDependencies {
   readonly provider: Provider
   readonly registry: ToolRegistry
   readonly executor: ToolExecutor
-  readonly events: EventDispatcher
+  readonly events: AgentEventDispatcher
   readonly systemPrompt?: string
 }
 
@@ -80,7 +80,11 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             })
             await dependencies.events.emit(
               execution.result.isError ? 'tool.failed' : 'tool.completed',
-              { sessionId: session.id, name: call.name, durationMs: execution.durationMs },
+              {
+                sessionId: session.id,
+                name: call.name,
+                durationMs: execution.durationMs,
+              },
             )
           }
         }

@@ -1,13 +1,13 @@
 import { definePlugin } from '@crawler-agent/runtime/index.js'
-import { createToolRegistry } from '@crawler-agent/core/index.js'
+import { createToolRegistry, toolRegistryToken } from '@crawler-agent/core/index.js'
 import { createWebSearchTool } from './tool.js'
-import type { Context, Plugin } from '@crawler-agent/runtime/index.js'
+import type { Context, Plugin, ServiceToken } from '@crawler-agent/runtime/index.js'
 import type { ToolRegistry } from '@crawler-agent/core/index.js'
 import type { WebSearchClient } from './types.js'
 
 export interface WebSearchPresetOptions {
   readonly client: WebSearchClient
-  readonly registryKey?: string
+  readonly registryToken?: ServiceToken<ToolRegistry>
 }
 
 export interface PresetDescriptor<TOptions> {
@@ -21,12 +21,11 @@ export interface RegistryServices {
 }
 
 export function webSearchPreset(options: WebSearchPresetOptions): Plugin {
+  const registryToken = options.registryToken ?? toolRegistryToken
   return definePlugin('websearch', (context) => {
-    const registry = context.has('toolRegistry')
-      ? context.require<ToolRegistry>('toolRegistry')
-      : createToolRegistry()
-    if (!context.has('toolRegistry')) {
-      context.set('toolRegistry', registry)
+    const registry = context.get(registryToken) ?? createToolRegistry()
+    if (!context.has(registryToken)) {
+      context.set(registryToken, registry)
     }
     registry.register(createWebSearchTool(options.client))
   })
@@ -40,8 +39,8 @@ export function createPresetDescriptor<TOptions>(descriptor: {
   return descriptor
 }
 
-export function installPreset(context: Context, plugin: Plugin): void {
-  context.use(plugin)
+export async function installPreset(context: Context, plugin: Plugin): Promise<void> {
+  await context.use(plugin)
 }
 
 export const webSearchPresetDescriptor = createPresetDescriptor<WebSearchPresetOptions>({

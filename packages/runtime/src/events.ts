@@ -1,17 +1,20 @@
 export type EventHandler<T> = (event: T) => void | Promise<void>
+export type EventMap = { readonly [type: string]: unknown }
 
-export interface EventDispatcher {
-  on<T>(type: string, handler: EventHandler<T>): () => void
-  once<T>(type: string, handler: EventHandler<T>): () => void
-  emit<T>(type: string, event: T): Promise<void>
-  listenerCount(type?: string): number
+export interface EventDispatcher<TEvents extends EventMap = EventMap> {
+  on<K extends keyof TEvents & string>(type: K, handler: EventHandler<TEvents[K]>): () => void
+  once<K extends keyof TEvents & string>(type: K, handler: EventHandler<TEvents[K]>): () => void
+  emit<K extends keyof TEvents & string>(type: K, event: TEvents[K]): Promise<void>
+  listenerCount(type?: keyof TEvents & string): number
 }
 
-export function createEventDispatcher(): EventDispatcher {
+export function createEventDispatcher<
+  TEvents extends EventMap = EventMap,
+>(): EventDispatcher<TEvents> {
   const handlers = new Map<string, Set<EventHandler<unknown>>>()
 
-  const dispatcher: EventDispatcher = {
-    on<T>(type: string, handler: EventHandler<T>) {
+  const dispatcher: EventDispatcher<TEvents> = {
+    on<K extends keyof TEvents & string>(type: K, handler: EventHandler<TEvents[K]>) {
       const set = handlers.get(type) ?? new Set()
       set.add(handler as EventHandler<unknown>)
       handlers.set(type, set)
@@ -22,17 +25,17 @@ export function createEventDispatcher(): EventDispatcher {
         }
       }
     },
-    once<T>(type: string, handler: EventHandler<T>) {
-      const wrapped: EventHandler<T> = async (event) => {
+    once<K extends keyof TEvents & string>(type: K, handler: EventHandler<TEvents[K]>) {
+      const wrapped: EventHandler<TEvents[K]> = async (event) => {
         unsubscribe()
         await handler(event)
       }
       const unsubscribe = dispatcher.on(type, wrapped)
       return unsubscribe
     },
-    async emit(type, event) {
+    async emit<K extends keyof TEvents & string>(type: K, event: TEvents[K]) {
       for (const handler of [...(handlers.get(type) ?? [])]) {
-        await handler(event)
+        await handler(event as never)
       }
     },
     listenerCount(type) {

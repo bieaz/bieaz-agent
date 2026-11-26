@@ -101,9 +101,10 @@ docs/                    架构分析与阶段路线
 
 ```ts
 import { definePlugin } from '@crawler-agent/runtime/index.js'
+import { toolRegistryToken } from '@crawler-agent/core/index.js'
 
 const myPreset = definePlugin('my-tool', (context) => {
-  const registry = context.require<ToolRegistry>('toolRegistry')
+  const registry = context.require(toolRegistryToken)
   registry.register(myToolDefinition)
 })
 ```

@@ -1,11 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DuckDuckGoClient, webSearchPreset } from '@crawler-agent/tools-websearch/index.js'
 import { createMockProvider } from '@crawler-agent/llm/index.js'
 import { createMiniHarness } from '../src/index.js'
 
 describe('mini harness', () => {
   it('installs plugins through the runtime context and completes the mock tool loop', async () => {
-    const harness = createMiniHarness({
+    const harness = await createMiniHarness({
       provider: createMockProvider({
         toolCall: { id: '1', name: 'websearch', arguments: { query: 'test' } },
         finalAnswer: ({ toolResults }) => `done: ${toolResults[0]}`,
@@ -28,31 +28,27 @@ describe('mini harness', () => {
     const result = await harness.run('search')
     expect(result.status).toBe('completed')
     expect(result.answer).toContain('done:')
+    await harness.dispose()
   })
 
-  it('registers the harness-owned tool registry exactly once', () => {
-    const harness = createMiniHarness({
+  it('disposes the runtime context', async () => {
+    const dispose = vi.fn()
+    const harness = await createMiniHarness({
       provider: createMockProvider({
         toolCall: { id: '1', name: 'noop', arguments: {} },
         finalAnswer: () => 'done',
       }),
+      plugins: [
+        {
+          name: 'custom',
+          async install() {
+            // No service required for this test.
+          },
+          dispose,
+        },
+      ],
     })
-    expect(harness.registry).toBeDefined()
-    expect(() =>
-      harness.registry.register({
-        name: 'websearch',
-        description: '',
-        parameters: { type: 'object' },
-        execute: () => ({ content: '' }),
-      }),
-    ).not.toThrow()
-    expect(() =>
-      harness.registry.register({
-        name: 'websearch',
-        description: '',
-        parameters: { type: 'object' },
-        execute: () => ({ content: '' }),
-      }),
-    ).toThrowError('tool already registered: websearch')
+    await harness.dispose()
+    expect(dispose).toHaveBeenCalledTimes(1)
   })
 })

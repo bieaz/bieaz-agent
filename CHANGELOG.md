@@ -7,32 +7,38 @@
 
 ### Added
 
-- Runtime：最小 `Context` / `Plugin` / `EventDispatcher`。
-- Core：内存 Session、结构化 Message、Tool Registry / Executor、单 Agent Agent Loop。
-- LLM：MockProvider 和 DeepSeekProvider。
-- Tools：WebSearch preset，支持 DuckDuckGo 与 Tavily 客户端。
-- Tools：独立 Echo preset，作为最小插件开发规范示例。
-- App：最小 readline TUI，满足教师要求的 WebSearch 回复闭环。
-- 文档：DSH 分析、架构说明、长期开发约束、阶段进度记录。
+- Runtime：类型化 `ServiceToken<T>` / `createServiceToken<T>()`。
+- Runtime：插件 `dependencies` 声明、`installPlugins()` 确定性排序和循环依赖检测。
+- Runtime：插件异步安装、`dispose` 生命周期、`Context.onDispose()`。
+- Runtime：类型化 `EventDispatcher<TEvents>`。
+- Core：`AgentEventMap` 事件契约和 `toolRegistryToken` 标准服务 token。
+- Harness：`MiniHarness.dispose()`。
+- 文档：`docs/progress/0002-mini-runtime-hardening.md`。
 
 ### Changed
 
-- Workspace 脚本改为跨 package 构建和类型检查。
-- Harness 使用真实 Runtime Context 安装插件。
-- `MiniHarnessOptions` 使用通用 `plugins` 数组，不再直接耦合 WebSearch。
-- 测试与文档同步更新。
+- `Context.use()`、`Context.dispose()`、`createMiniHarness()` 和 `installPreset()` 改为异步。
+- 插件安装失败会回滚该插件注册的服务和清理回调。
+- Echo 与 WebSearch preset 改用类型化 `toolRegistryToken`。
+- TUI 与 Demo 应用适配异步 Harness 创建。
+- Runtime 测试从 14 个项目级测试扩展到 20 个，覆盖生命周期、回滚、依赖和事件契约。
+
+### Fixed
+
+- `Context.dispose()` 现在真正执行插件清理，并按安装逆序释放。
+- Agent 与 TUI 事件 payload 不再依赖调用处手动断言类型。
 
 ### Known Limitations
 
-- TUI 是教师要求的最低实现，不是后续 UI 方向的完成形态；当前冻结，不继续增强。
+- 字符串服务键暂时保留以降低迁移成本，后续可移除。
+- 插件不支持热卸载和动态发现，这是有意保持的最小边界。
+- TUI 仍为教师要求的最低实现，继续冻结。
 - WebSearch 是工具接入示例，不是完整爬虫能力。
-- DuckDuckGo 在部分网络环境下不可达时，错误作为 Tool Result 返回。
 - Session 仍为内存实现，尚无持久化适配器。
 - 尚未实现完整爬虫工具集和爬虫 Agent 策略。
 
 ### Development Direction
 
 - 教师要求仅作为最低实现基线。
-- 后续优先扩展可插拔能力，而不是扩大 TUI 或内置业务逻辑。
 - 新能力通过独立 workspace 和 Preset Plugin 接入。
-- 阶段临近收官时再更新对应阶段说明文件，避免用文档提前承诺未完成能力。
+- 后续优先补 Agent 失败路径、Session 历史真源和工具参数校验。

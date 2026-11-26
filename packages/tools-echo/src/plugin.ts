@@ -1,14 +1,16 @@
 import { definePlugin } from '@crawler-agent/runtime/index.js'
+import type { Plugin, ServiceToken } from '@crawler-agent/runtime/index.js'
+import { toolRegistryToken } from '@crawler-agent/core/index.js'
 import type { ToolRegistry } from '@crawler-agent/core/index.js'
 
 export interface EchoPluginOptions {
-  readonly registryKey?: string
+  readonly registryToken?: ServiceToken<ToolRegistry>
 }
 
-export function echoPreset(options: EchoPluginOptions = {}): ReturnType<typeof definePlugin> {
-  const registryKey = options.registryKey ?? 'toolRegistry'
+export function echoPreset(options: EchoPluginOptions = {}): Plugin {
+  const registryToken = options.registryToken ?? toolRegistryToken
   return definePlugin('echo', (context) => {
-    const registry = context.require<ToolRegistry>(registryKey)
+    const registry = context.require(registryToken)
     registry.register({
       name: 'echo',
       description: 'Echo the provided message. This is the canonical minimal tool preset example.',

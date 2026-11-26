@@ -1,57 +1,134 @@
 import type { Plugin } from './plugin.js'
-import type { EventDispatcher } from './events.js'
+import type { EventDispatcher, EventMap } from './events.js'
+import type { ServiceToken } from './token.js'
 
 export interface Context {
-  readonly events: EventDispatcher
-  set<T>(key: string, value: T): void
+  readonly events: EventDispatcher<EventMap>
+  set<T>(token: ServiceToken<T>, value: T): void
+  set(key: string, value: unknown): void
+  get<T>(token: ServiceToken<T>): T | undefined
   get<T>(key: string): T | undefined
+  require<T>(token: ServiceToken<T>): T
   require<T>(key: string): T
-  has(key: string): boolean
-  use(plugin: Plugin): void
-  dispose(): void
+  has(key: string | ServiceToken<unknown>): boolean
+  onDispose(callback: () => void | Promise<void>): void
+  use(plugin: Plugin): Promise<void>
+  isInstalled(name: string): boolean
+  dispose(): Promise<void>
 }
 
-export function createContext(events: EventDispatcher): Context {
+interface PluginRecord {
+  readonly plugin: Plugin
+  readonly services: Set<string>
+  readonly disposables: Array<() => void | Promise<void>>
+}
+
+export function createContext(events: EventDispatcher<EventMap>): Context {
   const services = new Map<string, unknown>()
-  const disposables: Array<() => void> = []
+  const pluginRecords: PluginRecord[] = []
   const installed = new Set<string>()
+  let installing: PluginRecord | undefined
+  let disposed = false
+
+  const keyOf = (key: string | ServiceToken<unknown>): string =>
+    typeof key === 'string' ? key : key.key
 
   const context: Context = {
     events,
-    set(key, value) {
-      if (services.has(key)) {
-        throw new Error(`service already registered: ${key}`)
+    set<T>(key: string | ServiceToken<T>, value: T): void {
+      if (disposed) {
+        throw new Error('context is disposed')
       }
-      services.set(key, value)
+      const serviceKey = keyOf(key)
+      if (services.has(serviceKey)) {
+        throw new Error(`service already registered: ${serviceKey}`)
+      }
+      services.set(serviceKey, value)
+      if (installing) {
+        installing.services.add(serviceKey)
+      }
     },
-    get<T>(key: string) {
-      return services.get(key) as T | undefined
+    get(key) {
+      return services.get(keyOf(key)) as never
     },
-    require<T>(key: string) {
-      const value = services.get(key)
+    require(key) {
+      const value = services.get(keyOf(key))
       if (value === undefined) {
-        throw new Error(`service not found: ${key}`)
+        throw new Error(`service not found: ${keyOf(key)}`)
       }
-      return value as T
+      return value as never
     },
     has(key) {
-      return services.has(key)
+      return services.has(keyOf(key))
     },
-    use(plugin) {
+    onDispose(callback) {
+      if (disposed) {
+        throw new Error('context is disposed')
+      }
+      if (!installing) {
+        throw new Error('onDispose may only be called while a plugin is installing')
+      }
+      installing.disposables.push(callback)
+    },
+    async use(plugin) {
+      if (disposed) {
+        throw new Error('context is disposed')
+      }
       if (installed.has(plugin.name)) {
         throw new Error(`plugin already installed: ${plugin.name}`)
       }
-      plugin.install(context)
-      installed.add(plugin.name)
-    },
-    dispose() {
-      for (const dispose of [...disposables].reverse()) {
-        dispose()
+
+      const record: PluginRecord = { plugin, services: new Set(), disposables: [] }
+      installing = record
+      try {
+        await plugin.install(context)
+        installed.add(plugin.name)
+        pluginRecords.push(record)
+      } catch (error) {
+        await rollback(record)
+        throw error
+      } finally {
+        installing = undefined
       }
-      disposables.length = 0
+    },
+    isInstalled(name) {
+      return installed.has(name)
+    },
+    async dispose() {
+      if (disposed) {
+        return
+      }
+      disposed = true
+
+      for (const record of [...pluginRecords].reverse()) {
+        await runPluginDispose(record)
+      }
+
+      pluginRecords.length = 0
       services.clear()
       installed.clear()
     },
+  }
+
+  async function rollback(record: PluginRecord): Promise<void> {
+    for (const dispose of [...record.disposables].reverse()) {
+      await dispose()
+    }
+    if (record.plugin.dispose) {
+      await record.plugin.dispose(context)
+    }
+    for (const serviceKey of record.services) {
+      services.delete(serviceKey)
+    }
+  }
+
+  async function runPluginDispose(record: PluginRecord): Promise<void> {
+    if (record.plugin.dispose) {
+      await record.plugin.dispose(context)
+    }
+    for (const dispose of [...record.disposables].reverse()) {
+      await dispose()
+    }
   }
 
   return context

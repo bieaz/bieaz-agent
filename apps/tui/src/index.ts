@@ -38,7 +38,7 @@ function createSearchClient(): WebSearchClient {
 
 async function main(): Promise<void> {
   const provider = await createProvider()
-  const harness = createMiniHarness({
+  const harness = await createMiniHarness({
     provider,
     plugins: [webSearchPreset({ client: createSearchClient() })],
   })

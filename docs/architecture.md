@@ -52,17 +52,20 @@ Runtime 提供最小插件接口：
 ```ts
 interface Plugin {
   readonly name: string
-  install(context: Context): void
+  readonly dependencies?: readonly string[]
+  install(context: Context): void | Promise<void>
+  dispose?(context: Context): void | Promise<void>
 }
 ```
 
 Harness 现在使用真实 Runtime Context：
 
 ```text
-createEventDispatcher()
+createEventDispatcher<AgentEventMap>()
   -> createContext(events)
-  -> context.set('toolRegistry', registry)
-  -> context.use(plugin)
+  -> context.set(toolRegistryToken, registry)
+  -> await installPlugins(context, plugins)
+  -> await context.dispose()
 ```
 
 插件不得绕过 Context 直接修改 Harness 私有状态。当前标准服务键为：
@@ -75,10 +78,11 @@ toolRegistry -> ToolRegistry
 
 `packages/tools-echo` 是最小、无外部依赖的插件开发规范示例。它展示：
 
-1. 通过 `context.require<ToolRegistry>("toolRegistry")` 获取标准服务；
+1. 通过 `context.require(toolRegistryToken)` 获取类型化标准服务；
 2. 定义一个无外部副作用的 `ToolDefinition`；
-3. 通过 Runtime Context 安装并注册；
-4. 覆盖成功路径和输入失败路径。
+3. 通过异步 Runtime Context 安装并注册；
+4. 覆盖成功路径和输入失败路径；
+5. 支持作为后续带 dispose 插件的参考模板。
 
 后续新增插件包可以以它为最小模板。
 
@@ -98,15 +102,15 @@ toolRegistry -> ToolRegistry
 
 ## 6. 阶段对应关系
 
-| 阶段                | 当前状态   | 对应实现                                                                     |
-| ------------------- | ---------- | ---------------------------------------------------------------------------- |
-| 0 源码调研与环境    | 完成       | `docs/dsh-analysis.md`、workspace、TS/ESM/Vitest 链路                        |
-| 1 Mini Runtime      | 最小版完成 | `packages/runtime`：Context、Plugin、EventDispatcher                         |
-| 2 Session / Message | 最小版完成 | `packages/core/src/session`：内存 Session 和结构化消息                       |
-| 3 Tools             | 最小版完成 | `packages/core/src/tools`、`packages/tools-echo`、`packages/tools-websearch` |
-| 4 LLM Adapter       | 最小版完成 | `packages/llm`：MockProvider、DeepSeekProvider                               |
-| 5 Agent Loop        | 最小版完成 | `packages/core/src/agent`：单 Agent、串行工具、`maxSteps`、事件              |
-| 6 整理与发布        | 部分完成   | README、开发日志、统一命令；仍缺 CHANGELOG 和更完整架构文档                  |
+| 阶段                | 当前状态   | 对应实现                                                                             |
+| ------------------- | ---------- | ------------------------------------------------------------------------------------ |
+| 0 源码调研与环境    | 完成       | `docs/dsh-analysis.md`、workspace、TS/ESM/Vitest 链路                                |
+| 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序               |
+| 2 Session / Message | 最小版完成 | `packages/core/src/session`：内存 Session 和结构化消息                               |
+| 3 Tools             | 最小版完成 | `packages/core/src/tools`、`packages/tools-echo`、`packages/tools-websearch`         |
+| 4 LLM Adapter       | 最小版完成 | `packages/llm`：MockProvider、DeepSeekProvider                                       |
+| 5 Agent Loop        | 最小版完成 | `packages/core/src/agent`：单 Agent、串行工具、`maxSteps`、事件                      |
+| 6 整理与发布        | 部分完成   | README、CHANGELOG、架构文档和统一命令已具备；仍缺 CI、发布检查清单和干净环境复现记录 |
 
 ### 与阶段文档的差异
 

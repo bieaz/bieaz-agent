@@ -12,7 +12,7 @@ const provider = createMockProvider({
     `Tool result: ${toolResults[0] ?? 'none'}`,
 })
 
-const harness = createMiniHarness({
+const harness = await createMiniHarness({
   provider,
   plugins: [webSearchPreset({ client: new DuckDuckGoClient() })],
 })

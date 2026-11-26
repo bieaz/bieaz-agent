@@ -1,4 +1,6 @@
 export * from './session/index.js'
 export * from './tools/index.js'
 export * from './agent/index.js'
+export { toolRegistryToken } from './tokens.js'
+export type { AgentEventDispatcher, AgentEventMap } from './events.js'
 export type { LlmRequest, LlmResponse, Provider } from './llm.js'

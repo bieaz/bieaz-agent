@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createAgentLoop } from '../src/index.js'
 import { createSession, createToolExecutor, createToolRegistry } from '../src/index.js'
+import type { AgentEventMap } from '../src/index.js'
 import { createEventDispatcher } from '@crawler-agent/runtime/index.js'
 import type { Provider, ToolDefinition } from '../src/index.js'
 
@@ -33,7 +34,7 @@ describe('agent loop', () => {
   it('runs a tool call and returns a final answer', async () => {
     const registry = createToolRegistry()
     registry.register(echoTool)
-    const events = createEventDispatcher()
+    const events = createEventDispatcher<AgentEventMap>()
     const loop = createAgentLoop({
       provider: providerScript(),
       registry,
@@ -54,7 +55,7 @@ describe('agent loop', () => {
 
   it('returns a structured error for unknown tools without throwing', async () => {
     const registry = createToolRegistry()
-    const events = createEventDispatcher()
+    const events = createEventDispatcher<AgentEventMap>()
     let step = 0
     const provider: Provider = {
       async request() {
@@ -82,7 +83,7 @@ describe('agent loop', () => {
   it('stops at max steps', async () => {
     const registry = createToolRegistry()
     registry.register(echoTool)
-    const events = createEventDispatcher()
+    const events = createEventDispatcher<AgentEventMap>()
     const provider: Provider = {
       async request() {
         return {
