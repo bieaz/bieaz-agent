@@ -1,2 +1,17 @@
-# 依赖目录
+# Dependencies
 node_modules/
+
+# Build and test output
+dist/
+coverage/
+*.tsbuildinfo
+
+# Local configuration and runtime data
+.env
+.env.*
+!.env.example
+*.log
+
+# Editor and OS files
+.DS_Store
+.idea/

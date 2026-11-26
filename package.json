@@ -1,18 +1,33 @@
 {
-  "name": "bieaz-agent",
-  "version": "1.0.0",
-  "description": "",
-  "main": "index.js",
+  "name": "crawler-agent",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "A small, testable agent harness for crawler-oriented tasks.",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
   "scripts": {
-  "dev": "tsx src/test-fetch.ts",
-  "build": "tsc",
-  "start": "node dist/index.js"
+    "dev": "npm run build -w @crawler-agent/shared -w @crawler-agent/runtime -w @crawler-agent/core -w @crawler-agent/llm -w @crawler-agent/tools-websearch -w @crawler-agent/tui-core && npm run dev --workspace @crawler-agent/tui",
+    "start": "node apps/tui/dist/index.js",
+    "build": "npm run build --workspaces --if-present",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "check": "npm run format:check && npm run typecheck && npm run test && npm run build"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
+  "engines": {
+    "node": ">=22"
+  },
   "devDependencies": {
+    "@types/node": "^22.0.0",
+    "prettier": "^3.6.2",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "vite": "^6.4.6",
+    "vitest": "^5.1.0"
   }
 }

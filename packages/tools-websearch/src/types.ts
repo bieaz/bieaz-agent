@@ -1,0 +1,20 @@
+export interface WebSearchInput {
+  readonly query: string
+  readonly maxResults?: number
+}
+
+export interface WebSearchResultItem {
+  readonly title: string
+  readonly url: string
+  readonly snippet?: string
+}
+
+export interface WebSearchOutput {
+  readonly provider: string
+  readonly query: string
+  readonly results: WebSearchResultItem[]
+}
+
+export interface WebSearchClient {
+  search(input: WebSearchInput): Promise<WebSearchOutput>
+}

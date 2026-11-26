@@ -1,0 +1,23 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": "src",
+    "outDir": "dist",
+    "tsBuildInfoFile": "dist/.tsbuildinfo",
+    "types": ["node"],
+    "paths": {
+      "@crawler-agent/llm": ["../../packages/llm/dist/index.d.ts"],
+      "@crawler-agent/llm/index.js": ["../../packages/llm/dist/index.d.ts"],
+      "@crawler-agent/tools-websearch": ["../../packages/tools-websearch/dist/index.d.ts"],
+      "@crawler-agent/tools-websearch/index.js": ["../../packages/tools-websearch/dist/index.d.ts"],
+      "@crawler-agent/tui-core": ["../../packages/tui-core/dist/index.d.ts"],
+      "@crawler-agent/tui-core/index.js": ["../../packages/tui-core/dist/index.d.ts"]
+    }
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../../packages/llm" },
+    { "path": "../../packages/tools-websearch" },
+    { "path": "../../packages/tui-core" }
+  ]
+}
