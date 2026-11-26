@@ -1,5 +1,9 @@
 import { createInterface } from 'node:readline/promises'
-import { DuckDuckGoClient, TavilyClient } from '@crawler-agent/tools-websearch/index.js'
+import {
+  DuckDuckGoClient,
+  TavilyClient,
+  webSearchPreset,
+} from '@crawler-agent/tools-websearch/index.js'
 import { createMiniHarness } from '@crawler-agent/tui-core/index.js'
 import { DeepSeekProvider, createMockProvider } from '@crawler-agent/llm/index.js'
 import type { WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
@@ -34,7 +38,10 @@ function createSearchClient(): WebSearchClient {
 
 async function main(): Promise<void> {
   const provider = await createProvider()
-  const harness = createMiniHarness({ provider, webSearch: createSearchClient() })
+  const harness = createMiniHarness({
+    provider,
+    plugins: [webSearchPreset({ client: createSearchClient() })],
+  })
   harness.events.on('tool.called', (event) => {
     console.log(`tool called: ${(event as { name?: string }).name ?? 'unknown'}`)
   })

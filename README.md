@@ -1,16 +1,18 @@
 # Crawler Agent
 
-一个面向学习、测试和后续爬虫任务的小型 Agent Harness。当前里程碑已经实现
-**Mini Harness Core 的最小可运行版本**：插件化 Runtime、Session、Tools、Agent Loop、
-DeepSeek / Mock Provider、WebSearch Tool 和基础 TUI。
+一个面向学习、测试和后续爬虫任务的小型 Agent Harness。当前已达到教师要求的
+**最低实现基线**：插件化 Runtime、Session、Tools、Agent Loop、DeepSeek / Mock Provider、
+WebSearch Tool 和基础 TUI。后续方向是以可插拔能力扩展出完整爬虫 Agent，而不是把功能内置进 Core。
 
 ## 当前状态
+
+> 教师要求是最低基线。后续开发优先扩展可插拔能力和工具边界，不继续增强 TUI。
 
 - Runtime 提供 Context / Plugin / EventDispatcher。
 - Core 提供 Session、Tool Registry / Executor 和 Agent Loop。
 - LLM 适配器支持 MockProvider 和 DeepSeekProvider。
 - WebSearch 预设支持 DuckDuckGo（默认，无 Key）和 Tavily（可选）。
-- TUI 使用 Node.js 内置 readline，可以启动一次 websearch 工具闭环。
+- TUI 使用 Node.js 内置 readline，可以启动一次 websearch 工具闭环；它仅满足教师要求，后续冻结，不在功能完善前继续扩展。
 - Preset 插件采用 DSH 的“预设组装能力，而不是在应用里手写装配”思想，但保留为轻量插件。
 
 ## 环境要求
@@ -70,6 +72,12 @@ npm run build
 npm run check
 ```
 
+## 阶段状态
+
+- 阶段 0–5：最小实现已落地，但不是完整产品形态。
+- 阶段 6：工程整理进行中，新增 `CHANGELOG.md` 和架构文档。
+- `docs/stages/*` 是阶段路线和验收参考，不提前改写为完成状态；真实进度以 `docs/progress/` 和 `CHANGELOG.md` 为准。
+
 ## 目录
 
 ```text
@@ -81,6 +89,7 @@ packages/
   core/                  Session、Tools、Agent Loop
   llm/                   Mock 与 DeepSeek Provider
   tools-websearch/       WebSearch 工具与预设插件
+  tools-echo/            最小 Echo 插件，作为后续插件开发规范示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出
 docs/                    架构分析与阶段路线

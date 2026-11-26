@@ -81,3 +81,47 @@ npm run build
 
 当前测试覆盖 Runtime 装配、Agent Loop 正常与失败路径、Mock/DeepSeek 协议、WebSearch 客户端与
 工具校验，以及 TUI Harness 的 WebSearch preset 装配。
+
+## 2026-11-26：Harness Context 重构
+
+### 目的
+
+修正 TUI Harness 手工拼装 Context 的偏差，并把具体 WebSearch 能力从 Harness 选项中解耦。
+
+### 变更
+
+- `createMiniHarness()` 使用 `createContext(events)`。
+- Harness 拥有 `toolRegistry` 并通过 Context 注册该服务。
+- `MiniHarnessOptions.webSearch` 改为 `plugins?: readonly Plugin[]`。
+- TUI 和 Demo 显式安装 `webSearchPreset()`。
+- 新增 `docs/architecture.md` 说明当前架构与阶段文档对应关系。
+- 新增 `docs/development-constraints.md` 记录跨会话阶段性开发约束。
+- 新增 `docs/progress/2026-11-26-harness-context-refactor.md` 阶段记录。
+
+### 验证
+
+`npm run check` 通过。未执行 Git 提交。
+
+## 2026-11-26：文档收尾与最小 Echo 插件
+
+### 目的
+
+把教师要求定位为最低实现基线，避免文档把 TUI 或 WebSearch 描述成未来完成形态；同时用一个最小
+独立插件固定后续工具插件的开发规范。
+
+### 变更
+
+- 新增 `CHANGELOG.md`。
+- 新增 `packages/tools-echo/`，提供 `echoPreset()` 和最小 `echo` 工具。
+- 更新 README、架构文档和长期开发约束。
+- 新增本阶段进度记录 `docs/progress/2026-11-26-documentation-and-echo-plugin.md`。
+
+### 方向调整
+
+- TUI 保持教师要求的最低实现，冻结，不再增强。
+- 教师要求只是最低基线，后续可以扩展功能，但必须保持插件化边界。
+- `docs/stages/*.md` 不提前改写为完成状态；真实进度记录在 `docs/progress/` 和 `CHANGELOG.md`。
+
+### 验证
+
+`npm run check` 通过。未执行 Git 提交。

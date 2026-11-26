@@ -1,4 +1,4 @@
-import { DuckDuckGoClient } from '@crawler-agent/tools-websearch/index.js'
+import { DuckDuckGoClient, webSearchPreset } from '@crawler-agent/tools-websearch/index.js'
 import { createMiniHarness } from '@crawler-agent/tui-core/index.js'
 import { createMockProvider } from '@crawler-agent/llm/index.js'
 
@@ -12,7 +12,10 @@ const provider = createMockProvider({
     `Tool result: ${toolResults[0] ?? 'none'}`,
 })
 
-const harness = createMiniHarness({ provider, webSearch: new DuckDuckGoClient() })
+const harness = createMiniHarness({
+  provider,
+  plugins: [webSearchPreset({ client: new DuckDuckGoClient() })],
+})
 const result = await harness.run('Search for Node.js crawler tutorials')
 console.log(result.answer)
 console.log(`status: ${result.status}`)

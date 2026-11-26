@@ -1,0 +1,143 @@
+# 架构与阶段对应关系
+
+> 本文档记录当前实现的真实架构，并说明它与 `docs/stages/` 各阶段文档的对应关系。
+> 后续会话开发前应先阅读本文件和 `docs/development-constraints.md`。
+
+## 1. 当前分层
+
+```text
+apps/
+  demo/       无交互验证入口
+  tui/        终端交互入口
+
+packages/
+  runtime/    Context、Plugin、EventDispatcher
+  core/       Session、Message、Tools、Agent Loop、统一 LLM 类型
+  llm/        MockProvider、DeepSeekProvider
+  tools-websearch/  WebSearch 工具、搜索客户端、Preset Plugin
+  tools-echo/       最小 Echo Preset Plugin，作为插件开发规范示例
+  tui-core/   Harness 组装层
+  shared/     面向应用的公共再导出层
+```
+
+依赖方向：
+
+```text
+apps/* -> tui-core -> core / runtime / llm / tools-websearch
+tools-websearch -> core / runtime
+tools-echo -> core / runtime
+llm -> core
+core -> runtime
+```
+
+不允许反向依赖。具体应用或业务工具不得修改 Core 内部循环。
+
+## 2. 核心流程
+
+```text
+用户输入
+  -> createMiniHarness() 创建一次 Session
+  -> AgentLoop 调用 Provider
+  -> Provider 返回 Tool Calls 或 Final Answer
+  -> ToolExecutor 通过 ToolRegistry 执行工具
+  -> Tool Result 追加到 Session
+  -> Provider 继续请求
+  -> Final Answer / max-steps-reached / failed
+```
+
+## 3. 插件机制
+
+Runtime 提供最小插件接口：
+
+```ts
+interface Plugin {
+  readonly name: string
+  install(context: Context): void
+}
+```
+
+Harness 现在使用真实 Runtime Context：
+
+```text
+createEventDispatcher()
+  -> createContext(events)
+  -> context.set('toolRegistry', registry)
+  -> context.use(plugin)
+```
+
+插件不得绕过 Context 直接修改 Harness 私有状态。当前标准服务键为：
+
+```text
+toolRegistry -> ToolRegistry
+```
+
+## 4. Echo preset
+
+`packages/tools-echo` 是最小、无外部依赖的插件开发规范示例。它展示：
+
+1. 通过 `context.require<ToolRegistry>("toolRegistry")` 获取标准服务；
+2. 定义一个无外部副作用的 `ToolDefinition`；
+3. 通过 Runtime Context 安装并注册；
+4. 覆盖成功路径和输入失败路径。
+
+后续新增插件包可以以它为最小模板。
+
+## 5. WebSearch preset
+
+`packages/tools-websearch` 是第一个 preset 包。它负责：
+
+1. 接收 `WebSearchClient`；
+2. 创建 `websearch` `ToolDefinition`；
+3. 向 Context 中的 `toolRegistry` 注册工具。
+
+应用层负责选择具体客户端：
+
+- 有 `TAVILY_API_KEY` 时使用 `TavilyClient`；
+- 否则使用 `DuckDuckGoClient`；
+- 无真实网络时不影响 Harness 闭环，错误会作为 Tool Result 返回。
+
+## 6. 阶段对应关系
+
+| 阶段                | 当前状态   | 对应实现                                                                     |
+| ------------------- | ---------- | ---------------------------------------------------------------------------- |
+| 0 源码调研与环境    | 完成       | `docs/dsh-analysis.md`、workspace、TS/ESM/Vitest 链路                        |
+| 1 Mini Runtime      | 最小版完成 | `packages/runtime`：Context、Plugin、EventDispatcher                         |
+| 2 Session / Message | 最小版完成 | `packages/core/src/session`：内存 Session 和结构化消息                       |
+| 3 Tools             | 最小版完成 | `packages/core/src/tools`、`packages/tools-echo`、`packages/tools-websearch` |
+| 4 LLM Adapter       | 最小版完成 | `packages/llm`：MockProvider、DeepSeekProvider                               |
+| 5 Agent Loop        | 最小版完成 | `packages/core/src/agent`：单 Agent、串行工具、`maxSteps`、事件              |
+| 6 整理与发布        | 部分完成   | README、开发日志、统一命令；仍缺 CHANGELOG 和更完整架构文档                  |
+
+### 与阶段文档的差异
+
+1. 教师本次安排要求先实现 WebSearch 和 TUI，因此 WebSearch 属于提前落地的教师最低要求。
+   `echo` 已作为独立最小插件补齐，用于回归和后续插件开发示例。
+2. TUI 属于教师新增需求，放在 `apps/tui` 和 `packages/tui-core`，未侵入 Core。
+3. 阶段 1–5 的最小实现被合并落地。后续不应继续扩大一次性实现范围，应按
+   `docs/development-constraints.md` 回到小步阶段开发。
+
+## 7. 后续扩展方向
+
+新增能力必须以独立包和 Preset Plugin 接入，例如：
+
+```text
+packages/plugins/
+  crawler/
+  storage/
+```
+
+也可以在能力数量仍少时暂用：
+
+```text
+packages/crawler-tools/
+```
+
+但不要新建顶级 `plugins/` 目录。
+
+后续优先扩展顺序仍以原路线为准：
+
+1. 补齐阶段 6 的整理交付；
+2. 设计 Crawler Tools 的最小接口边界；
+3. 增加 Crawler Tools preset；
+4. 增加 Session 持久化适配器；
+5. 完善 TUI。
