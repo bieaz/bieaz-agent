@@ -1,5 +1,6 @@
 # Mini Harness Core 阶段路线索引
 
+> **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
 > 项目代号：Crawler Agent  
 > 当前里程碑：Mini Harness Core  
 > 路线来源：[mini-harness-core-development-guide.md](mini-harness-core-development-guide.md)

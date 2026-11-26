@@ -1,5 +1,6 @@
 # DeepSeek Harness 架构分析与项目基线
 
+> **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
 > 调研快照：DeepSeek Harness `master`，commit
 > [`39163dd30f703a79079e2d2446545cff3c453738`](https://github.com/deepseek-ai/deepseek-harness/tree/39163dd30f703a79079e2d2446545cff3c453738)
 > 调研日期：2026-11-16

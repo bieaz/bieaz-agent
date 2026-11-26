@@ -1,5 +1,6 @@
 # 阶段 5：Agent 与 Agent Loop
 
+> **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
 > 所属路线：Crawler Agent / Mini Harness Core / 阶段 5  
 > 阶段目标：集成 Runtime、Session、Tools 和 LLM Adapter，跑通完整最小闭环
 

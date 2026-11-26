@@ -1,8 +1,9 @@
 # Crawler Agent
 
-一个面向学习、测试和后续爬虫任务的小型 Agent Harness。当前已达到教师要求的
-**最低实现基线**：插件化 Runtime、Session、Tools、Agent Loop、DeepSeek / Mock Provider、
-WebSearch Tool 和基础 TUI。后续方向是以可插拔能力扩展出完整爬虫 Agent，而不是把功能内置进 Core。
+> **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
+> 一个面向学习、测试和后续爬虫任务的小型 Agent Harness。当前已达到教师要求的
+> **最低实现基线**：插件化 Runtime、Session、Tools、Agent Loop、DeepSeek / Mock Provider、
+> WebSearch Tool 和基础 TUI。后续方向是以可插拔能力扩展出完整爬虫 Agent，而不是把功能内置进 Core。
 
 ## 当前状态
 

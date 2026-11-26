@@ -1,5 +1,6 @@
 # Mini Harness Core 开发指导文档
 
+> **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
 > 项目代号：Crawler Agent  
 > 当前里程碑：Mini Harness Core（最小 Harness 内核）  
 > 技术路线：Node.js + 原生 TypeScript + ESM  
