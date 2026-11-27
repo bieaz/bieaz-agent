@@ -20,6 +20,30 @@ describe('providers', () => {
     }
   })
 
+  it('DeepSeek provider sends the session system message only once', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+    await provider.request({
+      systemPrompt: 'You are a helpful agent.',
+      messages: [
+        { role: 'system', content: 'Session system prompt.' },
+        { role: 'user', content: 'hello' },
+      ],
+      tools: [],
+    })
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
+      messages: Array<{ role: 'system'; content: string }>
+    }
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'Session system prompt.' },
+      { role: 'user', content: 'hello' },
+    ])
+  })
+
   it('DeepSeek provider parses tool calls', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(
       new Response(

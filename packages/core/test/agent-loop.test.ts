@@ -45,12 +45,23 @@ describe('agent loop', () => {
     const result = await loop.run(session, 'call echo')
     expect(result.status).toBe('completed')
     expect(result.answer).toBe('echo:hello')
-    expect(session.messages().map((message) => message.role)).toEqual([
-      'user',
-      'assistant',
-      'tool',
-      'assistant',
+    expect(session.messages()).toEqual([
+      { role: 'system', content: 'You are a helpful agent.' },
+      { role: 'user', content: 'call echo' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: '1', name: 'echo', arguments: { value: 'hello' } }],
+      },
+      { role: 'tool', toolCallId: '1', name: 'echo', content: 'echo:hello', isError: false },
+      { role: 'assistant', content: 'echo:hello' },
     ])
+    expect(session.records().at(-1)).toEqual(
+      expect.objectContaining({
+        kind: 'run',
+        run: expect.objectContaining({ status: 'completed', steps: 2 }),
+      }),
+    )
   })
 
   it('returns a structured error for unknown tools without throwing', async () => {

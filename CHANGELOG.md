@@ -14,6 +14,8 @@
 - Core：`AgentEventMap` 事件契约和 `toolRegistryToken` 标准服务 token。
 - Harness：`MiniHarness.dispose()`。
 - 文档：`docs/progress/0002-mini-runtime-hardening.md`。
+- 文档：`docs/progress/0003-session-and-message.md`。
+- `.gitignore` 增加中文说明注释。
 
 ### Changed
 
@@ -21,6 +23,9 @@
 - 插件安装失败会回滚该插件注册的服务和清理回调。
 - Echo 与 WebSearch preset 改用类型化 `toolRegistryToken`。
 - TUI 与 Demo 应用适配异步 Harness 创建。
+- Agent Loop 会将实际使用的 System Prompt 写入 Session 历史，统一上下文真源。
+- DeepSeekProvider 在 Session 历史已含 System Message 时不再重复注入 System Prompt。
+- Session 测试覆盖消息顺序、结构化工具调用、Tool 结果、run record 和读取快照。
 - Runtime 测试从 14 个项目级测试扩展到 20 个，覆盖生命周期、回滚、依赖和事件契约。
 
 ### Fixed
@@ -34,7 +39,7 @@
 - 插件不支持热卸载和动态发现，这是有意保持的最小边界。
 - TUI 仍为教师要求的最低实现，继续冻结。
 - WebSearch 是工具接入示例，不是完整爬虫能力。
-- Session 仍为内存实现，尚无持久化适配器。
+- Session 仍为内存实现，尚无持久化适配器；持久化、恢复和事件源仍是后续独立阶段。
 - 尚未实现完整爬虫工具集和爬虫 Agent 策略。
 
 ### Development Direction

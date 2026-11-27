@@ -34,13 +34,18 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       let answer = ''
       const toolCalls: ToolCall[] = []
       await dependencies.events.emit('agent.started', { sessionId: session.id, input })
+      const systemPrompt = dependencies.systemPrompt ?? 'You are a helpful agent.'
+      const hasSystemMessage = session.messages().some((message) => message.role === 'system')
+      if (!hasSystemMessage) {
+        session.appendMessage({ role: 'system', content: systemPrompt })
+      }
       session.appendMessage({ role: 'user', content: input })
       try {
         while (steps < maxSteps) {
           steps++
           await dependencies.events.emit('agent.step', { sessionId: session.id, step: steps })
           const response = await dependencies.provider.request({
-            systemPrompt: dependencies.systemPrompt ?? 'You are a helpful agent.',
+            systemPrompt,
             messages: session.messages(),
             tools: dependencies.registry.list(),
           })

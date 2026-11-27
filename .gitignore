@@ -1,17 +1,21 @@
-# Dependencies
+# 依赖目录
+# 第三方依赖和 npm workspace 符号链接，可通过 npm install 重建。
 node_modules/
 
-# Build and test output
+# 构建与测试输出
+# TypeScript 编译产物、覆盖率报告和增量构建缓存，均可在本地重建。
 dist/
 coverage/
 *.tsbuildinfo
 
-# Local configuration and runtime data
+# 本地配置与运行数据
+# 本地密钥不得提交；仅跟踪 .env.example 模板。
 .env
 .env.*
 !.env.example
 *.log
 
-# Editor and OS files
+# 编辑器与操作系统文件
+# 忽略个人编辑器状态和操作系统元数据。
 .DS_Store
 .idea/

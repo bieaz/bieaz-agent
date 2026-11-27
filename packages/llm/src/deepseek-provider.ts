@@ -25,7 +25,7 @@ export class DeepSeekProvider implements Provider {
         },
         body: JSON.stringify({
           model: this.options.model ?? 'deepseek-chat',
-          messages: [{ role: 'system', content: request.systemPrompt }, ...request.messages],
+          messages: withSystemMessage(request),
           tools: request.tools.map((tool) => ({
             type: 'function',
             function: {
@@ -70,6 +70,13 @@ interface DeepSeekResponse {
       }>
     }
   }>
+}
+
+function withSystemMessage(request: LlmRequest): LlmRequest['messages'] {
+  const hasSystemMessage = request.messages.some((message) => message.role === 'system')
+  return hasSystemMessage
+    ? request.messages
+    : [{ role: 'system', content: request.systemPrompt }, ...request.messages]
 }
 
 function safeJson(value: string): Record<string, unknown> {
