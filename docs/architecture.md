@@ -103,15 +103,15 @@ toolRegistry -> ToolRegistry
 
 ## 6. 阶段对应关系
 
-| 阶段                | 当前状态   | 对应实现                                                                             |
-| ------------------- | ---------- | ------------------------------------------------------------------------------------ |
-| 0 源码调研与环境    | 完成       | `docs/dsh-analysis.md`、workspace、TS/ESM/Vitest 链路                                |
-| 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序               |
-| 2 Session / Message | 最小版完成 | `packages/core/src/session`：内存 Session 和结构化消息                               |
-| 3 Tools             | 最小版完成 | `packages/core/src/tools`、`packages/tools-echo`、`packages/tools-websearch`         |
-| 4 LLM Adapter       | 最小版完成 | `packages/llm`：MockProvider、DeepSeekProvider                                       |
-| 5 Agent Loop        | 最小版完成 | `packages/core/src/agent`：单 Agent、串行工具、`maxSteps`、事件                      |
-| 6 整理与发布        | 部分完成   | README、CHANGELOG、架构文档和统一命令已具备；仍缺 CI、发布检查清单和干净环境复现记录 |
+| 阶段                | 当前状态   | 对应实现                                                                                      |
+| ------------------- | ---------- | --------------------------------------------------------------------------------------------- |
+| 0 源码调研与环境    | 完成       | `docs/dsh-analysis.md`、workspace、TS/ESM/Vitest 链路                                         |
+| 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序                        |
+| 2 Session / Message | 收官完成   | `packages/core/src/session`：内存 Session、结构化消息和 System Prompt 历史真源；验收见 `0003` |
+| 3 Tools             | 最小版完成 | `packages/core/src/tools`、`packages/tools-echo`、`packages/tools-websearch`                  |
+| 4 LLM Adapter       | 最小版完成 | `packages/llm`：MockProvider、DeepSeekProvider                                                |
+| 5 Agent Loop        | 最小版完成 | `packages/core/src/agent`：单 Agent、串行工具、`maxSteps`、事件                               |
+| 6 整理与发布        | 部分完成   | README、CHANGELOG、架构文档和统一命令已具备；仍缺 CI、发布检查清单和干净环境复现记录          |
 
 ### 与阶段文档的差异
 
@@ -141,8 +141,10 @@ packages/crawler-tools/
 
 后续优先扩展顺序仍以原路线为准：
 
-1. 补齐阶段 6 的整理交付；
-2. 设计 Crawler Tools 的最小接口边界；
-3. 增加 Crawler Tools preset；
-4. 增加 Session 持久化适配器；
-5. 完善 TUI。
+1. 补阶段 5 验收缺口：Provider `request throws` 的 Agent Loop 失败路径测试；
+2. 补阶段 3 缺口：ToolExecutor 最小运行时参数校验；
+3. 补齐阶段 6 的整理交付；
+4. 设计 Crawler Tools 的最小接口边界；
+5. 增加 Crawler Tools preset；
+6. 增加 Session 持久化适配器；
+7. 完善 TUI。

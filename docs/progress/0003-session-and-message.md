@@ -115,7 +115,20 @@ npm run check
 其中持久化必须等消息模型和 run record 结构稳定后，再作为独立 Storage / Session
 强化阶段处理。
 
-## 6. 编辑器配置问题记录
+## 6. 收官后文档同步
+
+阶段 2 提交后复查发现两类文档滞后，并在对应文档中完成修正：
+
+1. `docs/architecture.md` 阶段 2 已从“最小版完成”更新为“收官完成”，
+   并注明 System Prompt 历史真源与本验收日志；
+2. `CHANGELOG.md` 的 Development Direction 已更新：
+   Session 历史真源不再是待办，后续优先项改为 Agent 失败路径和工具运行时参数校验。
+
+同时，本日志此前存在两个 `## 6` 章节的编号错误。因该文件过早提交，本次按用户要求将
+原计划新增的 `0004-documentation-sync.md` 整合回本文件，并修正章节编号。该修正是
+提交后的一次显式日志修正，原因和范围记录于此。
+
+## 7. 编辑器配置问题记录
 
 本次开发中发现：直接打开 `node_modules/@crawler-agent/core/tsconfig.json` 时，
 编辑器会报出两个问题：
@@ -143,7 +156,7 @@ npm run check
 - 编辑器应打开 `packages/core/tsconfig.json`，不要打开 `node_modules` 内的符号链接副本；
 - 或在后续阶段引入编辑器推荐配置 / workspace tsconfig 路径说明。
 
-## 6. 下一步建议
+## 8. 下一步建议
 
 只选择一个小阶段：
 
