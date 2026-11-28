@@ -15,6 +15,8 @@
 - Harness：`MiniHarness.dispose()`。
 - 文档：`docs/progress/0002-mini-runtime-hardening.md`。
 - 文档：`docs/progress/0003-session-and-message.md`。
+- 文档：`docs/progress/0004-tools-runtime-validation.md`。
+- Tools：`ToolPropertySchema` 和最小运行时参数校验。
 - `.gitignore` 增加中文说明注释。
 
 ### Changed
@@ -26,6 +28,8 @@
 - Agent Loop 会将实际使用的 System Prompt 写入 Session 历史，统一上下文真源。
 - DeepSeekProvider 在 Session 历史已含 System Message 时不再重复注入 System Prompt。
 - Session 测试覆盖消息顺序、结构化工具调用、Tool 结果、run record 和读取快照。
+- ToolExecutor 在执行前校验 required、字段类型、字符串长度 / enum、数字范围和
+  `additionalProperties: false`。
 - Runtime 测试从 14 个项目级测试扩展到 20 个，覆盖生命周期、回滚、依赖和事件契约。
 
 ### Fixed
@@ -46,5 +50,5 @@
 
 - 教师要求仅作为最低实现基线。
 - 新能力通过独立 workspace 和 Preset Plugin 接入。
-- Session 历史真源已完成；后续优先补 Agent 失败路径和工具运行时参数校验。
+- Session 历史真源和工具运行时参数校验已完成；后续优先补 Agent 失败路径。
 - `0003` 日志因过早提交，原计划新增的 `0004` 文档同步记录已整合回该日志，并修正重复编号。

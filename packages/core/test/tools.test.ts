@@ -1,0 +1,133 @@
+import { describe, expect, it, vi } from 'vitest'
+import { createToolExecutor, createToolRegistry } from '../src/index.js'
+import type { ToolDefinition } from '../src/index.js'
+
+const schemaTool: ToolDefinition = {
+  name: 'schema-tool',
+  description: 'Validate inputs before execution.',
+  parameters: {
+    type: 'object',
+    properties: {
+      text: { type: 'string', minLength: 2, maxLength: 5, enum: ['one', 'three'] },
+      count: { type: 'integer', minimum: 1, maximum: 10 },
+      ratio: { type: 'number', minimum: 0, maximum: 1 },
+      enabled: { type: 'boolean' },
+    },
+    required: ['text', 'count'],
+    additionalProperties: false,
+  },
+  execute: vi.fn(async () => ({ content: 'ok' })),
+}
+
+function execution(call: {
+  text?: unknown
+  count?: unknown
+  ratio?: unknown
+  enabled?: unknown
+  extra?: unknown
+}) {
+  return createToolExecutor(createToolRegistryWith(schemaTool)).execute({
+    id: 'call-1',
+    name: 'schema-tool',
+    arguments: call,
+  })
+}
+
+function createToolRegistryWith(tool: ToolDefinition) {
+  const registry = createToolRegistry()
+  registry.register(tool)
+  return registry
+}
+
+describe('tool executor runtime validation', () => {
+  it('executes valid arguments', async () => {
+    const result = await execution({ text: 'three', count: 3 })
+    expect(result.result.isError).toBeUndefined()
+    expect(schemaTool.execute).toHaveBeenCalledWith({ text: 'three', count: 3 })
+  })
+
+  it('rejects missing required arguments before execution', async () => {
+    const result = await execution({ text: 'three' })
+    expect(result.result).toEqual({ content: 'missing required arguments: count', isError: true })
+    expect(schemaTool.execute).not.toHaveBeenCalledWith({ text: 'three' })
+  })
+
+  it('rejects unexpected arguments when additionalProperties is false', async () => {
+    const result = await execution({ text: 'three', count: 1, extra: true })
+    expect(result.result).toEqual({ content: 'unexpected argument: extra', isError: true })
+    expect(schemaTool.execute).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['string type', { text: 1, count: 1 }, 'argument text must be a string'],
+    [
+      'string minLength',
+      { text: 'x', count: 1 },
+      'argument text must contain at least 2 character(s)',
+    ],
+    [
+      'string maxLength',
+      { text: 'eleven', count: 1 },
+      'argument text must contain at most 5 character(s)',
+    ],
+    ['string enum', { text: 'two', count: 1 }, 'argument text must be one of: one, three'],
+    ['integer type', { text: 'one', count: 1.5 }, 'argument count must be an integer'],
+    ['integer minimum', { text: 'one', count: 0 }, 'argument count must be at least 1'],
+    ['integer maximum', { text: 'one', count: 11 }, 'argument count must be at most 10'],
+    [
+      'number type',
+      { text: 'one', count: 1, ratio: 'bad' },
+      'argument ratio must be a finite number',
+    ],
+    ['number minimum', { text: 'one', count: 1, ratio: -1 }, 'argument ratio must be at least 0'],
+    ['number maximum', { text: 'one', count: 1, ratio: 2 }, 'argument ratio must be at most 1'],
+    [
+      'boolean type',
+      { text: 'one', count: 1, enabled: 'yes' },
+      'argument enabled must be a boolean',
+    ],
+  ])('rejects %s before execution', async (_label, input, expected) => {
+    const result = await execution(input)
+    expect(result.result.content).toBe(expected)
+    expect(result.result.isError).toBe(true)
+  })
+
+  it('rejects non-object arguments before execution', async () => {
+    const registry = createToolRegistryWith(schemaTool)
+    const execution = await createToolExecutor(registry).execute({
+      id: 'call-2',
+      name: 'schema-tool',
+      arguments: null as unknown as Record<string, unknown>,
+    })
+    expect(execution.result).toEqual({ content: 'arguments must be an object', isError: true })
+  })
+
+  it('rejects unknown tools with a structured result', async () => {
+    const execution = await createToolExecutor(createToolRegistry()).execute({
+      id: 'call-3',
+      name: 'missing',
+      arguments: {},
+    })
+    expect(execution.result).toEqual({ content: 'tool not found: missing', isError: true })
+  })
+
+  it('returns execution failures as structured results and records duration', async () => {
+    const tool: ToolDefinition = {
+      name: 'throwing-tool',
+      description: 'Throw a structured error.',
+      parameters: { type: 'object' },
+      execute() {
+        throw new Error('execution failed')
+      },
+    }
+    const registry = createToolRegistry()
+    registry.register(tool)
+    const execution = await createToolExecutor(registry).execute({
+      id: 'call-4',
+      name: 'throwing-tool',
+      arguments: {},
+    })
+    expect(execution.result).toEqual({ content: 'execution failed', isError: true })
+    expect(execution.durationMs).toBeGreaterThanOrEqual(0)
+  })
+})
