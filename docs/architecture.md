@@ -109,7 +109,7 @@ toolRegistry -> ToolRegistry
 | 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序                        |
 | 2 Session / Message | 收官完成   | `packages/core/src/session`：内存 Session、结构化消息和 System Prompt 历史真源；验收见 `0003` |
 | 3 Tools             | 收官完成   | `packages/core/src/tools`：注册、查找、执行、运行时参数校验和结构化错误边界                   |
-| 4 LLM Adapter       | 最小版完成 | `packages/llm`：MockProvider、DeepSeekProvider                                                |
+| 4 LLM Adapter       | 收官完成   | `packages/llm`：MockProvider 可脚本化、DeepSeekProvider 协议转换和错误边界                    |
 | 5 Agent Loop        | 最小版完成 | `packages/core/src/agent`：单 Agent、串行工具、`maxSteps`、事件                               |
 | 6 整理与发布        | 部分完成   | README、CHANGELOG、架构文档和统一命令已具备；仍缺 CI、发布检查清单和干净环境复现记录          |
 
