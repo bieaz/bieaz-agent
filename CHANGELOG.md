@@ -17,6 +17,8 @@
 - 文档：`docs/progress/0003-session-and-message.md`。
 - 文档：`docs/progress/0004-tools-runtime-validation.md`。
 - 文档：`docs/progress/0005-llm-adapter.md`。
+- 文档：`docs/progress/0006-agent-loop.md`。
+- Agent Loop：Provider `request throws` 失败路径测试。
 - LLM：MockProvider 支持按轮次预设 response / error 的脚本数组。
 - Tools：`ToolPropertySchema` 和最小运行时参数校验。
 - `.gitignore` 增加中文说明注释。
@@ -53,5 +55,5 @@
 
 - 教师要求仅作为最低实现基线。
 - 新能力通过独立 workspace 和 Preset Plugin 接入。
-- Session 历史真源、工具运行时参数校验和 LLM Mock 可脚本化已完成；后续优先补 Agent 失败路径。
+- 阶段 0–5 的原始验收缺口已收敛；后续优先补阶段 6 交付事项。
 - `0003` 日志因过早提交，原计划新增的 `0004` 文档同步记录已整合回该日志，并修正重复编号。

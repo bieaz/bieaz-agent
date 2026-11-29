@@ -91,6 +91,56 @@ describe('agent loop', () => {
     expect(result.toolCalls[0]?.name).toBe('missing')
   })
 
+  it('returns a failed result when the provider request throws', async () => {
+    const registry = createToolRegistry()
+    const events = createEventDispatcher<AgentEventMap>()
+    const provider: Provider = {
+      async request() {
+        throw new Error('model request failed')
+      },
+    }
+    const loop = createAgentLoop({
+      provider,
+      registry,
+      executor: createToolExecutor(registry),
+      events,
+    })
+    const session = createSession('provider-failure')
+    let failedEvent: { sessionId: string; error: string } | undefined
+    events.on('agent.failed', (event) => {
+      failedEvent = event
+    })
+
+    const result = await loop.run(session, 'run')
+
+    expect(result).toEqual({
+      status: 'failed',
+      steps: 1,
+      answer: '',
+      toolCalls: [],
+      error: 'model request failed',
+    })
+    expect(session.messages()).toEqual([
+      { role: 'system', content: 'You are a helpful agent.' },
+      { role: 'user', content: 'run' },
+    ])
+    expect(failedEvent).toEqual({ sessionId: 'provider-failure', error: 'model request failed' })
+    const runRecords = session.records().filter((record) => record.kind === 'run')
+    expect(runRecords).toHaveLength(1)
+    expect(runRecords[0]).toEqual(
+      expect.objectContaining({
+        kind: 'run',
+        run: {
+          status: 'failed',
+          steps: 1,
+          answer: '',
+          toolCalls: [],
+          error: 'model request failed',
+        },
+      }),
+    )
+  })
+
   it('stops at max steps', async () => {
     const registry = createToolRegistry()
     registry.register(echoTool)

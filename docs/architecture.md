@@ -110,7 +110,7 @@ toolRegistry -> ToolRegistry
 | 2 Session / Message | 收官完成   | `packages/core/src/session`：内存 Session、结构化消息和 System Prompt 历史真源；验收见 `0003` |
 | 3 Tools             | 收官完成   | `packages/core/src/tools`：注册、查找、执行、运行时参数校验和结构化错误边界                   |
 | 4 LLM Adapter       | 收官完成   | `packages/llm`：MockProvider 可脚本化、DeepSeekProvider 协议转换和错误边界                    |
-| 5 Agent Loop        | 最小版完成 | `packages/core/src/agent`：单 Agent、串行工具、`maxSteps`、事件                               |
+| 5 Agent Loop        | 收官完成   | `packages/core/src/agent`：最小闭环、`maxSteps`、事件和 Provider 失败路径测试                 |
 | 6 整理与发布        | 部分完成   | README、CHANGELOG、架构文档和统一命令已具备；仍缺 CI、发布检查清单和干净环境复现记录          |
 
 ### 与阶段文档的差异
@@ -141,9 +141,8 @@ packages/crawler-tools/
 
 后续优先扩展顺序仍以原路线为准：
 
-1. 补阶段 5 验收缺口：Provider `request throws` 的 Agent Loop 失败路径测试；
-2. 补齐阶段 6 的整理交付；
-3. 设计 Crawler Tools 的最小接口边界；
-4. 增加 Crawler Tools preset；
-5. 增加 Session 持久化适配器；
-6. 完善 TUI。
+1. 补齐阶段 6 的整理交付；
+2. 设计 Crawler Tools 的最小接口边界；
+3. 增加 Crawler Tools preset；
+4. 增加 Session 持久化适配器；
+5. 完善 TUI。
