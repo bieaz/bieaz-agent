@@ -103,15 +103,15 @@ toolRegistry -> ToolRegistry
 
 ## 6. 阶段对应关系
 
-| 阶段                | 当前状态   | 对应实现                                                                                      |
-| ------------------- | ---------- | --------------------------------------------------------------------------------------------- |
-| 0 源码调研与环境    | 完成       | `docs/dsh-analysis.md`、workspace、TS/ESM/Vitest 链路                                         |
-| 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序                        |
-| 2 Session / Message | 收官完成   | `packages/core/src/session`：内存 Session、结构化消息和 System Prompt 历史真源；验收见 `0003` |
-| 3 Tools             | 收官完成   | `packages/core/src/tools`：注册、查找、执行、运行时参数校验和结构化错误边界                   |
-| 4 LLM Adapter       | 收官完成   | `packages/llm`：MockProvider 可脚本化、DeepSeekProvider 协议转换和错误边界                    |
-| 5 Agent Loop        | 收官完成   | `packages/core/src/agent`：最小闭环、`maxSteps`、事件和 Provider 失败路径测试                 |
-| 6 整理与发布        | 部分完成   | README、CHANGELOG、架构文档和统一命令已具备；仍缺 CI、发布检查清单和干净环境复现记录          |
+| 阶段                | 当前状态   | 对应实现                                                                                           |
+| ------------------- | ---------- | -------------------------------------------------------------------------------------------------- |
+| 0 源码调研与环境    | 完成       | `docs/dsh-analysis.md`、workspace、TS/ESM/Vitest 链路                                              |
+| 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序                             |
+| 2 Session / Message | 收官完成   | `packages/core/src/session`：内存 Session、结构化消息和 System Prompt 历史真源；验收见 `0003`      |
+| 3 Tools             | 收官完成   | `packages/core/src/tools`：注册、查找、执行、运行时参数校验和结构化错误边界                        |
+| 4 LLM Adapter       | 收官完成   | `packages/llm`：MockProvider 可脚本化、DeepSeekProvider 协议转换和错误边界                         |
+| 5 Agent Loop        | 收官完成   | `packages/core/src/agent`：最小闭环、`maxSteps`、事件和 Provider 失败路径测试                      |
+| 6 整理与发布        | 待验收     | README、CHANGELOG、架构文档、统一命令、发布检查清单、CI 和离线 Demo 测试已具备；待完成干净环境记录 |
 
 ### 与阶段文档的差异
 
@@ -141,7 +141,7 @@ packages/crawler-tools/
 
 后续优先扩展顺序仍以原路线为准：
 
-1. 补齐阶段 6 的整理交付；
+1. 在 CI 和干净环境验收通过后关闭阶段 6；
 2. 设计 Crawler Tools 的最小接口边界；
 3. 增加 Crawler Tools preset；
 4. 增加 Session 持久化适配器；

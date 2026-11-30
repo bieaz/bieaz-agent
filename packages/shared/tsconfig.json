@@ -4,14 +4,15 @@
     "rootDir": "src",
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo",
-    "types": ["node"],
-    "paths": {
-      "@crawler-agent/core": ["../core/dist/index.d.ts"],
-      "@crawler-agent/core/index.js": ["../core/dist/index.d.ts"],
-      "@crawler-agent/tui-core": ["../tui-core/dist/index.d.ts"],
-      "@crawler-agent/tui-core/index.js": ["../tui-core/dist/index.d.ts"]
-    }
+    "types": ["node"]
   },
   "include": ["src/**/*.ts"],
-  "references": [{ "path": "../core" }, { "path": "../tui-core" }]
+  "references": [
+    {
+      "path": "../core"
+    },
+    {
+      "path": "../tui-core"
+    }
+  ]
 }

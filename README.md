@@ -25,8 +25,9 @@
 ## 快速开始
 
 ```sh
-npm install
+npm ci
 npm run build
+npm run check
 npm run dev
 ```
 
@@ -62,6 +63,22 @@ status: completed
 
 输入 `:quit` 或 `:exit` 退出。
 
+## 可复现 Demo
+
+Demo 默认使用 MockProvider 和真实 DuckDuckGo。无网络时，自动化测试会注入固定搜索响应验证完整工具调用闭环：
+
+```sh
+npm test -- apps/demo/test/demo.test.ts
+```
+
+CI 会额外执行：
+
+```sh
+npm run build
+npm run check
+node apps/demo/dist/index.js
+```
+
 ## 常用命令
 
 ```sh
@@ -76,7 +93,7 @@ npm run check
 ## 阶段状态
 
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
-- 阶段 6：工程整理进行中，新增 `CHANGELOG.md` 和架构文档。
+- 阶段 6：工程交付收尾中，新增 `CHANGELOG.md`、架构文档、发布检查清单和 GitHub Actions CI。
 - `docs/stages/*` 是阶段路线和验收参考，不提前改写为完成状态；真实进度以 `docs/progress/` 和 `CHANGELOG.md` 为准。
 
 ## 目录
@@ -93,7 +110,8 @@ packages/
   tools-echo/            最小 Echo 插件，作为后续插件开发规范示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出
-docs/                    架构分析与阶段路线
+docs/                    架构、阶段路线与发布检查清单
+.github/workflows/       GitHub Actions CI
 ```
 
 ## 扩展方式

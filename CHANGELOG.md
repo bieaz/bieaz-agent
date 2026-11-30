@@ -18,12 +18,17 @@
 - 文档：`docs/progress/0004-tools-runtime-validation.md`。
 - 文档：`docs/progress/0005-llm-adapter.md`。
 - 文档：`docs/progress/0006-agent-loop.md`。
+- 发布：`docs/release-checklist.md`。
+- 发布：GitHub Actions 三平台 CI。
+- 文档：`docs/progress/0007-cleanup-and-release.md`。
 - Agent Loop：Provider `request throws` 失败路径测试。
 - LLM：MockProvider 支持按轮次预设 response / error 的脚本数组。
 - Tools：`ToolPropertySchema` 和最小运行时参数校验。
 - `.gitignore` 增加中文说明注释。
 
 ### Changed
+
+- 新环境安装命令改为 `npm ci`；发布验证顺序为 `build -> check -> demo`。
 
 - `Context.use()`、`Context.dispose()`、`createMiniHarness()` 和 `installPreset()` 改为异步。
 - 插件安装失败会回滚该插件注册的服务和清理回调。
@@ -42,6 +47,10 @@
 - `Context.dispose()` 现在真正执行插件清理，并按安装逆序释放。
 - Agent 与 TUI 事件 payload 不再依赖调用处手动断言类型。
 
+- Demo：新增 `runDemo()`，测试和离线验收可注入搜索客户端，并覆盖完整工具调用闭环。
+- 构建：移除 workspace TypeScript `paths`，类型入口指向源码，运行入口指向构建产物。
+- 构建：各 workspace 使用 `tsc -b` 级联构建 project references，干净 checkout 可直接构建。
+
 ### Known Limitations
 
 - 字符串服务键暂时保留以降低迁移成本，后续可移除。
@@ -55,5 +64,5 @@
 
 - 教师要求仅作为最低实现基线。
 - 新能力通过独立 workspace 和 Preset Plugin 接入。
-- 阶段 0–5 的原始验收缺口已收敛；后续优先补阶段 6 交付事项。
+- 阶段 0–5 的原始验收缺口已收敛；阶段 6 的 CI、发布检查清单和离线 Demo 验证已补齐，等待推送后确认远端 CI。
 - `0003` 日志因过早提交，原计划新增的 `0004` 文档同步记录已整合回该日志，并修正重复编号。

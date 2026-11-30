@@ -4,12 +4,12 @@
     "rootDir": "src",
     "outDir": "dist",
     "tsBuildInfoFile": "dist/.tsbuildinfo",
-    "types": ["node"],
-    "paths": {
-      "@crawler-agent/runtime": ["../runtime/dist/index.d.ts"],
-      "@crawler-agent/runtime/index.js": ["../runtime/dist/index.d.ts"]
-    }
+    "types": ["node"]
   },
   "include": ["src/**/*.ts"],
-  "references": [{ "path": "../runtime" }]
+  "references": [
+    {
+      "path": "../runtime"
+    }
+  ]
 }
