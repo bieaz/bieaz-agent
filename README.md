@@ -93,7 +93,7 @@ npm run check
 ## 阶段状态
 
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
-- 阶段 6：工程交付收尾中，新增 `CHANGELOG.md`、架构文档、发布检查清单和 GitHub Actions CI。
+- 阶段 6：已完成；GitHub Actions 在 Ubuntu / macOS / Windows 通过。后续开发以 `docs/current-roadmap.md` 为准。
 - 原始阶段路线已冻结在 `docs/archive/`；日常开发只读取 `docs/README.md` 与 `docs/current-roadmap.md`，真实进度以活跃 progress 记录和 `CHANGELOG.md` 为准。
 
 ## 目录

@@ -2,7 +2,7 @@
 
 > 日期：2026-11-29  
 > 位置：`docs/progress/`  
-> 状态：待验收。  
+> 状态：阶段 6 完成。
 > 本文件在对应 Git 提交后不再修改。后续扩展以编号递增日志为准。
 
 ## 1. 本阶段定位
@@ -56,23 +56,36 @@ node apps/demo/dist/index.js
 - 基线：不含 `.git`、`node_modules`、`dist`、`.tsbuildinfo` 和 `.env` 的临时源码副本；
 - 命令：`npm ci`、`npm run build`、`npm run check`、`node apps/demo/dist/index.js`；
 - 结果：依赖安装和审计通过，`npm run build` 通过，`npm run check` 中格式检查、类型检查、51 个测试和构建全部通过；
-- Demo：进程退出成功，状态输出 `completed`；当前网络不可用时返回 `Tool result: fetch failed`，这是工具错误边界，不阻塞离线自动化验收；
-- 待远端验证：GitHub Actions 在 Ubuntu / macOS / Windows 的执行结果。
+- Demo：进程退出成功，状态输出 `completed`；当前网络不可用时返回 `Tool result: fetch failed`，这是工具错误边界，不阻塞离线自动化验收。
+
+远端 CI 复验记录：
+
+- 时间：2026-11-30；
+- 分支 / commit：`main` / `01c1381`；
+- workflow：`CI`，run `46364618455`；
+- 事件：`push`；
+- 结论：`completed / success`；
+- 平台结果：
+  - `check (ubuntu-latest)`：`success`；
+  - `check (macos-latest)`：`success`；
+  - `check (windows-latest)`：`success`；
+- 过程说明：首次 CI 在 `54cf8e7` 上触发，Windows 因 Git checkout 将文本文件转换为 CRLF，导致 Prettier 检查失败。后续在 `01c1381` 中新增 `.gitattributes` 和 `.prettierrc.json` 的 `endOfLine: "lf"` 配置，并补充防回归测试后，三个平台全部通过。
 
 ## 5. 保留不足
 
 以下不足不阻塞 Mini Harness Core 里程碑交付：
 
-1. CI 尚未在 GitHub 远端实际执行，需要推送后确认；
-2. Windows 本地未复验，先依赖 GitHub Actions 的声明和后续远端结果；
-3. 未发布 npm 包，当前里程碑以仓库交付为目标；
-4. 未包含安全扫描和发布产物校验，留待真正 npm 发布阶段；
-5. TUI 保持教师最低要求，后续冻结。
+1. 未发布 npm 包，当前里程碑以仓库交付为目标；
+2. 未包含安全扫描和发布产物校验，留待真正 npm 发布阶段；
+3. CI 依赖 GitHub Actions 托管环境，尚未在本地 Windows 复验；
+4. TUI 保持教师最低要求，后续冻结；
+5. 历史文档已冻结在 `docs/archive/`，归档内容仅用于审计，不作为当前开发指引。
 
 ## 6. 下一步建议
 
-只选择一个小阶段：
+阶段 6 已完成。后续开发应按 `docs/current-roadmap.md` 推进，一次只选择一个小阶段。优先建议如下：
 
-1. Crawler Tools 最小接口设计：只定义 Fetch / Parse / Extract 边界，不实现网络请求；
-2. 统一 LLM 错误分类：为重试和取消打基础；
-3. Session 持久化接口设计：只定义适配器边界，不选具体数据库。
+1. WebSearch 稳定化与多 backend 融合设计：先定义统一 provider 标识、canonical URL 去重、结果融合策略、backend 失败策略、独立超时 / 取消和 `maxResults` 语义，再考虑可选 `score` 字段；
+2. Crawler Tools 最小接口设计：只定义 Fetch / Parse / Extract 边界和 URL 校验、响应大小、超时、重定向、私有网络防护等安全约束，不实现网络请求；
+3. 统一 LLM 错误分类：为后续重试、取消和可观测性打基础；
+4. Session 持久化接口设计：只定义适配器边界，不先选具体数据库。
