@@ -94,7 +94,7 @@ npm run check
 
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
 - 阶段 6：工程交付收尾中，新增 `CHANGELOG.md`、架构文档、发布检查清单和 GitHub Actions CI。
-- `docs/stages/*` 是阶段路线和验收参考，不提前改写为完成状态；真实进度以 `docs/progress/` 和 `CHANGELOG.md` 为准。
+- 原始阶段路线已冻结在 `docs/archive/`；日常开发只读取 `docs/README.md` 与 `docs/current-roadmap.md`，真实进度以活跃 progress 记录和 `CHANGELOG.md` 为准。
 
 ## 目录
 
