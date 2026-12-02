@@ -2,7 +2,7 @@
 
 > **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
 > 本文件是跨会话的工作约定。新会话开始开发前必须先阅读本文件、`docs/architecture.md`
-> 和 `docs/current-roadmap.md`。不要因为会话变化丢失这些约束。
+> 、`docs/current-status.md` 和 `docs/development-guide.md`。不要因为会话变化丢失这些约束。
 
 ## 1. 阶段性开发
 
@@ -15,7 +15,7 @@
   - 与整体方向的关系；
   - 下一步建议。
 - 阶段记录放在 `docs/progress/`，编号递增；阶段关闭后按 `docs/archive/FROZEN.md` 规则归档。
-- 原始阶段路线和早期 progress 已冻结在 `docs/archive/`；真实进度记录在活跃 progress 文件和 `CHANGELOG.md`。
+- 原始阶段路线和早期 progress 已冻结在 `docs/archive/`；当前进度以 `docs/current-status.md` 和 `CHANGELOG.md` 为准。
 
 ## 2. Git
 

@@ -1,6 +1,6 @@
 # Current Roadmap
 
-> Last updated: 2026-11-30
+> Last updated: 2026-12-01
 
 ## Current state
 
@@ -13,6 +13,8 @@ Mini Harness Core stage 6 is complete:
 - GitHub Actions passed on Ubuntu, macOS, and Windows for commit `01c1381`.
 - Cross-platform line endings are normalized through `.gitattributes` and Prettier `endOfLine: lf`.
 - Historical development records are frozen under `docs/archive/` and must not be read during normal development.
+- DeepSeek tool-call protocol conversion was fixed; real DeepSeek + Tavily search has been verified.
+- Authoritative current status is documented in `docs/current-status.md`.
 
 ## Missing capability map
 
@@ -114,14 +116,9 @@ The project is not yet a full crawler product. It does not include:
 - enhanced UI
 - database or distributed task queue
 
-## Next small stages
+## Next stages
 
-Choose exactly one at a time:
-
-1. Design WebSearch multi-backend composition: provider identity, URL normalization, deduplication, failure policy, timeout/cancellation, and `maxResults` semantics. Keep the first fusion strategy simple and explicit.
-2. Design the minimal Crawler Tools interface: Fetch / Parse / Extract boundaries, inputs, outputs, and safety limits; no network implementation in the design stage.
-3. Design LLM error classification for future retry and cancellation.
-4. Design Session persistence as an adapter boundary before selecting storage.
+The stage execution order is defined in `docs/development-guide.md` (stages A–I). This file retains the capability map only.
 
 ## Required verification
 

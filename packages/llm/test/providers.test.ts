@@ -176,4 +176,57 @@ describe('providers', () => {
       })
     }
   })
+
+  it('DeepSeek provider serializes assistant tool calls and tool results for the wire', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'final answer' } }] }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+    await provider.request({
+      systemPrompt: 'You are a helpful agent.',
+      messages: [
+        { role: 'system', content: 'Session system prompt.' },
+        { role: 'user', content: 'search Node.js' },
+        {
+          role: 'assistant',
+          content: 'searching',
+          toolCalls: [{ id: 'call-1', name: 'websearch', arguments: { query: 'node' } }],
+        },
+        {
+          role: 'tool',
+          toolCallId: 'call-1',
+          name: 'websearch',
+          content: '{"provider":"duckduckgo","query":"node","results":[]}',
+        },
+      ],
+      tools: [echoTool],
+    })
+
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
+      messages: Array<Record<string, unknown>>
+    }
+    expect(body.messages).toEqual([
+      { role: 'system', content: 'Session system prompt.' },
+      { role: 'user', content: 'search Node.js' },
+      {
+        role: 'assistant',
+        content: 'searching',
+        tool_calls: [
+          {
+            id: 'call-1',
+            type: 'function',
+            function: { name: 'websearch', arguments: '{"query":"node"}' },
+          },
+        ],
+      },
+      {
+        role: 'tool',
+        tool_call_id: 'call-1',
+        name: 'websearch',
+        content: '{"provider":"duckduckgo","query":"node","results":[]}',
+      },
+    ])
+  })
 })

@@ -25,7 +25,7 @@ export class DeepSeekProvider implements Provider {
         },
         body: JSON.stringify({
           model: this.options.model ?? 'deepseek-chat',
-          messages: withSystemMessage(request),
+          messages: toWireMessages(request),
           tools: request.tools.map((tool) => ({
             type: 'function',
             function: {
@@ -72,11 +72,43 @@ interface DeepSeekResponse {
   }>
 }
 
-function withSystemMessage(request: LlmRequest): LlmRequest['messages'] {
+function toWireMessages(request: LlmRequest): Array<Record<string, unknown>> {
   const hasSystemMessage = request.messages.some((message) => message.role === 'system')
-  return hasSystemMessage
+  const messages = hasSystemMessage
     ? request.messages
-    : [{ role: 'system', content: request.systemPrompt }, ...request.messages]
+    : [{ role: 'system' as const, content: request.systemPrompt }, ...request.messages]
+
+  return messages.map((message) => {
+    switch (message.role) {
+      case 'assistant': {
+        const toolCalls = message.toolCalls ?? []
+        if (toolCalls.length === 0) {
+          return { role: 'assistant', content: message.content }
+        }
+        return {
+          role: 'assistant',
+          content: message.content,
+          tool_calls: toolCalls.map((call) => ({
+            id: call.id,
+            type: 'function',
+            function: {
+              name: call.name,
+              arguments: JSON.stringify(call.arguments),
+            },
+          })),
+        }
+      }
+      case 'tool':
+        return {
+          role: 'tool',
+          tool_call_id: message.toolCallId,
+          name: message.name,
+          content: message.content,
+        }
+      default:
+        return { role: message.role, content: message.content }
+    }
+  })
 }
 
 function safeJson(value: string): Record<string, unknown> {

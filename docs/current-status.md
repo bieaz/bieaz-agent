@@ -1,0 +1,64 @@
+# Current Project Status
+
+> 更新时间：2026-12-01
+
+本文件是当前项目进度的权威说明。其他文档中的状态描述应与本文件一致。
+
+## 当前定位
+
+项目是一个可测试的 Agent Harness，已完成教师要求的最低实现基线。当前不是完整爬虫产品，但已具备真实模型工具调用闭环和基础网页搜索能力。
+
+## 已完成
+
+| 能力                     | 状态   | 说明                               |
+| ------------------------ | ------ | ---------------------------------- |
+| Runtime                  | 已完成 | Context、Plugin、EventDispatcher   |
+| Session / Message        | 已完成 | 内存 Session、结构化消息           |
+| Tool Registry / Executor | 已完成 | 注册、查找、执行、参数校验、超时   |
+| Agent Loop               | 已完成 | 工具调用闭环、`maxSteps`、事件     |
+| MockProvider             | 已完成 | 可脚本化，用于测试和演示           |
+| DeepSeekProvider         | 已完成 | 工具调用协议转换已修复             |
+| WebSearch 单后端         | 已完成 | DuckDuckGo、Tavily 二选一          |
+| WebSearch 多后端融合     | 未实现 | 尚需 provider 去重、融合和失败策略 |
+| WebFetch                 | 未实现 | 尚不能抓取页面或解析 HTML          |
+| TUI                      | 已完成 | 最小交互入口，保持冻结             |
+| Demo                     | 已完成 | 离线可复现搜索闭环                 |
+| CI                       | 已完成 | Ubuntu、macOS、Windows 通过        |
+
+## 最近验证
+
+- `npm run check` 通过：格式检查、类型检查、53 个测试、构建。
+- 真实环境验证：加载 `.env` 后启动 `npm run dev`，输入搜索任务，返回 `status: completed` 和 Tavily 搜索结果。
+- GitHub Actions 三个平台均通过。
+
+## 未完成
+
+- WebFetch 与页面抓取；
+- Crawler Tools：Fetch / Parse / Extract；
+- Crawler Agent 策略层；
+- WebSearch 多后端融合；
+- Session / Run 持久化；
+- LLM 重试、取消、错误分类；
+- 任务队列与资源限制；
+- 可观测性；
+- 端到端爬虫 Demo 与 UI 增强。
+
+## 已知限制
+
+- WebSearch 是最简实现，尚未做多后端融合。
+- DuckDuckGo 在某些网络环境下可能无法访问。
+- TUI 保持教师最低要求。
+- 当前没有页面抓取、解析和字段提取能力。
+- `.env` 不会被 Node.js 自动读取，启动前需要 `source .env`。
+
+## 下一步
+
+按 `docs/development-guide.md` 的 A–I 阶段推进。当前应先完成阶段 A 的剩余工程收尾，再进入 Agent Core 可靠性强化与 WebSearch / WebFetch 能力扩展。
+
+## 相关文档
+
+- `README.md`
+- `docs/architecture.md`
+- `docs/development-guide.md`
+- `docs/release-checklist.md`
+- `docs/archive/2026-12-01/`（历史记录）

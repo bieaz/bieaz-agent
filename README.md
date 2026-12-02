@@ -1,37 +1,196 @@
 # Crawler Agent
 
-> **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
-> 一个面向学习、测试和后续爬虫任务的小型 Agent Harness。当前已达到教师要求的
-> **最低实现基线**：插件化 Runtime、Session、Tools、Agent Loop、DeepSeek / Mock Provider、
-> WebSearch Tool 和基础 TUI。后续方向是以可插拔能力扩展出完整爬虫 Agent，而不是把功能内置进 Core。
+一个小型、可测试、面向学习和后续爬虫任务的 Agent Harness。
 
-## 当前状态
+项目当前已达成教师要求的最低实现基线：插件化 Runtime、Session、Tool Registry / Executor、Agent Loop、DeepSeek / Mock Provider、WebSearch 工具和基础 TUI。后续方向是通过可插拔能力逐步扩展为完整爬虫 Agent，而不是把业务功能写进 Core。
 
-> 教师要求是最低基线。后续开发优先扩展可插拔能力和工具边界，不继续增强 TUI。
+## 目录
 
-- Runtime 提供 Context / Plugin / EventDispatcher。
-- Core 提供 Session、Tool Registry / Executor 和 Agent Loop。
-- LLM 适配器支持 MockProvider 和 DeepSeekProvider。
-- WebSearch 预设支持 DuckDuckGo（默认，无 Key）和 Tavily（可选）。
-- TUI 使用 Node.js 内置 readline，可以启动一次 websearch 工具闭环；它仅满足教师要求，后续冻结，不在功能完善前继续扩展。
-- Preset 插件采用 DSH 的“预设组装能力，而不是在应用里手写装配”思想，但保留为轻量插件。
+- [当前进度](#当前进度)
+- [项目定位](#项目定位)
+- [技术栈](#技术栈)
+- [系统架构](#系统架构)
+- [核心工作逻辑](#核心工作逻辑)
+- [完整调用循环](#完整调用循环)
+- [快速开始](#快速开始)
+- [配置 API Key](#配置-api-key)
+- [使用 TUI](#使用-tui)
+- [可复现 Demo](#可复现-demo)
+- [常用命令](#常用命令)
+- [项目结构](#项目结构)
+- [工具调用与扩展](#工具调用与扩展)
+- [开发逻辑与约束](#开发逻辑与约束)
+- [技术方向](#技术方向)
+- [当前边界与安全说明](#当前边界与安全说明)
+- [贡献与开发约定](#贡献与开发约定)
+- [License](#license)
 
-## 环境要求
+## 当前进度
 
-- Node.js 22 或更高版本
-- npm 10 或更高版本
-- Git
+- 阶段 0–5：最小实现已落地，但不是完整产品形态。
+- 阶段 6：整理与发布收尾已完成；GitHub Actions 在 Ubuntu、macOS、Windows 通过。
+- 阶段 6 后补充：已修复 DeepSeek 工具调用协议转换问题，真实 DeepSeek + Tavily 搜索可返回结果。详见 [`docs/current-status.md`](docs/current-status.md)。
+- 当前还不是完整爬虫产品，尚未包含 Fetch / Parse / Extract、持久化和完整抓取策略。
+- 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
+
+## 项目定位
+
+本项目提供的是一个 **Agent 运行基座**：
+
+- Runtime：Context、Plugin、EventDispatcher；
+- Core：Session、Message、Tool Registry / Executor、Agent Loop；
+- LLM Adapter：MockProvider、DeepSeekProvider；
+- WebSearch：DuckDuckGo（默认）、Tavily（可选）；
+- TUI：基于 Node.js 内置 readline 的最小终端入口。
+
+它强调模块边界和可测试性，而不是一次性堆叠功能。
+
+## 技术栈
+
+| 层面     | 技术                             |
+| -------- | -------------------------------- |
+| 运行时   | Node.js 22+                      |
+| 语言     | TypeScript，ESM，`strict` 模式   |
+| 包管理   | npm 10+，npm workspaces          |
+| 构建     | `tsc -b`，project references     |
+| 测试     | Vitest                           |
+| 开发执行 | tsx                              |
+| 格式化   | Prettier                         |
+| TUI      | Node.js 内置 `readline/promises` |
+| CI       | GitHub Actions                   |
+
+项目没有引入 Web 框架、数据库或大型运行时依赖。
+
+## 系统架构
+
+### 分层与依赖方向
+
+```text
+apps/*
+  demo/                  无交互验证入口
+  tui/                   终端交互入口
+
+packages/
+  runtime/               Context、Plugin、EventDispatcher
+  core/                  Session、Tools、Agent Loop、统一 LLM 类型
+  llm/                   MockProvider、DeepSeekProvider
+  tools-websearch/       WebSearch 工具、搜索客户端、Preset Plugin
+  tools-echo/            最小 Echo Preset Plugin，作为插件开发示例
+  tui-core/              Harness 组装层与 preset 注册表
+  shared/                面向应用的公共导出层
+```
+
+依赖方向保持单向：
+
+```text
+apps/* -> tui-core -> core / runtime / llm / tools-websearch
+tools-websearch -> core / runtime
+tools-echo -> core / runtime
+llm -> core
+core -> runtime
+```
+
+Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实现。
+
+## 核心工作逻辑
+
+### Runtime
+
+`packages/runtime` 提供：
+
+- `Context`：类型化服务容器；
+- `Plugin`：`install(context)` 和可选 `dispose(context)`；
+- `EventDispatcher`：Agent 事件发布与订阅。
+
+### Session
+
+`packages/core/src/session` 使用内存 Session 保存：
+
+- system / user / assistant / tool 消息；
+- 每次 Agent 运行的记录。
+
+### Tools
+
+`packages/core/src/tools` 提供：
+
+- `ToolRegistry`：注册、查找和列出工具；
+- `ToolExecutor`：执行工具、参数校验、超时和结构化错误；
+- `ToolDefinition`：工具名称、描述、参数 schema 和执行函数。
+
+### Agent Loop
+
+`packages/core/src/agent` 维护最小闭环：
+
+1. 创建 Session；
+2. 写入 system 和 user 消息；
+3. 调用 Provider；
+4. 如果 Provider 返回 `final`，写入答案并结束；
+5. 如果返回 `tool-calls`，逐个执行工具并把结果写回 Session；
+6. 重复请求，直到得到最终答案、达到 `maxSteps` 或失败。
+
+## 完整调用循环
+
+```mermaid
+flowchart TD
+  A[用户输入] --> B[createMiniHarness 创建 Session]
+  B --> C[AgentLoop 写入 system + user 消息]
+  C --> D[Provider.request]
+  D --> E{响应类型}
+  E -->|final| F[写入最终答案]
+  F --> G[agent.completed]
+  E -->|tool-calls| H[遍历 toolCalls]
+  H --> I[ToolExecutor 执行工具]
+  I --> J[工具结果写入 Session]
+  J --> C
+  I -->|失败| K[tool.failed]
+  K --> J
+  C -->|异常| L[agent.failed]
+  C -->|超过 maxSteps| M[max-steps-reached]
+```
+
+文字流程：
+
+```text
+用户输入
+  -> createMiniHarness() 创建 Session
+  -> AgentLoop 写入 system + user 消息
+  -> Provider 返回 final 或 tool-calls
+  -> 如果是 tool-calls：
+       ToolExecutor 通过 ToolRegistry 执行工具
+       工具结果追加到 Session
+       Provider 继续请求
+  -> final answer / max-steps-reached / failed
+```
+
+### WebSearch 调用循环
+
+```text
+用户搜索任务
+  -> Provider 决定是否调用 websearch 以及 query / maxResults
+  -> ToolExecutor 调用 websearch 工具
+  -> WebSearchClient 请求 DuckDuckGo 或 Tavily
+  -> 搜索结果 JSON 写回 Session
+  -> Provider 基于结果生成最终回答
+```
 
 ## 快速开始
 
+环境要求：
+
+- Node.js 22+
+- npm 10+
+- Git
+
 ```sh
 npm ci
-npm run build
-npm run check
 npm run dev
 ```
 
-默认没有 API Key 时，TUI 使用 MockProvider 和 DuckDuckGo。复制环境变量模板后可切换真实服务：
+默认没有 API Key 时，TUI 使用 MockProvider 和 DuckDuckGo，首次输入可演示一次工具闭环。
+
+## 配置 API Key
+
+需要真实模型或 Tavily 搜索时，复制模板并填写：
 
 ```sh
 cp .env.example .env
@@ -44,9 +203,36 @@ cp .env.example .env
 | `DEEPSEEK_MODEL`    | 可选；默认 `deepseek-chat`                       |
 | `TAVILY_API_KEY`    | 可选；设置后优先使用 Tavily，否则使用 DuckDuckGo |
 
-> Node.js 不会自动读取 `.env`；使用 `set -a; source .env; set +a; npm start`，或在启动命令前导出变量。
+Node.js 不会自动读取 `.env`。启动前在当前 shell 中加载：
 
-## TUI 使用
+```sh
+set -a
+source .env
+set +a
+```
+
+确认 Key 已生效：
+
+```sh
+node -e "console.log(process.env.DEEPSEEK_API_KEY ? 'DEEPSEEK_API_KEY=SET' : 'DEEPSEEK_API_KEY=UNSET')"
+```
+
+然后启动：
+
+```sh
+npm run dev
+```
+
+### 编译产物启动
+
+如果需要运行编译后的 TUI：
+
+```sh
+npm run build
+npm start
+```
+
+## 使用 TUI
 
 启动后输入任务并回车：
 
@@ -90,13 +276,13 @@ npm run build
 npm run check
 ```
 
-## 阶段状态
+`npm run check` 等价于：
 
-- 阶段 0–5：最小实现已落地，但不是完整产品形态。
-- 阶段 6：已完成；GitHub Actions 在 Ubuntu / macOS / Windows 通过。后续开发以 `docs/current-roadmap.md` 为准。
-- 原始阶段路线已冻结在 `docs/archive/`；日常开发只读取 `docs/README.md` 与 `docs/current-roadmap.md`，真实进度以活跃 progress 记录和 `CHANGELOG.md` 为准。
+```text
+format:check -> typecheck -> test -> build
+```
 
-## 目录
+## 项目结构
 
 ```text
 apps/
@@ -110,13 +296,27 @@ packages/
   tools-echo/            最小 Echo 插件，作为后续插件开发规范示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出
-docs/                    架构、阶段路线与发布检查清单
+docs/                    架构、路线、约束与进度记录
 .github/workflows/       GitHub Actions CI
 ```
 
-## 扩展方式
+## 工具调用与扩展
 
-新增工具或能力时，建议实现一个 Preset Plugin：
+### 谁决定工具调用
+
+- 设置了 `DEEPSEEK_API_KEY`：由 DeepSeek 模型决定是否调用 `websearch`，以及 `query` 和 `maxResults`。
+- 没有设置 `DEEPSEEK_API_KEY`：由 `MockProvider` 返回固定工具调用，用于测试和演示。
+- Agent Loop 本身不决定工具调用，只执行 Provider 返回的 `toolCalls`。
+
+### 搜索后端选择
+
+- 设置了 `TAVILY_API_KEY`：使用 Tavily；
+- 否则使用 DuckDuckGo；
+- 搜索后端由应用层根据环境变量选择，不是模型决定的。
+
+### 新增工具
+
+新增工具或能力时，应实现 Preset Plugin，而不是修改 Core：
 
 ```ts
 import { definePlugin } from '@crawler-agent/runtime/index.js'
@@ -128,15 +328,65 @@ const myPreset = definePlugin('my-tool', (context) => {
 })
 ```
 
-当前 `websearch` preset 就是这个模式。Core 不依赖具体业务工具；后续爬虫 Fetch / Parse / Extract
-可以按同样方式加入，保持内核边界清晰。
+`websearch` preset 就是这一模式。后续 Crawler Fetch / Parse / Extract 可以按同样方式接入。
 
-## 安全边界
+## 开发逻辑与约束
 
-当前 WebSearch 是最简实现。接入真实爬虫前，还需要增加：
+- 每次只推进一个明确的小阶段或小模块。
+- 每个阶段必须有目标、边界、验收标准和测试。
+- 阶段记录放在 `docs/progress/`，编号递增。
+- 新工具实现 `ToolDefinition`，通过 Preset Plugin 注册。
+- 新模型实现 `Provider`。
+- 新搜索或外部服务实现对应 Client 接口。
+- 应用层只组装，不复制 Core 逻辑。
+- 不擅自 commit、push 或修改历史；提交信息使用 Conventional Commits，并在用户确认后执行。
+- TUI 已满足教师最低要求，保持冻结，不继续扩展。
+
+## 技术方向
+
+按 `docs/development-guide.md`，后续能力优先级如下：
+
+1. Crawler Tools：URL 校验、Fetch、HTML 解析、字段提取、链接发现、响应大小和超时限制。
+2. Crawler Agent：任务描述、URL 队列、深度 / 结果数限制、去重、中断与恢复。
+3. Persistence：Session、运行记录、结果存储和恢复。
+4. LLM Robustness：错误分类、重试、超时、取消、流式输出和成本统计。
+5. Task Execution：长任务、任务队列、状态和资源限制。
+6. UI / CLI：更丰富的 CLI 或 Web UI。
+7. Safety：`robots.txt`、域名策略、速率控制、私网防护和凭据脱敏。
+
+每次只选择一个小阶段推进。
+
+## 当前边界与安全说明
+
+当前 WebSearch 是最简实现，尚未实现真正的页面抓取和解析。
+
+接入真实爬虫前，还需要增加：
 
 - URL 校验和重定向限制；
 - 响应大小和超时限制；
 - 私有网络访问防护；
 - 凭据脱敏与日志安全；
 - 站点规则和速率控制。
+
+## 贡献与开发约定
+
+- 新开发先阅读 `docs/architecture.md`、`docs/development-constraints.md`、`docs/current-status.md` 和 `docs/development-guide.md`。
+- 历史阶段路线已冻结在 `docs/archive/`；日常开发不读取归档内容。
+- 每个阶段完成前至少执行：
+
+```sh
+npm run check
+```
+
+- 干净环境验证：
+
+```sh
+npm ci
+npm run build
+npm run check
+node apps/demo/dist/index.js
+```
+
+## License
+
+当前仓库尚未包含 `LICENSE` 文件。使用、复制或分发前，请先补充明确的许可证。

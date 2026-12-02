@@ -2,7 +2,7 @@
 
 > **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
 > 本文档记录当前实现的真实架构。原始阶段路线已冻结在 `docs/archive/`，本文件不依赖历史日志作为当前事实。
-> 后续会话开发前应先阅读本文件和 `docs/development-constraints.md`。
+> 后续会话开发前应先阅读本文件、`docs/development-constraints.md`、`docs/current-status.md` 和 `docs/development-guide.md`。
 
 ## 1. 当前分层
 
@@ -103,15 +103,15 @@ toolRegistry -> ToolRegistry
 
 ## 6. 阶段对应关系
 
-| 阶段                | 当前状态   | 对应实现                                                                                           |
-| ------------------- | ---------- | -------------------------------------------------------------------------------------------------- |
-| 0 源码调研与环境    | 完成       | workspace、TS/ESM/Vitest 链路；历史分析见归档                                                      |
-| 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序                             |
-| 2 Session / Message | 收官完成   | `packages/core/src/session`：内存 Session、结构化消息和 System Prompt 历史真源；验收见 `0003`      |
-| 3 Tools             | 收官完成   | `packages/core/src/tools`：注册、查找、执行、运行时参数校验和结构化错误边界                        |
-| 4 LLM Adapter       | 收官完成   | `packages/llm`：MockProvider 可脚本化、DeepSeekProvider 协议转换和错误边界                         |
-| 5 Agent Loop        | 收官完成   | `packages/core/src/agent`：最小闭环、`maxSteps`、事件和 Provider 失败路径测试                      |
-| 6 整理与发布        | 待验收     | README、CHANGELOG、架构文档、统一命令、发布检查清单、CI 和离线 Demo 测试已具备；待完成干净环境记录 |
+| 阶段                | 当前状态   | 对应实现                                                                                      |
+| ------------------- | ---------- | --------------------------------------------------------------------------------------------- |
+| 0 源码调研与环境    | 完成       | workspace、TS/ESM/Vitest 链路；历史分析见归档                                                 |
+| 1 Mini Runtime      | 完善版完成 | `packages/runtime`：类型化服务、异步插件、事件契约、生命周期与依赖顺序                        |
+| 2 Session / Message | 收官完成   | `packages/core/src/session`：内存 Session、结构化消息和 System Prompt 历史真源；验收见 `0003` |
+| 3 Tools             | 收官完成   | `packages/core/src/tools`：注册、查找、执行、运行时参数校验和结构化错误边界                   |
+| 4 LLM Adapter       | 收官完成   | `packages/llm`：MockProvider 可脚本化、DeepSeekProvider 协议转换和错误边界                    |
+| 5 Agent Loop        | 收官完成   | `packages/core/src/agent`：最小闭环、`maxSteps`、事件和 Provider 失败路径测试                 |
+| 6 整理与发布        | 完成       | README、CHANGELOG、架构文档、统一命令、发布检查清单、CI、离线 Demo 测试和干净环境记录已完成   |
 
 ### 与阶段文档的差异
 
@@ -139,10 +139,4 @@ packages/crawler-tools/
 
 但不要新建顶级 `plugins/` 目录。
 
-后续优先扩展顺序仍以原路线为准：
-
-1. 在 CI 和干净环境验收通过后关闭阶段 6；
-2. 设计 Crawler Tools 的最小接口边界；
-3. 增加 Crawler Tools preset；
-4. 增加 Session 持久化适配器；
-5. 完善 TUI。
+后续阶段顺序以 `docs/development-guide.md` 为准。当前项目进度以 `docs/current-status.md` 为权威说明。
