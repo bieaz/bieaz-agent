@@ -178,12 +178,18 @@ flowchart TD
 环境要求：
 
 - Node.js 22+
-- npm 10+
+- npm 10+（`package.json` 中固定 `npm@10.9.9`）
 - Git
 
 ```sh
 npm ci
 npm run dev
+```
+
+如只需验证仓库可复现，可运行：
+
+```sh
+npm run verify:clean
 ```
 
 默认没有 API Key 时，TUI 使用 MockProvider 和 DuckDuckGo，首次输入可演示一次工具闭环。
@@ -251,10 +257,16 @@ status: completed
 
 ## 可复现 Demo
 
-Demo 默认使用 MockProvider 和真实 DuckDuckGo。无网络时，自动化测试会注入固定搜索响应验证完整工具调用闭环：
+Demo 默认使用 MockProvider 和固定假搜索响应，不访问外网，因此可在离线环境复现完整工具调用闭环：
 
 ```sh
 npm test -- apps/demo/test/demo.test.ts
+```
+
+如需让 demo 显式使用真实 DuckDuckGo：
+
+```sh
+CRAWLER_DEMO_LIVE=1 node apps/demo/dist/index.js
 ```
 
 CI 会额外执行：
@@ -274,6 +286,7 @@ npm run typecheck
 npm test
 npm run build
 npm run check
+npm run verify:clean
 ```
 
 `npm run check` 等价于：
@@ -389,4 +402,4 @@ node apps/demo/dist/index.js
 
 ## License
 
-当前仓库尚未包含 `LICENSE` 文件。使用、复制或分发前，请先补充明确的许可证。
+本项目使用 [MIT License](LICENSE)。

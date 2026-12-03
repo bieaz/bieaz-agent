@@ -3,8 +3,28 @@ import { createMiniHarness } from '@crawler-agent/tui-core/index.js'
 import { createMockProvider } from '@crawler-agent/llm/index.js'
 import type { WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
 
+export function createReproducibleSearchResponse(): Response {
+  return new Response(
+    JSON.stringify({
+      RelatedTopics: [
+        {
+          FirstURL: 'https://example.com/nodejs-crawler',
+          Text: 'Node.js crawler guide - reproducible example',
+        },
+      ],
+    }),
+    { headers: { 'content-type': 'application/json' } },
+  )
+}
+
 export function createDemoSearchClient(fetchImpl: typeof fetch): WebSearchClient {
   return new DuckDuckGoClient({ fetchImpl })
+}
+
+export function createOfflineDemoSearchClient(): WebSearchClient {
+  return new DuckDuckGoClient({
+    fetchImpl: () => Promise.resolve(createReproducibleSearchResponse()),
+  })
 }
 
 export async function runDemo(searchClient: WebSearchClient) {
@@ -27,7 +47,10 @@ export async function runDemo(searchClient: WebSearchClient) {
   return result
 }
 
-void runDemo(new DuckDuckGoClient()).catch((error) => {
+const searchClient =
+  process.env.CRAWLER_DEMO_LIVE === '1' ? new DuckDuckGoClient() : createOfflineDemoSearchClient()
+
+void runDemo(searchClient).catch((error) => {
   console.error(error instanceof Error ? error.message : error)
   process.exitCode = 1
 })

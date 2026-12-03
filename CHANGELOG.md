@@ -7,6 +7,12 @@
 
 ### Added
 
+- 阶段 A：新增 MIT `LICENSE`。
+- 阶段 A：`package.json` 增加 `packageManager` 固定 npm 版本，`engines` 增加 npm 下限。
+- 阶段 A：新增 `npm run verify:clean` 一键验收脚本。
+- 阶段 A：`apps/demo` 默认改为离线固定响应，`CRAWLER_DEMO_LIVE=1` 时使用真实 DuckDuckGo。
+- 文档：`docs/development-guide.md` 增加工程脚本说明。
+
 - Runtime：类型化 `ServiceToken<T>` / `createServiceToken<T>()`。
 - Runtime：插件 `dependencies` 声明、`installPlugins()` 确定性排序和循环依赖检测。
 - Runtime：插件异步安装、`dispose` 生命周期、`Context.onDispose()`。
@@ -21,10 +27,13 @@
 - 发布：`docs/release-checklist.md`。
 - 发布：GitHub Actions 三平台 CI。
 - 文档：`docs/progress/0007-cleanup-and-release.md`。
+- 文档：`docs/progress/0008-phase-a-release-baseline.md`。
 - Agent Loop：Provider `request throws` 失败路径测试。
 - LLM：MockProvider 支持按轮次预设 response / error 的脚本数组。
 - Tools：`ToolPropertySchema` 和最小运行时参数校验。
 - `.gitignore` 增加中文说明注释。
+- 文档：`docs/superpowers/specs/2026-12-02-phase-a-release-baseline-design.md`。
+- 文档：`docs/superpowers/plans/2026-12-02-phase-a-release-baseline.md`。
 
 ### Changed
 

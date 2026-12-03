@@ -61,6 +61,19 @@ node apps/demo/dist/index.js
 
 全部通过，且 `git status` 干净或每个未提交改动都已理解。
 
+## 工程脚本说明
+
+### `npm run verify:clean`
+
+- **做什么**：从干净依赖开始做一次完整、可复现的验收。执行顺序为
+  `npm ci`、`npm run build`、`npm run check`、`node apps/demo/dist/index.js`。
+- **什么时候用**：阶段收尾、发布前验证，或需要在本地复现 CI 核心检查时。
+- **如何使用**：在仓库根目录执行 `npm run verify:clean`。`npm ci` 会先按
+  `package-lock.json` 重建 `node_modules`，因此首次运行前确保 Node.js 22+、npm 10+ 可用。
+- **与 `npm run check` 的区别**：`check` 只做格式检查、类型检查、测试和构建；
+  `verify:clean` 在此基础上增加了 `npm ci` 的干净依赖安装和
+  `node apps/demo/dist/index.js` 的离线 demo 验收。
+
 ## 阶段 B：Agent Core 可靠性强化
 
 ### 目标
