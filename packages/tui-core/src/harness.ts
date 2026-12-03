@@ -1,4 +1,4 @@
-import { createAgentLoop } from '@crawler-agent/core/index.js'
+import { createAgentLoop, DEFAULT_SYSTEM_PROMPT } from '@crawler-agent/core/index.js'
 import {
   createSession,
   createToolExecutor,
@@ -43,7 +43,7 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
     registry,
     executor,
     events,
-    systemPrompt: options.systemPrompt ?? 'You are a helpful agent.',
+    systemPrompt: options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
   })
 
   context.set(toolRegistryToken, registry)

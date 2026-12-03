@@ -5,12 +5,9 @@ import type { ServiceToken } from './token.js'
 export interface Context {
   readonly events: EventDispatcher<EventMap>
   set<T>(token: ServiceToken<T>, value: T): void
-  set(key: string, value: unknown): void
   get<T>(token: ServiceToken<T>): T | undefined
-  get<T>(key: string): T | undefined
   require<T>(token: ServiceToken<T>): T
-  require<T>(key: string): T
-  has(key: string | ServiceToken<unknown>): boolean
+  has(key: ServiceToken<unknown>): boolean
   onDispose(callback: () => void | Promise<void>): void
   use(plugin: Plugin): Promise<void>
   isInstalled(name: string): boolean
@@ -30,12 +27,11 @@ export function createContext(events: EventDispatcher<EventMap>): Context {
   let installing: PluginRecord | undefined
   let disposed = false
 
-  const keyOf = (key: string | ServiceToken<unknown>): string =>
-    typeof key === 'string' ? key : key.key
+  const keyOf = (key: ServiceToken<unknown>): string => key.key
 
   const context: Context = {
     events,
-    set<T>(key: string | ServiceToken<T>, value: T): void {
+    set<T>(key: ServiceToken<T>, value: T): void {
       if (disposed) {
         throw new Error('context is disposed')
       }

@@ -88,7 +88,79 @@ describe('agent loop', () => {
     })
     const result = await loop.run(createSession('test'), 'run')
     expect(result.status).toBe('completed')
-    expect(result.toolCalls[0]?.name).toBe('missing')
+    expect(result.toolCalls[0]?.call.name).toBe('missing')
+  })
+
+  it('records tool call results and the emitted event sequence', async () => {
+    const registry = createToolRegistry()
+    registry.register(echoTool)
+    const events = createEventDispatcher<AgentEventMap>()
+    const loop = createAgentLoop({
+      provider: providerScript(),
+      registry,
+      executor: createToolExecutor(registry),
+      events,
+    })
+    const session = createSession('recorded')
+    const result = await loop.run(session, 'call echo')
+
+    expect(result.toolCalls).toEqual([
+      {
+        call: { id: '1', name: 'echo', arguments: { value: 'hello' } },
+        result: { content: 'echo:hello' },
+        durationMs: expect.any(Number),
+      },
+    ])
+    expect(result.events?.map((event) => event.type)).toEqual([
+      'agent.started',
+      'agent.step',
+      'tool.called',
+      'tool.completed',
+      'agent.step',
+      'agent.completed',
+    ])
+    const run = session.records().find((record) => record.kind === 'run')?.run
+    expect(run?.events?.map((event) => event.type)).toEqual([
+      'agent.started',
+      'agent.step',
+      'tool.called',
+      'tool.completed',
+      'agent.step',
+      'agent.completed',
+    ])
+  })
+
+  it('records tool failures in the run record', async () => {
+    const registry = createToolRegistry()
+    const events = createEventDispatcher<AgentEventMap>()
+    let step = 0
+    const provider: Provider = {
+      async request() {
+        step++
+        if (step === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'missing', name: 'missing', arguments: {} }],
+          }
+        }
+        return { type: 'final', content: 'recovered' }
+      },
+    }
+    const loop = createAgentLoop({
+      provider,
+      registry,
+      executor: createToolExecutor(registry),
+      events,
+    })
+    const result = await loop.run(createSession('recorded-failure'), 'run')
+
+    expect(result.status).toBe('completed')
+    expect(result.toolCalls[0]).toEqual(
+      expect.objectContaining({
+        call: { id: 'missing', name: 'missing', arguments: {} },
+        result: { content: 'tool not found: missing', isError: true },
+      }),
+    )
   })
 
   it('returns a failed result when the provider request throws', async () => {
@@ -113,13 +185,15 @@ describe('agent loop', () => {
 
     const result = await loop.run(session, 'run')
 
-    expect(result).toEqual({
-      status: 'failed',
-      steps: 1,
-      answer: '',
-      toolCalls: [],
-      error: 'model request failed',
-    })
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        steps: 1,
+        answer: '',
+        toolCalls: [],
+        error: 'model request failed',
+      }),
+    )
     expect(session.messages()).toEqual([
       { role: 'system', content: 'You are a helpful agent.' },
       { role: 'user', content: 'run' },
@@ -127,18 +201,98 @@ describe('agent loop', () => {
     expect(failedEvent).toEqual({ sessionId: 'provider-failure', error: 'model request failed' })
     const runRecords = session.records().filter((record) => record.kind === 'run')
     expect(runRecords).toHaveLength(1)
+    expect(runRecords[0]?.run?.events?.map((event) => event.type)).toEqual([
+      'agent.started',
+      'agent.step',
+      'agent.failed',
+    ])
     expect(runRecords[0]).toEqual(
       expect.objectContaining({
         kind: 'run',
-        run: {
+        run: expect.objectContaining({
           status: 'failed',
           steps: 1,
           answer: '',
           toolCalls: [],
           error: 'model request failed',
-        },
+        }),
       }),
     )
+  })
+
+  it('returns failed for invalid provider responses', async () => {
+    const registry = createToolRegistry()
+    const events = createEventDispatcher<AgentEventMap>()
+    const provider: Provider = {
+      async request() {
+        return null as unknown as ReturnType<Provider['request']> extends Promise<infer T>
+          ? T
+          : never
+      },
+    }
+    const loop = createAgentLoop({
+      provider,
+      registry,
+      executor: createToolExecutor(registry),
+      events,
+    })
+    const result = await loop.run(createSession('invalid'), 'run')
+    expect(result.status).toBe('failed')
+    expect(result.error).toBe('provider returned an invalid response')
+  })
+
+  it('returns failed for malformed final and tool-calls responses', async () => {
+    const registry = createToolRegistry()
+    const events = createEventDispatcher<AgentEventMap>()
+    let step = 0
+    const provider: Provider = {
+      async request() {
+        step++
+        if (step === 1) {
+          return { type: 'final', content: 123 } as unknown as ReturnType<
+            Provider['request']
+          > extends Promise<infer T>
+            ? T
+            : never
+        }
+        return { type: 'tool-calls', toolCalls: 'bad' } as unknown as ReturnType<
+          Provider['request']
+        > extends Promise<infer T>
+          ? T
+          : never
+      },
+    }
+    const loop = createAgentLoop({
+      provider,
+      registry,
+      executor: createToolExecutor(registry),
+      events,
+    })
+    const finalResult = await loop.run(createSession('bad-final'), 'run')
+    expect(finalResult.status).toBe('failed')
+    expect(finalResult.error).toBe('provider returned an invalid final response')
+
+    const toolResult = await loop.run(createSession('bad-tool-calls'), 'run')
+    expect(toolResult.status).toBe('failed')
+    expect(toolResult.error).toBe('provider returned an invalid tool-calls response')
+  })
+
+  it('does not duplicate an existing system message', async () => {
+    const registry = createToolRegistry()
+    const events = createEventDispatcher<AgentEventMap>()
+    const loop = createAgentLoop({
+      provider: providerScript(),
+      registry,
+      executor: createToolExecutor(registry),
+      events,
+      systemPrompt: 'Ignored prompt.',
+    })
+    const session = createSession('existing-system')
+    session.appendMessage({ role: 'system', content: 'Existing session prompt.' })
+    await loop.run(session, 'call echo')
+    expect(session.messages().filter((message) => message.role === 'system')).toEqual([
+      { role: 'system', content: 'Existing session prompt.' },
+    ])
   })
 
   it('stops at max steps', async () => {

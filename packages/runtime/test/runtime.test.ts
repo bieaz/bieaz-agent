@@ -197,4 +197,42 @@ describe('event dispatcher', () => {
     expect(events.listenerCount('ready')).toBe(0)
     expect(events.listenerCount()).toBe(1)
   })
+
+  it('isolates handler errors and continues dispatching to remaining handlers', async () => {
+    interface TestEvents {
+      ready: { value: number }
+    }
+    const onHandlerError = vi.fn()
+    const events = createEventDispatcher<TestEvents>({ onHandlerError })
+    const first = vi.fn().mockImplementation(() => {
+      throw new Error('handler failed')
+    })
+    const second = vi.fn()
+    events.on('ready', first)
+    events.on('ready', second)
+
+    await expect(events.emit('ready', { value: 1 })).resolves.toBeUndefined()
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(1)
+    expect(onHandlerError).toHaveBeenCalledTimes(1)
+    expect(onHandlerError.mock.calls[0]?.[0]).toBeInstanceOf(Error)
+    expect(onHandlerError.mock.calls[0]?.[1]).toMatchObject({ type: 'ready' })
+  })
+
+  it('does not propagate handler errors when no onHandlerError is configured', async () => {
+    interface TestEvents {
+      ready: { value: number }
+    }
+    const events = createEventDispatcher<TestEvents>()
+    const first = vi.fn().mockImplementation(() => {
+      throw new Error('handler failed')
+    })
+    const second = vi.fn()
+    events.on('ready', first)
+    events.on('ready', second)
+
+    await expect(events.emit('ready', { value: 1 })).resolves.toBeUndefined()
+    expect(first).toHaveBeenCalledTimes(1)
+    expect(second).toHaveBeenCalledTimes(1)
+  })
 })

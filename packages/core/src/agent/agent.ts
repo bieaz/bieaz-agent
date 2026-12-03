@@ -1,17 +1,19 @@
 import type { AssistantMessage } from '../session/index.js'
-import type { Provider } from '../llm.js'
-import type { ToolCall, ToolExecutor, ToolRegistry } from '../tools/index.js'
-import type { AgentEventDispatcher } from '../events.js'
-import type { RunRecord, Session } from '../session/index.js'
+import type { Provider, LlmResponse } from '../llm.js'
+import type { ToolExecutor, ToolRegistry } from '../tools/index.js'
+import type { AgentEventDispatcher, AgentEventMap } from '../events.js'
+import type { RecordedToolCall, RunEventRecord, RunRecord, Session } from '../session/index.js'
 import type { AgentStatus } from '../session/types.js'
+
+export const DEFAULT_SYSTEM_PROMPT = 'You are a helpful agent.'
 
 export interface AgentRunOptions {
   readonly maxSteps?: number
 }
 
-export interface AgentRunResult extends RunRecord {
+export type AgentRunResult = RunRecord & {
   readonly answer: string
-  readonly toolCalls: readonly ToolCall[]
+  readonly toolCalls: readonly RecordedToolCall[]
 }
 
 export interface AgentLoop {
@@ -32,9 +34,19 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       const maxSteps = options.maxSteps ?? 8
       let steps = 0
       let answer = ''
-      const toolCalls: ToolCall[] = []
-      await dependencies.events.emit('agent.started', { sessionId: session.id, input })
-      const systemPrompt = dependencies.systemPrompt ?? 'You are a helpful agent.'
+      const recordedToolCalls: RecordedToolCall[] = []
+      const recordedEvents: RunEventRecord[] = []
+
+      const emitAndRecord = async <K extends keyof AgentEventMap & string>(
+        type: K,
+        event: AgentEventMap[K],
+      ): Promise<void> => {
+        recordedEvents.push({ type, payload: event })
+        await dependencies.events.emit(type, event)
+      }
+
+      await emitAndRecord('agent.started', { sessionId: session.id, input })
+      const systemPrompt = dependencies.systemPrompt ?? DEFAULT_SYSTEM_PROMPT
       const hasSystemMessage = session.messages().some((message) => message.role === 'system')
       if (!hasSystemMessage) {
         session.appendMessage({ role: 'system', content: systemPrompt })
@@ -43,24 +55,31 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       try {
         while (steps < maxSteps) {
           steps++
-          await dependencies.events.emit('agent.step', { sessionId: session.id, step: steps })
+          await emitAndRecord('agent.step', { sessionId: session.id, step: steps })
           const response = await dependencies.provider.request({
             systemPrompt,
             messages: session.messages(),
             tools: dependencies.registry.list(),
           })
+          assertLlmResponse(response)
           if (response.type === 'final') {
             answer = response.content
             const message: AssistantMessage = { role: 'assistant', content: answer }
             session.appendMessage(message)
             const status: AgentStatus = 'completed'
-            const result: AgentRunResult = { status, steps, answer, toolCalls }
-            session.appendRun(result)
-            await dependencies.events.emit('agent.completed', {
+            await emitAndRecord('agent.completed', {
               sessionId: session.id,
               steps,
               answer,
             })
+            const result: AgentRunResult = {
+              status,
+              steps,
+              answer,
+              toolCalls: [...recordedToolCalls],
+              events: [...recordedEvents],
+            }
+            session.appendRun(result)
             return result
           }
           const assistant: AssistantMessage = {
@@ -70,12 +89,16 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           }
           session.appendMessage(assistant)
           for (const call of response.toolCalls) {
-            toolCalls.push(call)
-            await dependencies.events.emit('tool.called', {
+            await emitAndRecord('tool.called', {
               sessionId: session.id,
               name: call.name,
             })
             const execution = await dependencies.executor.execute(call)
+            recordedToolCalls.push({
+              call,
+              result: execution.result,
+              durationMs: execution.durationMs,
+            })
             session.appendMessage({
               role: 'tool',
               toolCallId: call.id,
@@ -83,28 +106,58 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
               content: execution.result.content,
               isError: execution.result.isError === true,
             })
-            await dependencies.events.emit(
-              execution.result.isError ? 'tool.failed' : 'tool.completed',
-              {
-                sessionId: session.id,
-                name: call.name,
-                durationMs: execution.durationMs,
-              },
-            )
+            await emitAndRecord(execution.result.isError ? 'tool.failed' : 'tool.completed', {
+              sessionId: session.id,
+              name: call.name,
+              durationMs: execution.durationMs,
+            })
           }
         }
         const status: AgentStatus = 'max-steps-reached'
-        const result: AgentRunResult = { status, steps, answer: '', toolCalls }
+        const result: AgentRunResult = {
+          status,
+          steps,
+          answer: '',
+          toolCalls: [...recordedToolCalls],
+          events: [...recordedEvents],
+        }
         session.appendRun(result)
         return result
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         const status: AgentStatus = 'failed'
-        const result: AgentRunResult = { status, steps, answer: '', toolCalls, error: message }
+        await emitAndRecord('agent.failed', { sessionId: session.id, error: message })
+        const result: AgentRunResult = {
+          status,
+          steps,
+          answer: '',
+          toolCalls: [...recordedToolCalls],
+          events: [...recordedEvents],
+          error: message,
+        }
         session.appendRun(result)
-        await dependencies.events.emit('agent.failed', { sessionId: session.id, error: message })
         return result
       }
     },
   }
+}
+
+function assertLlmResponse(response: unknown): asserts response is LlmResponse {
+  if (typeof response !== 'object' || response === null) {
+    throw new Error('provider returned an invalid response')
+  }
+  const candidate = response as { type?: unknown; content?: unknown; toolCalls?: unknown }
+  if (candidate.type === 'final') {
+    if (typeof candidate.content !== 'string') {
+      throw new Error('provider returned an invalid final response')
+    }
+    return
+  }
+  if (candidate.type === 'tool-calls') {
+    if (!Array.isArray(candidate.toolCalls)) {
+      throw new Error('provider returned an invalid tool-calls response')
+    }
+    return
+  }
+  throw new Error('provider returned an invalid response')
 }

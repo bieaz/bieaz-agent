@@ -6,5 +6,11 @@ export type {
   ToolMessage,
   UserMessage,
 } from './types.js'
-export type { RunRecord, Session, SessionRecord } from './session.js'
+export type {
+  RecordedToolCall,
+  RunEventRecord,
+  RunRecord,
+  Session,
+  SessionRecord,
+} from './session.js'
 export { createSession } from './session.js'

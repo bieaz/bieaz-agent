@@ -23,6 +23,13 @@ export type ToolPropertySchema =
       readonly type: 'boolean'
       readonly description?: string
     }
+  | {
+      readonly type: 'object'
+      readonly properties?: Readonly<Record<string, ToolPropertySchema>>
+      readonly required?: readonly string[]
+      readonly additionalProperties?: boolean
+      readonly description?: string
+    }
 
 export interface ToolCall {
   readonly id: string

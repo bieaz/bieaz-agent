@@ -77,49 +77,87 @@ function validateArguments(
 }
 
 function validateProperty(
-  key: string,
+  path: string,
   value: unknown,
   schema: ToolPropertySchema,
 ): string | undefined {
   switch (schema.type) {
     case 'string':
-      if (typeof value !== 'string') return `argument ${key} must be a string`
+      if (typeof value !== 'string') return `argument ${path} must be a string`
       if (schema.minLength !== undefined && value.length < schema.minLength) {
-        return `argument ${key} must contain at least ${schema.minLength} character(s)`
+        return `argument ${path} must contain at least ${schema.minLength} character(s)`
       }
       if (schema.maxLength !== undefined && value.length > schema.maxLength) {
-        return `argument ${key} must contain at most ${schema.maxLength} character(s)`
+        return `argument ${path} must contain at most ${schema.maxLength} character(s)`
       }
       if (schema.enum && !schema.enum.includes(value)) {
-        return `argument ${key} must be one of: ${schema.enum.join(', ')}`
+        return `argument ${path} must be one of: ${schema.enum.join(', ')}`
       }
       return undefined
     case 'number':
       if (typeof value !== 'number' || !Number.isFinite(value)) {
-        return `argument ${key} must be a finite number`
+        return `argument ${path} must be a finite number`
       }
-      return validateRange(key, value, schema.minimum, schema.maximum)
+      return validateRange(path, value, schema.minimum, schema.maximum)
     case 'integer':
       if (typeof value !== 'number' || !Number.isInteger(value)) {
-        return `argument ${key} must be an integer`
+        return `argument ${path} must be an integer`
       }
-      return validateRange(key, value, schema.minimum, schema.maximum)
+      return validateRange(path, value, schema.minimum, schema.maximum)
     case 'boolean':
-      return typeof value === 'boolean' ? undefined : `argument ${key} must be a boolean`
+      return typeof value === 'boolean' ? undefined : `argument ${path} must be a boolean`
+    case 'object':
+      return validateObjectProperty(path, value, schema)
   }
 }
 
+function validateObjectProperty(
+  path: string,
+  value: unknown,
+  schema: Extract<ToolPropertySchema, { type: 'object' }>,
+): string | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return `argument ${path} must be an object`
+  }
+  const required = schema.required ?? []
+  const missing = required.filter((key) => (value as Record<string, unknown>)[key] === undefined)
+  if (missing.length > 0) {
+    return `missing required arguments: ${missing.map((key) => `${path}.${key}`).join(', ')}`
+  }
+  const properties = schema.properties ?? {}
+  for (const [key, child] of Object.entries(value as Record<string, unknown>)) {
+    if (child === undefined) {
+      continue
+    }
+    if (!Object.hasOwn(properties, key)) {
+      if (schema.additionalProperties === false) {
+        return `unexpected argument: ${path}.${key}`
+      }
+      continue
+    }
+    const childSchema = properties[key]
+    if (!childSchema) {
+      continue
+    }
+    const error = validateProperty(`${path}.${key}`, child, childSchema)
+    if (error) {
+      return error
+    }
+  }
+  return undefined
+}
+
 function validateRange(
-  key: string,
+  path: string,
   value: number,
   minimum: number | undefined,
   maximum: number | undefined,
 ): string | undefined {
   if (minimum !== undefined && value < minimum) {
-    return `argument ${key} must be at least ${minimum}`
+    return `argument ${path} must be at least ${minimum}`
   }
   if (maximum !== undefined && value > maximum) {
-    return `argument ${key} must be at most ${maximum}`
+    return `argument ${path} must be at most ${maximum}`
   }
   return undefined
 }

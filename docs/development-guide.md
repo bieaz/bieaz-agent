@@ -265,7 +265,7 @@ runs/<run-id>/result.json
 1. 统一 LLM 错误分类；
 2. 重试和退避策略；
 3. Provider 超时；
-4. AbortSignal 取消；
+4. AbortSignal 取消（Agent Loop 与 Provider 之间透传 `AbortSignal`）；
 5. 流式输出；
 6. token / cost 统计；
 7. 任务队列；
@@ -295,7 +295,8 @@ runs/<run-id>/result.json
 6. token 使用量；
 7. 请求失败次数；
 8. 日志脱敏；
-9. trace 输出。
+9. trace 输出；
+10. Agent Loop 达到 `maxSteps` 时发出 `max-steps-reached` 事件。
 
 ### 完成标准
 
@@ -330,6 +331,20 @@ runs/<run-id>/result.json
 - Demo 可从输入到结构化结果完整运行；
 - run record 和事件日志可查看；
 - UI 通过应用边界访问 Core。
+
+## 核心代码优化待办（按阶段归档）
+
+| 优化项                                        | 建议阶段        | 说明                                                                   |
+| --------------------------------------------- | --------------- | ---------------------------------------------------------------------- |
+| Agent Loop 响应校验细化                       | 阶段 B 收尾补丁 | `assertLlmResponse` 逐个校验 `id`、`name`、`arguments`。               |
+| Context 生命周期错误隔离                      | 阶段 B 收尾补丁 | `rollback` / `dispose` 中单个 disposer 抛错不中断后续清理。            |
+| ToolExecutor 默认 `additionalProperties` 策略 | 阶段 B 收尾补丁 | 统一默认策略，避免新工具漏写导致 unknown 字段静默通过。                |
+| DeepSeek 非法 tool_calls 参数处理             | 阶段 B 收尾补丁 | 对非法 JSON 参数返回结构化错误或跳过，而不是回退为 `{ value }`。       |
+| Mini Harness session id 唯一性                | 阶段 F          | 改用 `crypto.randomUUID()`，避免高并发 session id 冲突。               |
+| Run / Session 标识与时间戳                    | 阶段 F / H      | 增加 `runId`、`startedAt`、`completedAt`，供持久化和观测使用。         |
+| ToolExecutor 超时可控与取消                   | 阶段 G          | Mini Harness 暴露 timeout；Agent Loop 与 Provider 透传 `AbortSignal`。 |
+| Provider / Agent 之间取消透传                 | 阶段 G          | 与 ToolExecutor 取消一起在任务执行鲁棒性阶段落地。                     |
+| Agent Loop 事件补全                           | 阶段 H          | 达到 `maxSteps` 时发出 `max-steps-reached` 事件。                      |
 
 ## 暂缓项
 

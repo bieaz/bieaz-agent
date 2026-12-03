@@ -1,4 +1,5 @@
 import type { AgentStatus, Message } from './types.js'
+import type { ToolCall, ToolResult } from '../tools/index.js'
 
 export interface SessionRecord {
   readonly seq: number
@@ -8,10 +9,24 @@ export interface SessionRecord {
   readonly run?: RunRecord
 }
 
+export interface RecordedToolCall {
+  readonly call: ToolCall
+  readonly result: ToolResult
+  readonly durationMs: number
+}
+
+export interface RunEventRecord {
+  readonly type: string
+  readonly payload: unknown
+}
+
 export interface RunRecord {
   readonly status: AgentStatus
   readonly steps: number
   readonly error?: string
+  readonly answer?: string
+  readonly toolCalls?: readonly RecordedToolCall[]
+  readonly events?: readonly RunEventRecord[]
 }
 
 export interface Session {

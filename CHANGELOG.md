@@ -12,6 +12,13 @@
 - 阶段 A：新增 `npm run verify:clean` 一键验收脚本。
 - 阶段 A：`apps/demo` 默认改为离线固定响应，`CRAWLER_DEMO_LIVE=1` 时使用真实 DuckDuckGo。
 - 文档：`docs/development-guide.md` 增加工程脚本说明。
+- 阶段 B：EventDispatcher 支持 `onHandlerError`，单个 handler 异常不影响其他 handler。
+- 阶段 B：`Context` 移除字符串服务键，只保留 `ServiceToken<T>`。
+- 阶段 B：`ToolPropertySchema` 增加递归 `object` 参数校验。
+- 阶段 B：`RunRecord` 记录工具调用结果、失败原因和事件序列。
+- 阶段 B：Agent Loop 增加 Provider 非法响应运行时校验。
+- 阶段 B 优化：Run Record 的 `events` 在写入 Session 前生成快照，`agent.completed` / `agent.failed` 在 appendRun 前记录。
+- 阶段 B 优化：统一 `DEFAULT_SYSTEM_PROMPT`，消除 Agent Loop 与 Harness 中的重复默认值。
 
 - Runtime：类型化 `ServiceToken<T>` / `createServiceToken<T>()`。
 - Runtime：插件 `dependencies` 声明、`installPlugins()` 确定性排序和循环依赖检测。
@@ -28,6 +35,7 @@
 - 发布：GitHub Actions 三平台 CI。
 - 文档：`docs/progress/0007-cleanup-and-release.md`。
 - 文档：`docs/progress/0008-phase-a-release-baseline.md`。
+- 文档：`docs/progress/0009-phase-b-agent-core-reliability.md`。
 - Agent Loop：Provider `request throws` 失败路径测试。
 - LLM：MockProvider 支持按轮次预设 response / error 的脚本数组。
 - Tools：`ToolPropertySchema` 和最小运行时参数校验。
@@ -50,6 +58,7 @@
   `additionalProperties: false`。
 - MockProvider 保持兼容旧版 `{ toolCall, finalAnswer }`，并在无工具时拒绝返回默认 Tool Call。
 - Runtime 测试从 14 个项目级测试扩展到 20 个，覆盖生命周期、回滚、依赖和事件契约。
+- 阶段 B 后测试总数增至 62 个。
 
 ### Fixed
 
@@ -62,7 +71,7 @@
 
 ### Known Limitations
 
-- 字符串服务键暂时保留以降低迁移成本，后续可移除。
+- 字符串服务键已移除，`Context` 只接受 `ServiceToken<T>`。
 - 插件不支持热卸载和动态发现，这是有意保持的最小边界。
 - TUI 仍为教师要求的最低实现，继续冻结。
 - WebSearch 是工具接入示例，不是完整爬虫能力。

@@ -111,6 +111,60 @@ describe('tool executor runtime validation', () => {
     expect(execution.result).toEqual({ content: 'tool not found: missing', isError: true })
   })
 
+  it('validates nested object properties recursively', async () => {
+    const tool: ToolDefinition = {
+      name: 'nested-object-tool',
+      description: 'Validate nested object inputs.',
+      parameters: {
+        type: 'object',
+        properties: {
+          config: {
+            type: 'object',
+            properties: {
+              name: { type: 'string' },
+              retries: { type: 'integer', minimum: 0 },
+            },
+            required: ['name'],
+            additionalProperties: false,
+          },
+        },
+        required: ['config'],
+        additionalProperties: false,
+      },
+      execute: vi.fn(async () => ({ content: 'ok' })),
+    }
+    const registry = createToolRegistry()
+    registry.register(tool)
+    const executor = createToolExecutor(registry)
+
+    const valid = await executor.execute({
+      id: 'nested-valid',
+      name: 'nested-object-tool',
+      arguments: { config: { name: 'crawler', retries: 2 } },
+    })
+    expect(valid.result.isError).toBeUndefined()
+
+    const missing = await executor.execute({
+      id: 'nested-missing',
+      name: 'nested-object-tool',
+      arguments: { config: {} },
+    })
+    expect(missing.result).toEqual({
+      content: 'missing required arguments: config.name',
+      isError: true,
+    })
+
+    const unexpected = await executor.execute({
+      id: 'nested-unexpected',
+      name: 'nested-object-tool',
+      arguments: { config: { name: 'crawler', extra: true } },
+    })
+    expect(unexpected.result).toEqual({
+      content: 'unexpected argument: config.extra',
+      isError: true,
+    })
+  })
+
   it('returns execution failures as structured results and records duration', async () => {
     const tool: ToolDefinition = {
       name: 'throwing-tool',

@@ -1,2 +1,2 @@
 export type { AgentLoop, AgentLoopDependencies, AgentRunOptions, AgentRunResult } from './agent.js'
-export { createAgentLoop } from './agent.js'
+export { createAgentLoop, DEFAULT_SYSTEM_PROMPT } from './agent.js'

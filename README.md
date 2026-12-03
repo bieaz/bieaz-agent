@@ -30,6 +30,7 @@
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
 - 阶段 6：整理与发布收尾已完成；GitHub Actions 在 Ubuntu、macOS、Windows 通过。
 - 阶段 6 后补充：已修复 DeepSeek 工具调用协议转换问题，真实 DeepSeek + Tavily 搜索可返回结果。详见 [`docs/current-status.md`](docs/current-status.md)。
+- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成。
 - 当前还不是完整爬虫产品，尚未包含 Fetch / Parse / Extract、持久化和完整抓取策略。
 - 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
 
