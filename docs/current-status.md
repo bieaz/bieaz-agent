@@ -1,6 +1,6 @@
 # Current Project Status
 
-> 更新时间：2026-12-03
+> 更新时间：2026-12-05
 
 本文件是当前项目进度的权威说明。其他文档中的状态描述应与本文件一致。
 
@@ -29,7 +29,7 @@
 
 ## 最近验证
 
-- `npm run check` 通过：格式检查、类型检查、62 个测试、构建。
+- `npm run check` 通过：格式检查、类型检查、73 个测试、构建。
 - `node apps/demo/dist/index.js` 默认离线路径通过，输出固定结果且 `status: completed`。
 - `npm run verify:clean` 可用于阶段收尾和发布前的干净环境复现。
 - 真实环境验证：加载 `.env` 后启动 `npm run dev`，输入搜索任务，返回 `status: completed` 和 Tavily 搜索结果。
@@ -40,7 +40,6 @@
 - WebFetch 与页面抓取；
 - Crawler Tools：Fetch / Parse / Extract；
 - Crawler Agent 策略层；
-- WebSearch 多后端融合；
 - Session / Run 持久化；
 - LLM 重试、取消、错误分类；
 - 任务队列与资源限制；
@@ -49,7 +48,7 @@
 
 ## 已知限制
 
-- WebSearch 是最简实现，尚未做多后端融合。
+- WebSearch 多后端融合已实现；DuckDuckGo 在部分网络环境下仍可能不可用。
 - `apps/demo` 默认使用离线固定响应；只有设置 `CRAWLER_DEMO_LIVE=1` 才会访问真实 DuckDuckGo。
 - DuckDuckGo 在某些网络环境下可能无法访问。
 - TUI 保持教师最低要求。
@@ -58,8 +57,8 @@
 
 ## 下一步
 
-阶段 A 与阶段 B 已完成。下一步按 `docs/development-guide.md` 进入阶段 C：
-WebSearch 多后端融合。
+阶段 A、B、C 已完成。下一步按 `docs/development-guide.md` 进入阶段 D：
+WebFetch 与 Crawler Tools。
 
 ## 相关文档
 

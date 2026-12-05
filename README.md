@@ -30,7 +30,7 @@
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
 - 阶段 6：整理与发布收尾已完成；GitHub Actions 在 Ubuntu、macOS、Windows 通过。
 - 阶段 6 后补充：已修复 DeepSeek 工具调用协议转换问题，真实 DeepSeek + Tavily 搜索可返回结果。详见 [`docs/current-status.md`](docs/current-status.md)。
-- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成。
+- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成。
 - 当前还不是完整爬虫产品，尚未包含 Fetch / Parse / Extract、持久化和完整抓取策略。
 - 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
 
@@ -324,9 +324,81 @@ docs/                    架构、路线、约束与进度记录
 
 ### 搜索后端选择
 
-- 设置了 `TAVILY_API_KEY`：使用 Tavily；
-- 否则使用 DuckDuckGo；
+- 设置了 `TAVILY_API_KEY`：TUI 使用 Tavily + DuckDuckGo 多后端融合；
+- 否则使用 DuckDuckGo 单后端；
+- 多后端默认使用 `interleave` 策略和 `partial` 失败策略；
 - 搜索后端由应用层根据环境变量选择，不是模型决定的。
+
+### 接入新的搜索后端
+
+新增一个搜索后端只需要两步：实现 `WebSearchClient`，然后把它放进
+`MultiWebSearchClient`。
+
+#### 1. 实现 `WebSearchClient`
+
+```ts
+import type {
+  WebSearchClient,
+  WebSearchInput,
+  WebSearchOutput,
+} from '@crawler-agent/tools-websearch/index.js'
+
+class ExampleSearchClient implements WebSearchClient {
+  constructor(private readonly apiKey: string) {}
+
+  async search(input: WebSearchInput): Promise<WebSearchOutput> {
+    // 在这里调用目标搜索 API。
+    // 输入：input.query、input.maxResults
+    // 返回：provider、query、results
+    return {
+      provider: 'example',
+      query: input.query,
+      results: [
+        {
+          title: 'Example result',
+          url: 'https://example.com/result',
+          snippet: 'A short snippet.',
+        },
+      ],
+    }
+  }
+}
+```
+
+#### 2. 放入 `MultiWebSearchClient`
+
+```ts
+import {
+  DuckDuckGoClient,
+  MultiWebSearchClient,
+  webSearchPreset,
+} from '@crawler-agent/tools-websearch/index.js'
+
+const client = new MultiWebSearchClient({
+  backends: [
+    {
+      name: 'example',
+      client: new ExampleSearchClient(process.env.EXAMPLE_API_KEY ?? ''),
+      timeoutMs: 3000, // 3 秒超时
+    },
+    {
+      name: 'duckduckgo',
+      client: new DuckDuckGoClient(),
+      timeoutMs: 1500, // 1.5 秒超时，避免拖慢整体
+    },
+  ],
+  strategy: 'interleave', // order | interleave | weighted | rrf
+  failurePolicy: 'partial', // ignore | degrade | partial | fail
+})
+
+const harness = await createMiniHarness({
+  provider,
+  plugins: [webSearchPreset({ client })],
+})
+```
+
+每个 backend 都可以单独设置 `timeoutMs`；默认是 `5000`。`strategy` 控制结果融合方式，
+`failurePolicy` 控制某个后端失败时的行为。
 
 ### 新增工具
 

@@ -9,6 +9,13 @@ export type {
   WebSearchResultItem,
 } from './types.js'
 export { createWebSearchTool } from './tool.js'
+export type {
+  MultiWebSearchClientOptions,
+  WebSearchBackend,
+  WebSearchFailurePolicy,
+  WebSearchFusionStrategy,
+} from './multi.js'
+export { MultiWebSearchClient } from './multi.js'
 export type { PresetDescriptor, RegistryServices, WebSearchPresetOptions } from './preset.js'
 export {
   createPresetDescriptor,
