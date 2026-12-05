@@ -23,6 +23,10 @@
 - 阶段 C：支持 `ignore` / `degrade` / `partial` / `fail` 后端失败策略。
 - 阶段 C：结果项携带 `provider`，支持 canonical URL 去重、独立超时和融合后 `maxResults`。
 - 阶段 C：TUI 在配置 Tavily key 时使用 DuckDuckGo + Tavily 多后端。
+- 阶段 D：新增 `@crawler-agent/tools-webfetch` 包。
+- 阶段 D：实现 `fetch_page` / `parse_links` / `extract_content` 工具。
+- 阶段 D：实现 URL 白名单、DNS IP 校验、SSRF 防护、重定向限制、超时、响应大小限制和 HTML 输入限制。
+- 阶段 D：引入 `node-html-parser` 作为轻量 HTML 解析依赖。
 
 - Runtime：类型化 `ServiceToken<T>` / `createServiceToken<T>()`。
 - Runtime：插件 `dependencies` 声明、`installPlugins()` 确定性排序和循环依赖检测。
@@ -41,6 +45,7 @@
 - 文档：`docs/progress/0008-phase-a-release-baseline.md`。
 - 文档：`docs/progress/0009-phase-b-agent-core-reliability.md`。
 - 文档：`docs/progress/0010-phase-c-websearch-multi-backend.md`。
+- 文档：`docs/progress/0011-phase-d-webfetch-crawler-tools.md`。
 - Agent Loop：Provider `request throws` 失败路径测试。
 - LLM：MockProvider 支持按轮次预设 response / error 的脚本数组。
 - Tools：`ToolPropertySchema` 和最小运行时参数校验。
@@ -63,7 +68,7 @@
   `additionalProperties: false`。
 - MockProvider 保持兼容旧版 `{ toolCall, finalAnswer }`，并在无工具时拒绝返回默认 Tool Call。
 - Runtime 测试从 14 个项目级测试扩展到 20 个，覆盖生命周期、回滚、依赖和事件契约。
-- 阶段 B 后测试总数增至 62 个；阶段 C 后增至 73 个。
+- 阶段 B 后测试总数增至 62 个；阶段 C 后增至 73 个；阶段 D 后增至 104 个。
 
 ### Fixed
 

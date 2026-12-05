@@ -1,0 +1,59 @@
+import { parse } from 'node-html-parser'
+import type { FetchedLink } from './types.js'
+
+const MAX_HTML_LENGTH = 1_000_000
+
+export interface ParseLinksInput {
+  readonly html: string
+  readonly baseUrl?: string
+}
+
+export function parseLinks(input: ParseLinksInput): FetchedLink[] {
+  const html = input.html.trim()
+  if (!html) {
+    return []
+  }
+  if (html.length > MAX_HTML_LENGTH) {
+    throw new Error(`html exceeds input limit: ${MAX_HTML_LENGTH} characters`)
+  }
+
+  const root = parse(html)
+  const seen = new Set<string>()
+  const links: FetchedLink[] = []
+
+  for (const anchor of root.querySelectorAll('a')) {
+    const rawHref = anchor.getAttribute('href')?.trim()
+    if (!rawHref || rawHref.startsWith('javascript:') || rawHref.startsWith('mailto:')) {
+      continue
+    }
+    const href = normalizeHref(rawHref, input.baseUrl)
+    if (!href || seen.has(href)) {
+      continue
+    }
+    seen.add(href)
+    links.push({
+      text: anchor.text.replace(/\s+/g, ' ').trim(),
+      href,
+    })
+  }
+
+  return links
+}
+
+function normalizeHref(href: string, baseUrl?: string): string {
+  if (baseUrl) {
+    try {
+      const resolved = new URL(href, baseUrl)
+      resolved.hash = ''
+      return resolved.toString()
+    } catch {
+      return removeHash(href)
+    }
+  }
+  return removeHash(href)
+}
+
+function removeHash(href: string): string {
+  const hashIndex = href.indexOf('#')
+  return hashIndex >= 0 ? href.slice(0, hashIndex) : href
+}

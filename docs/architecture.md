@@ -16,6 +16,7 @@ packages/
   core/       Session、Message、Tools、Agent Loop、统一 LLM 类型
   llm/        MockProvider、DeepSeekProvider
   tools-websearch/  WebSearch 工具、搜索客户端、Preset Plugin
+  tools-webfetch/   WebFetch 抓取、链接解析、正文提取工具
   tools-echo/       最小 Echo Preset Plugin，作为插件开发规范示例
   tui-core/   Harness 组装层
   shared/     面向应用的公共再导出层
@@ -26,6 +27,7 @@ packages/
 ```text
 apps/* -> tui-core -> core / runtime / llm / tools-websearch
 tools-websearch -> core / runtime
+tools-webfetch -> core / runtime
 tools-echo -> core / runtime
 llm -> core
 core -> runtime
@@ -101,7 +103,28 @@ toolRegistry -> ToolRegistry
 - 否则使用 `DuckDuckGoClient`；
 - 无真实网络时不影响 Harness 闭环，错误会作为 Tool Result 返回。
 
+## 5b. WebFetch preset
+
+`packages/tools-webfetch` 提供：
+
+- `WebFetchClient`：抓取页面并执行安全边界；
+- `fetch_page` / `parse_links` / `extract_content` 三个 `ToolDefinition`；
+- `webFetchPreset` 向 `toolRegistry` 注册这三个工具。
+
+安全边界集中在 `WebFetchClient`，应用层不直接处理 DNS、重定向和大小限制。
+
 ## 6. 阶段对应关系
+
+当前路线阶段状态：
+
+| 阶段                        | 状态 | 对应实现                                                              |
+| --------------------------- | ---- | --------------------------------------------------------------------- |
+| A 工程基线与可复现交付      | 完成 | LICENSE、版本策略、离线 Demo、`verify:clean`                          |
+| B Agent Core 可靠性强化     | 完成 | Provider 异常路径、事件隔离、object 校验、Run Record                  |
+| C WebSearch 多后端融合      | 完成 | `MultiWebSearchClient`、融合与失败策略                                |
+| D WebFetch 与 Crawler Tools | 完成 | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
+
+历史阶段对应关系：
 
 | 阶段                | 当前状态   | 对应实现                                                                                      |
 | ------------------- | ---------- | --------------------------------------------------------------------------------------------- |
