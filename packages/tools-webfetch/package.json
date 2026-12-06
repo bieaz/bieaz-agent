@@ -19,7 +19,8 @@
   "dependencies": {
     "@crawler-agent/core": "0.1.0",
     "@crawler-agent/runtime": "0.1.0",
-    "node-html-parser": "^9.0.12"
+    "node-html-parser": "^9.0.12",
+    "undici": "^7.30.5"
   },
   "scripts": {
     "build": "tsc -b tsconfig.json",

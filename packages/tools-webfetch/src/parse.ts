@@ -6,6 +6,7 @@ const MAX_HTML_LENGTH = 1_000_000
 export interface ParseLinksInput {
   readonly html: string
   readonly baseUrl?: string
+  readonly dedupe?: boolean
 }
 
 export function parseLinks(input: ParseLinksInput): FetchedLink[] {
@@ -18,6 +19,7 @@ export function parseLinks(input: ParseLinksInput): FetchedLink[] {
   }
 
   const root = parse(html)
+  const dedupe = input.dedupe ?? true
   const seen = new Set<string>()
   const links: FetchedLink[] = []
 
@@ -27,10 +29,10 @@ export function parseLinks(input: ParseLinksInput): FetchedLink[] {
       continue
     }
     const href = normalizeHref(rawHref, input.baseUrl)
-    if (!href || seen.has(href)) {
+    if (!href || (dedupe && seen.has(href))) {
       continue
     }
-    seen.add(href)
+    if (dedupe) seen.add(href)
     links.push({
       text: anchor.text.replace(/\s+/g, ' ').trim(),
       href,

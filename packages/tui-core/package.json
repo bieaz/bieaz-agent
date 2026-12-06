@@ -18,8 +18,10 @@
   ],
   "dependencies": {
     "@crawler-agent/core": "0.1.0",
+    "@crawler-agent/crawler-agent": "0.1.0",
     "@crawler-agent/llm": "0.1.0",
     "@crawler-agent/runtime": "0.1.0",
+    "@crawler-agent/tools-webfetch": "0.1.0",
     "@crawler-agent/tools-websearch": "0.1.0"
   },
   "scripts": {

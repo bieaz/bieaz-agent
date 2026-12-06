@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "dependencies": {
+    "@crawler-agent/crawler-agent": "0.1.0",
+    "@crawler-agent/llm": "0.1.0",
+    "@crawler-agent/tools-webfetch": "0.1.0",
+    "@crawler-agent/tools-websearch": "0.1.0",
     "@crawler-agent/tui-core": "0.1.0"
   },
   "scripts": {

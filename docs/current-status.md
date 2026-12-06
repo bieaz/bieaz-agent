@@ -1,37 +1,44 @@
 # Current Project Status
 
-> 更新时间：2026-12-05
+> 更新时间：2026-12-06
 
 本文件是当前项目进度的权威说明。其他文档中的状态描述应与本文件一致。
 
 ## 当前定位
 
-项目是一个可测试的 Agent Harness，已完成教师要求的最低实现基线。当前不是完整爬虫产品，但已具备真实模型工具调用闭环和基础网页搜索能力。
+项目是一个可测试的 Agent Harness，已完成教师要求的最低实现基线。当前不是完整爬虫产品，
+但已具备真实模型工具调用闭环、基础网页搜索、页面级 WebFetch 和任务级受控爬虫能力。
 
 ## 已完成
 
-| 能力                     | 状态   | 说明                                                  |
-| ------------------------ | ------ | ----------------------------------------------------- |
-| Runtime                  | 已完成 | Context、Plugin、EventDispatcher                      |
-| Session / Message        | 已完成 | 内存 Session、结构化消息                              |
-| Tool Registry / Executor | 已完成 | 注册、查找、执行、参数校验、超时                      |
-| Agent Loop               | 已完成 | 工具调用闭环、`maxSteps`、事件                        |
-| MockProvider             | 已完成 | 可脚本化，用于测试和演示                              |
-| DeepSeekProvider         | 已完成 | 工具调用协议转换已修复                                |
-| WebSearch 单后端         | 已完成 | DuckDuckGo、Tavily 二选一                             |
-| WebSearch 多后端融合     | 已完成 | provider 去重、融合、独立超时和失败策略               |
-| WebFetch / Crawler Tools | 已完成 | fetch_page / parse_links / extract_content 与安全边界 |
-| TUI                      | 已完成 | 最小交互入口，保持冻结                                |
-| Demo                     | 已完成 | 离线可复现搜索闭环                                    |
-| CI                       | 已完成 | Ubuntu、macOS、Windows 通过                           |
-| 阶段 A 工程收尾          | 已完成 | License、版本策略、真正离线 Demo、一键验收脚本        |
-| 阶段 B Agent Core 可靠性 | 已完成 | Provider 异常路径、事件隔离、object 校验、Run Record  |
-| 阶段 C WebSearch 多后端  | 已完成 | MultiWebSearchClient、融合与失败策略                  |
-| 阶段 D WebFetch 工具     | 已完成 | tools-webfetch、fetch / parse / extract               |
+| 能力                      | 状态   | 说明                                                    |
+| ------------------------- | ------ | ------------------------------------------------------- |
+| Runtime                   | 已完成 | Context、Plugin、EventDispatcher                        |
+| Session / Message         | 已完成 | 内存 Session、结构化消息                                |
+| Tool Registry / Executor  | 已完成 | 注册、查找、执行、参数校验、超时                        |
+| Agent Loop                | 已完成 | 工具调用闭环、`maxSteps`、事件                          |
+| MockProvider              | 已完成 | 可脚本化，用于测试和演示                                |
+| DeepSeekProvider          | 已完成 | 工具调用协议转换已修复                                  |
+| WebSearch 单后端          | 已完成 | DuckDuckGo、Tavily 二选一                               |
+| WebSearch 多后端融合      | 已完成 | provider 去重、融合、独立超时和失败策略                 |
+| WebFetch 页面工具         | 已完成 | fetch_page / parse_links / extract_content 与安全边界   |
+| Crawler Agent 策略层      | 已完成 | 任务范围、BFS、去重、限速、重试、结构化报告、crawl_site |
+| TUI                       | 已完成 | 最小交互入口，已加载 WebSearch / WebFetch / Crawler     |
+| Demo                      | 已完成 | 离线可复现搜索闭环                                      |
+| CI                        | 已完成 | Ubuntu、macOS、Windows 通过                             |
+| 阶段 A 工程收尾           | 已完成 | License、版本策略、真正离线 Demo、一键验收脚本          |
+| 阶段 B Agent Core 可靠性  | 已完成 | Provider 异常路径、事件隔离、object 校验、Run Record    |
+| 阶段 C WebSearch 多后端   | 已完成 | MultiWebSearchClient、融合与失败策略                    |
+| 阶段 D WebFetch 工具      | 已完成 | tools-webfetch、fetch / parse / extract                 |
+| 阶段 D1 WebFetch 安全加固 | 已完成 | DNS 固定、非公网 IP 拦截、流式限额、完整 body 超时      |
+| 阶段 E Crawler Agent      | 已完成 | crawler-agent 包、crawl_site preset、端到端集成         |
 
 ## 最近验证
 
-- `npm run check` 通过：格式检查、类型检查、104 个测试、构建。
+- `npm test` 通过：21 个测试文件、195 个测试。
+- `npm run check` 通过：格式检查、类型检查、195 个测试、构建。
+- `printf ':quit\n' | npm run dev` 冒烟通过，TUI 启动日志列出
+  `websearch, fetch_page, parse_links, extract_content, crawl_site`。
 - `node apps/demo/dist/index.js` 默认离线路径通过，输出固定结果且 `status: completed`。
 - `npm run verify:clean` 可用于阶段收尾和发布前的干净环境复现。
 - 真实环境验证：加载 `.env` 后启动 `npm run dev`，输入搜索任务，返回 `status: completed` 和 Tavily 搜索结果。
@@ -39,7 +46,6 @@
 
 ## 未完成
 
-- Crawler Agent 策略层；
 - Session / Run 持久化；
 - LLM 重试、取消、错误分类；
 - 任务队列与资源限制；
@@ -51,14 +57,20 @@
 - WebSearch 多后端融合已实现；DuckDuckGo 在部分网络环境下仍可能不可用。
 - `apps/demo` 默认使用离线固定响应；只有设置 `CRAWLER_DEMO_LIVE=1` 才会访问真实 DuckDuckGo。
 - DuckDuckGo 在某些网络环境下可能无法访问。
-- TUI 保持教师最低要求。
-- `tools-webfetch` 已提供页面抓取、链接解析和正文提取；尚未实现 Crawler Agent 策略层。
+- TUI 保持最小交互形态；本轮只完成工具接入，不扩展 UI 功能。
+- Crawler Agent 当前是单任务串行执行，不提供持久化、暂停、恢复、回放、跨进程队列或多主机并发。
+- Crawler Agent 尚未解析 `robots.txt`，也未提供浏览器渲染、Cookie、代理或登录态能力。
+- Crawler Agent 的同 host 调度以页面请求为起点；单次 `fetchPage()` 内部的重定向 hop 不单独
+  经过 Crawler 的 `RequestScheduler`，其数量受 `maxRedirects` 和任务 deadline 限制。
+- TUI 已加载 `webFetchPreset` 和 `crawlerPreset`；没有 `DEEPSEEK_API_KEY` 时 MockProvider 仍固定调用 `websearch`。
+- 默认离线 Demo 仍只演示搜索，独立 Crawler Demo 尚未实现。
+- `crawl_site` 的任务报告中会保留 URL；统一凭据脱敏留给可观测性阶段处理。
 - `.env` 不会被 Node.js 自动读取，启动前需要 `source .env`。
 
 ## 下一步
 
-阶段 A、B、C、D 已完成。下一步按 `docs/development-guide.md` 进入阶段 E：
-Crawler Agent 策略层。
+阶段 A、B、C、D、D1 和 E 已完成。下一步按 `docs/development-guide.md` 进入阶段 F：
+Session / Run 持久化。
 
 ## 相关文档
 

@@ -2,7 +2,10 @@
 
 一个小型、可测试、面向学习和后续爬虫任务的 Agent Harness。
 
-项目当前已达成教师要求的最低实现基线：插件化 Runtime、Session、Tool Registry / Executor、Agent Loop、DeepSeek / Mock Provider、WebSearch 工具和基础 TUI。后续方向是通过可插拔能力逐步扩展为完整爬虫 Agent，而不是把业务功能写进 Core。
+项目当前已达成教师要求的最低实现基线，并完成受控爬虫策略层：插件化 Runtime、Session、
+Tool Registry / Executor、Agent Loop、DeepSeek / Mock Provider、WebSearch、WebFetch、
+Crawler Agent 和基础 TUI。后续方向是通过可插拔能力逐步扩展为完整爬虫产品，而不是把业务
+功能写进 Core。
 
 ## 目录
 
@@ -30,8 +33,8 @@
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
 - 阶段 6：整理与发布收尾已完成；GitHub Actions 在 Ubuntu、macOS、Windows 通过。
 - 阶段 6 后补充：已修复 DeepSeek 工具调用协议转换问题，真实 DeepSeek + Tavily 搜索可返回结果。详见 [`docs/current-status.md`](docs/current-status.md)。
-- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成；阶段 D：WebFetch 与 Crawler Tools 已完成。
-- 当前还不是完整爬虫产品，尚未包含 Fetch / Parse / Extract、持久化和完整抓取策略。
+- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成；阶段 D：WebFetch 与 Crawler Tools 已完成；阶段 D1：WebFetch 安全加固已完成；阶段 E：Crawler Agent 策略层已完成。
+- 当前已具备页面级 Fetch / Parse / Extract，以及任务级 BFS、范围限制、页面 / 深度限制、去重、限速、有限重试和结构化报告；尚未包含持久化、恢复回放和完整产品化能力。
 - 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
 
 ## 项目定位
@@ -42,6 +45,8 @@
 - Core：Session、Message、Tool Registry / Executor、Agent Loop；
 - LLM Adapter：MockProvider、DeepSeekProvider；
 - WebSearch：DuckDuckGo（默认）、Tavily（可选）；
+- WebFetch：页面抓取、链接解析、正文提取和安全边界；
+- Crawler Agent：确定性 BFS、任务级策略、运行控制和 `crawl_site` 工具；
 - TUI：基于 Node.js 内置 readline 的最小终端入口。
 
 它强调模块边界和可测试性，而不是一次性堆叠功能。
@@ -76,6 +81,8 @@ packages/
   core/                  Session、Tools、Agent Loop、统一 LLM 类型
   llm/                   MockProvider、DeepSeekProvider
   tools-websearch/       WebSearch 工具、搜索客户端、Preset Plugin
+  tools-webfetch/        WebFetch、链接解析、正文提取与 Preset Plugin
+  crawler-agent/         任务级 BFS、策略控制、报告与 crawl_site Preset
   tools-echo/            最小 Echo Preset Plugin，作为插件开发示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出层
@@ -84,8 +91,10 @@ packages/
 依赖方向保持单向：
 
 ```text
-apps/* -> tui-core -> core / runtime / llm / tools-websearch
+apps/* -> tui-core -> core / runtime / llm / tools-websearch / tools-webfetch / crawler-agent
+crawler-agent -> core / runtime / tools-webfetch
 tools-websearch -> core / runtime
+tools-webfetch -> core / runtime
 tools-echo -> core / runtime
 llm -> core
 core -> runtime
@@ -174,6 +183,22 @@ flowchart TD
   -> Provider 基于结果生成最终回答
 ```
 
+### Crawler Agent 调用循环
+
+```text
+用户爬取任务
+  -> Provider 决定是否调用 crawl_site 以及安全任务参数
+  -> ToolExecutor 调用 crawl_site
+  -> CrawlerAgent 执行确定性 BFS
+  -> WebFetchClient 在每个请求和重定向 hop 前执行任务范围守卫
+  -> CrawlerAgent 汇总页面、失败、计数和停止原因
+  -> CrawlerReport JSON 写回 Session
+  -> Provider 基于报告生成最终回答
+```
+
+`crawl_site` 是阶段 E 唯一的 LLM 可见爬虫入口。内部 `requestGuard`、DNS 和 HTTP 细节
+不进入工具 schema。
+
 ## 快速开始
 
 环境要求：
@@ -193,7 +218,8 @@ npm run dev
 npm run verify:clean
 ```
 
-默认没有 API Key 时，TUI 使用 MockProvider 和 DuckDuckGo，首次输入可演示一次工具闭环。
+默认没有 API Key 时，TUI 使用 MockProvider 和 DuckDuckGo，首次输入可演示一次搜索工具闭环。
+TUI 已加载 WebSearch、WebFetch 和 Crawler preset；真实模型会根据任务选择已注册工具。
 
 ## 配置 API Key
 
@@ -245,6 +271,7 @@ npm start
 
 ```text
 Crawler Agent TUI
+Tools: websearch, fetch_page, parse_links, extract_content, crawl_site
 Type a task, or :quit to exit.
 > search Node.js
 tool called: websearch
@@ -253,6 +280,10 @@ agent completed in 2 step(s)
 ...
 status: completed
 ```
+
+没有 `DEEPSEEK_API_KEY` 时，MockProvider 固定调用 `websearch`；要由模型选择
+`fetch_page` 或 `crawl_site`，需要设置 API Key。无密钥的 `crawl_site` 闭环由 TUI 集成测试
+覆盖。
 
 输入 `:quit` 或 `:exit` 退出。
 
@@ -308,6 +339,7 @@ packages/
   llm/                   Mock 与 DeepSeek Provider
   tools-websearch/       WebSearch 工具与预设插件
   tools-webfetch/        WebFetch 抓取、解析与正文提取工具
+  crawler-agent/         任务级爬虫策略、BFS 与 crawl_site 预设插件
   tools-echo/            最小 Echo 插件，作为后续插件开发规范示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出
@@ -319,9 +351,25 @@ docs/                    架构、路线、约束与进度记录
 
 ### 谁决定工具调用
 
-- 设置了 `DEEPSEEK_API_KEY`：由 DeepSeek 模型决定是否调用 `websearch`，以及 `query` 和 `maxResults`。
+- 设置了 `DEEPSEEK_API_KEY`：由 DeepSeek 模型决定是否调用已加载的 `websearch`、`fetch_page`、`parse_links`、`extract_content` 或 `crawl_site`，以及对应任务参数。
 - 没有设置 `DEEPSEEK_API_KEY`：由 `MockProvider` 返回固定工具调用，用于测试和演示。
 - Agent Loop 本身不决定工具调用，只执行 Provider 返回的 `toolCalls`。
+
+### Crawler preset
+
+`crawlerPreset({ client })` 只注册 `crawl_site`。它会构造单种子任务，并允许模型选择
+`scope`、`maxPages`、`maxDepth`、`minIntervalMs` 和 `maxRetries`。默认使用 3 页、深度 1、
+4 秒任务预算，以适配 ToolExecutor 的 5 秒外层超时。
+
+```ts
+import { crawlerPreset } from '@crawler-agent/crawler-agent/index.js'
+import { WebFetchClient } from '@crawler-agent/tools-webfetch/index.js'
+
+const crawler = crawlerPreset({ client: new WebFetchClient() })
+```
+
+爬取范围、DNS / 非公网地址防护、重定向检查和最终 URL 校验由 Crawler Agent 与
+`WebFetchClient` 共同执行，不暴露为模型可覆盖的 HTTP 参数。
 
 ### 搜索后端选择
 
@@ -415,7 +463,8 @@ const myPreset = definePlugin('my-tool', (context) => {
 })
 ```
 
-`websearch` preset 就是这一模式。后续 Crawler Fetch / Parse / Extract 可以按同样方式接入。
+`websearch`、`webfetch` 和 `crawler` preset 都采用这一模式。应用只加载需要的 preset；
+`crawlerPreset` 不会额外暴露 `fetch_page`、`parse_links` 或 `extract_content`。
 
 ## 开发逻辑与约束
 
@@ -427,33 +476,35 @@ const myPreset = definePlugin('my-tool', (context) => {
 - 新搜索或外部服务实现对应 Client 接口。
 - 应用层只组装，不复制 Core 逻辑。
 - 不擅自 commit、push 或修改历史；提交信息使用 Conventional Commits，并在用户确认后执行。
-- TUI 已满足教师最低要求，保持冻结，不继续扩展。
+- TUI 保持最小交互形态；新增工具通过 Preset 显式接入，不在 TUI 内复制业务逻辑。
 
 ## 技术方向
 
 按 `docs/development-guide.md`，后续能力优先级如下：
 
-1. Crawler Tools：URL 校验、Fetch、HTML 解析、字段提取、链接发现、响应大小和超时限制。
-2. Crawler Agent：任务描述、URL 队列、深度 / 结果数限制、去重、中断与恢复。
-3. Persistence：Session、运行记录、结果存储和恢复。
-4. LLM Robustness：错误分类、重试、超时、取消、流式输出和成本统计。
-5. Task Execution：长任务、任务队列、状态和资源限制。
-6. UI / CLI：更丰富的 CLI 或 Web UI。
-7. Safety：`robots.txt`、域名策略、速率控制、私网防护和凭据脱敏。
+1. Persistence：Session、运行记录、结果存储、恢复和回放。
+2. LLM Robustness：错误分类、重试、超时、取消、流式输出和成本统计。
+3. Task Execution：长任务、任务队列、状态和资源限制。
+4. Observability：结构化日志、trace、指标和脱敏。
+5. UI / CLI：更丰富的 CLI 或 Web UI。
+6. Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。
 
 每次只选择一个小阶段推进。
 
 ## 当前边界与安全说明
 
-当前 WebSearch 是最简实现，尚未实现真正的页面抓取和解析。
+当前已实现页面级 WebFetch 和任务级 Crawler Agent。WebFetch 包含 URL 协议白名单、DNS
+结果固定、非公网地址拦截、手动重定向、响应 Content-Type 检查、流式大小限制和完整 body
+超时。Crawler Agent 增加任务级 URL 队列、origin / host / allowlist 范围、深度 / 页面数
+限制、去重、同 host 请求间隔、有限重试和结构化报告。
 
-接入真实爬虫前，还需要增加：
+当前仍不是完整爬虫产品，后续还需要：
 
-- URL 校验和重定向限制；
-- 响应大小和超时限制；
-- 私有网络访问防护；
-- 凭据脱敏与日志安全；
-- 站点规则和速率控制。
+- `robots.txt` 解析与更完整的站点规则；
+- Session / Run 持久化、暂停、恢复和回放；
+- 结构化日志、trace、指标与统一凭据脱敏；
+- 多主机并发调度与更完整的资源限制；
+- Cookie、代理或浏览器渲染能力（如确有需要）。
 
 ## 贡献与开发约定
 

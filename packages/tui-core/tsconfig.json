@@ -12,10 +12,16 @@
       "path": "../core"
     },
     {
+      "path": "../crawler-agent"
+    },
+    {
       "path": "../llm"
     },
     {
       "path": "../runtime"
+    },
+    {
+      "path": "../tools-webfetch"
     },
     {
       "path": "../tools-websearch"

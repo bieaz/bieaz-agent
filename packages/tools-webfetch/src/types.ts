@@ -1,5 +1,13 @@
+import type { RequestInit as UndiciRequestInit, Response as UndiciResponse } from 'undici'
+
+export type WebFetchRequestInit = UndiciRequestInit
+
+export type WebFetchFunction = (input: URL, init: WebFetchRequestInit) => Promise<UndiciResponse>
+
+export type WebFetchRequestGuard = (url: URL) => void | Promise<void>
+
 export interface WebFetchDependencies {
-  readonly fetchImpl?: typeof fetch
+  readonly fetchImpl?: WebFetchFunction
   readonly resolveHostname?: (
     hostname: string,
   ) => Promise<readonly { address: string; family: number }[]>

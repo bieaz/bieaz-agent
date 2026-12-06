@@ -17,6 +17,7 @@ packages/
   llm/        MockProvider、DeepSeekProvider
   tools-websearch/  WebSearch 工具、搜索客户端、Preset Plugin
   tools-webfetch/   WebFetch 抓取、链接解析、正文提取工具
+  crawler-agent/    任务级爬虫策略、BFS、报告与 crawl_site Preset
   tools-echo/       最小 Echo Preset Plugin，作为插件开发规范示例
   tui-core/   Harness 组装层
   shared/     面向应用的公共再导出层
@@ -25,7 +26,8 @@ packages/
 依赖方向：
 
 ```text
-apps/* -> tui-core -> core / runtime / llm / tools-websearch
+apps/* -> tui-core -> core / runtime / llm / tools-websearch / tools-webfetch / crawler-agent
+crawler-agent -> core / runtime / tools-webfetch
 tools-websearch -> core / runtime
 tools-webfetch -> core / runtime
 tools-echo -> core / runtime
@@ -111,7 +113,33 @@ toolRegistry -> ToolRegistry
 - `fetch_page` / `parse_links` / `extract_content` 三个 `ToolDefinition`；
 - `webFetchPreset` 向 `toolRegistry` 注册这三个工具。
 
-安全边界集中在 `WebFetchClient`，应用层不直接处理 DNS、重定向和大小限制。
+安全边界集中在 `WebFetchClient`：每次请求只解析一次 hostname，并通过 undici dispatcher
+将连接固定到已校验的公网单播地址；随后手动处理重定向，在同一个 AbortController 生命周期内
+完成 DNS 等待、响应头和 body 的流式读取；DNS 解析挂起时同样按请求 timeout 结束，超过大小
+限制立即取消。应用层不直接处理 DNS、重定向和大小限制。
+
+## 5c. Crawler Agent preset
+
+`packages/crawler-agent` 提供任务级策略层：
+
+- `CrawlerAgent.run()`：执行确定性 FIFO BFS、URL 规范化和去重；
+- `CrawlTask` / `CrawlerPolicy`：约束种子、范围、页面数、深度、限速、重试和预算；
+- `crawl_site`：唯一暴露给 LLM 的爬虫工具；
+- `crawlerPreset`：只向 `toolRegistry` 注册 `crawl_site`。
+
+Crawler Agent 不绕过页面安全边界。每次 `WebFetchClient` 请求和重定向 hop 前，都会通过内部
+`requestGuard` 再次校验任务范围；最终 URL 返回后还会校验一次，越界页面不解析链接、不入队。
+`requestGuard` 只存在于内部 `WebFetchInput`，不会出现在工具 schema 中。
+
+## 5d. TUI 应用组合
+
+`apps/tui/src/harness.ts` 通过一个共享 `WebFetchClient` 组合 `webSearchPreset`、
+`webFetchPreset` 和 `crawlerPreset`。TUI 默认注册 `websearch`、`fetch_page`、`parse_links`、
+`extract_content` 和 `crawl_site`。没有 `DEEPSEEK_API_KEY` 时，MockProvider 仍固定发起
+`websearch` 调用；真实模型才会根据任务选择已加载的页面级或任务级工具。
+
+运行控制包括同 host 请求间隔、固定 250 ms 重试退避、瞬时错误有限重试、任务剩余预算限制和
+结构化部分报告。当前按单任务串行推进，不提供持久化、暂停、恢复或跨进程队列。
 
 ## 6. 阶段对应关系
 
@@ -123,6 +151,8 @@ toolRegistry -> ToolRegistry
 | B Agent Core 可靠性强化     | 完成 | Provider 异常路径、事件隔离、object 校验、Run Record                  |
 | C WebSearch 多后端融合      | 完成 | `MultiWebSearchClient`、融合与失败策略                                |
 | D WebFetch 与 Crawler Tools | 完成 | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
+| D1 WebFetch 安全加固        | 完成 | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
+| E Crawler Agent 策略层      | 完成 | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
 
 历史阶段对应关系：
 
@@ -149,15 +179,17 @@ toolRegistry -> ToolRegistry
 新增能力必须以独立包和 Preset Plugin 接入，例如：
 
 ```text
-packages/plugins/
-  crawler/
-  storage/
+packages/
+  run-store/
+  observability/
 ```
 
-也可以在能力数量仍少时暂用：
+能力数量增多后可以再收敛到：
 
 ```text
-packages/crawler-tools/
+packages/plugins/
+  run-store/
+  observability/
 ```
 
 但不要新建顶级 `plugins/` 目录。

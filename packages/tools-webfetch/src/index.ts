@@ -3,7 +3,10 @@ export type {
   FetchedPage,
   WebFetchClientOptions,
   WebFetchDependencies,
+  WebFetchRequestGuard,
 } from './types.js'
+export type { WebFetchErrorCode } from './errors.js'
+export { WebFetchError } from './errors.js'
 export type { WebFetchInput } from './client.js'
 export { WebFetchClient } from './client.js'
 export type { ParseLinksInput } from './parse.js'

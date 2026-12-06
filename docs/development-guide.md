@@ -11,24 +11,27 @@
 - Core：Session、Tool Registry / Executor、Agent Loop；
 - LLM：MockProvider、DeepSeekProvider；
 - WebSearch：DuckDuckGo、Tavily 单后端；
+- WebFetch：页面抓取、链接解析、正文提取和请求安全边界；
+- Crawler Agent：任务级策略、BFS、限速、重试、报告和 `crawl_site`；
 - TUI：最小交互入口；
 - Demo：可复现的搜索工具闭环；
 - CI：Ubuntu、macOS、Windows 验证；
-- 文档：README、architecture、roadmap、release checklist、progress log。
+- 文档：README、architecture、current status、release checklist、progress log。
 
 ## 阶段总览
 
-| 阶段 | 名称                      | 目标                                                     |
-| ---- | ------------------------- | -------------------------------------------------------- |
-| A    | 工程基线与可复现交付      | 让仓库可复现、可验证、文档一致、无密钥风险               |
-| B    | Agent Core 可靠性强化     | 补强 Agent 失败路径和运行记录                            |
-| C    | WebSearch 多后端融合      | 从单后端搜索升级为可融合、可去重、可失败降级的多后端搜索 |
-| D    | WebFetch 与 Crawler Tools | 增加真正抓取页面和解析内容的能力                         |
-| E    | Crawler Agent 策略层      | 让 Agent 在受控任务策略下推进爬取                        |
-| F    | Session / Run 持久化      | 保存、恢复和回放运行记录                                 |
-| G    | LLM 与任务执行鲁棒性      | 增加错误分类、重试、超时、取消和任务状态                 |
-| H    | 可观测性                  | 增加结构化日志、trace 和指标                             |
-| I    | 端到端 Demo 与 UI         | 展示完整任务闭环并决定 UI 边界                           |
+| 阶段 | 名称                      | 状态   | 目标                                                     |
+| ---- | ------------------------- | ------ | -------------------------------------------------------- |
+| A    | 工程基线与可复现交付      | 完成   | 让仓库可复现、可验证、文档一致、无密钥风险               |
+| B    | Agent Core 可靠性强化     | 完成   | 补强 Agent 失败路径和运行记录                            |
+| C    | WebSearch 多后端融合      | 完成   | 从单后端搜索升级为可融合、可去重、可失败降级的多后端搜索 |
+| D    | WebFetch 与 Crawler Tools | 完成   | 增加真正抓取页面和解析内容的能力                         |
+| D1   | WebFetch 安全加固         | 完成   | 固定 DNS、拦截非公网地址、限制流式响应和完整 body 超时   |
+| E    | Crawler Agent 策略层      | 完成   | 让 Agent 在受控任务策略下推进爬取                        |
+| F    | Session / Run 持久化      | 待开发 | 保存、恢复和回放运行记录                                 |
+| G    | LLM 与任务执行鲁棒性      | 待开发 | 增加错误分类、重试、超时、取消和任务状态                 |
+| H    | 可观测性                  | 待开发 | 增加结构化日志、trace 和指标                             |
+| I    | 端到端 Demo 与 UI         | 待开发 | 展示完整任务闭环并决定 UI 边界                           |
 
 ## 阶段 A：工程基线与可复现交付
 
@@ -185,6 +188,8 @@ packages/crawler-tools/
 
 ## 阶段 E：Crawler Agent 策略层
 
+> 状态：已完成。E 是一个单一交付阶段，不拆分为 E1 / E2 / E3，也不新增额外阶段进度文件。
+
 ### 目标
 
 让 Agent 在受控策略下执行爬取任务，而不是随意调用工具。
@@ -197,27 +202,58 @@ packages/crawler-agent/
 
 ### 完成内容
 
-1. 任务目标输入；
-2. 种子 URL；
-3. 爬取范围限制；
-4. 最大页面数；
-5. 最大深度；
-6. URL 去重；
-7. 页面解析结果汇总；
-8. 工具调用策略；
-9. 失败重试策略；
-10. 速率限制；
-11. 任务状态报告。
+1. 新增 `packages/crawler-agent`，保持 Core 与业务策略解耦；
+2. `CrawlTask` / `CrawlerPolicy` 支持 goal、多个种子 URL、origin / host / allowlist 范围、
+   最大页面数、最大深度、请求超时、任务预算和每页摘要长度；
+3. 实现确定性 FIFO BFS、URL 规范化、最小深度去重和页面级别失败隔离；
+4. 在每次 fetch 和重定向 hop 前执行内部 `requestGuard`，并在最终 URL 返回后再次校验范围；
+5. `WebFetchClient` 增加类型化 `WebFetchErrorCode`，支持 timeout / network-error 和指定
+   HTTP 状态重试，永久 4xx 不重试；
+6. 实现同 host 请求间隔、固定 250 ms 重试退避、重试限速和任务剩余预算限时；
+7. 输出结构化 `CrawlReport`，包含页面结果、成功 / 失败计数、链接统计、停止原因和持续时间；
+8. 新增唯一 LLM 可见爬虫工具 `crawl_site`，不暴露 DNS、`requestGuard` 或完整 HTML；
+9. `crawlerPreset` 只注册 `crawl_site`，默认 3 页、深度 1、4 秒任务预算；
+10. 使用 `createMiniHarness()` 和脚本化 Provider 验证 Agent → tool → crawler → report 闭环。
+
+### 本次未做
+
+- Session / Run 持久化、恢复和回放；
+- 暂停、恢复、跨进程任务队列和多主机并发；
+- `robots.txt`、浏览器渲染、Cookie、代理和登录态；
+- 可观测性、统一日志脱敏和成本统计；
+- 独立端到端 Crawler Demo；默认离线 Demo 仍只演示搜索闭环。
 
 ### 约束
 
-Agent Loop 只负责任务推进，不直接知道 HTTP 细节。
+Agent Loop 只负责任务推进，不直接知道 HTTP 细节。`crawl_site` 是 E 阶段唯一 LLM 可见
+爬虫入口；`fetch_page`、`parse_links`、`extract_content` 不会被 Crawler preset 额外注册。
+
+### 应用入口接入
+
+后续补充（2026-12-06）：TUI 已完成应用入口接入。`apps/tui/src/harness.ts` 使用同一个
+`WebFetchClient` 组合 `webSearchPreset`、`webFetchPreset` 和 `crawlerPreset`，因此
+`npm run dev` 启动后注册以下工具：
+
+- `websearch`
+- `fetch_page`
+- `parse_links`
+- `extract_content`
+- `crawl_site`
+
+没有 `DEEPSEEK_API_KEY` 时，TUI 的 MockProvider 仍固定调用 `websearch`，只用于搜索演示；
+真实模型会根据任务选择已加载工具。`crawl_site` 的离线端到端路径由
+`apps/tui/test/harness.test.ts` 覆盖。默认离线 Demo 仍只演示搜索；独立 Crawler Demo 留到
+阶段 I。
+
+接入验收覆盖：目标工具已注册、Agent → `crawl_site` → Crawler → 报告闭环，以及原有范围与
+SSRF 边界不回退。
 
 ### 完成标准
 
 - 能执行一个受控的端到端抓取任务；
 - 达到页面数或深度上限时停止；
-- 去重和速率限制可验证。
+- 去重、限速、重试、预算、越界重定向和最终 URL 范围可验证；
+- `npm run check` 和离线 Demo 回归通过。
 
 ## 阶段 F：Session / Run 持久化
 
@@ -313,18 +349,17 @@ runs/<run-id>/result.json
 ### 端到端 Demo 应展示
 
 1. 用户输入爬虫任务；
-2. Agent 调用 `fetch_page`；
-3. Agent 调用 `parse_links`；
-4. Agent 调用 `extract_content`；
-5. 输出结构化结果；
-6. 保存 run record；
-7. 展示事件日志。
+2. Agent 调用 `crawl_site` 发起受控爬取；
+3. Crawler Agent 执行 BFS、范围校验、去重、限速和重试；
+4. 输出结构化 `CrawlReport`；
+5. 保存 run record；
+6. 展示事件日志和关键运行指标。
 
 ### UI 边界
 
 - 先做 CLI Demo；
 - 核心稳定后再评估 Web UI；
-- TUI 不提前增强。
+- TUI 已完成基础工具接入，本阶段不继续扩展交互形态。
 
 ### 完成标准
 

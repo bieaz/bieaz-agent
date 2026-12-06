@@ -3,11 +3,10 @@ import {
   DuckDuckGoClient,
   MultiWebSearchClient,
   TavilyClient,
-  webSearchPreset,
 } from '@crawler-agent/tools-websearch/index.js'
-import { createMiniHarness } from '@crawler-agent/tui-core/index.js'
 import { DeepSeekProvider, createMockProvider } from '@crawler-agent/llm/index.js'
 import type { WebSearchBackend, WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
+import { createTuiHarness } from './harness.js'
 
 async function createProvider() {
   const apiKey = process.env.DEEPSEEK_API_KEY
@@ -49,9 +48,9 @@ function createSearchClient(): WebSearchClient {
 
 async function main(): Promise<void> {
   const provider = await createProvider()
-  const harness = await createMiniHarness({
+  const harness = await createTuiHarness({
     provider,
-    plugins: [webSearchPreset({ client: createSearchClient() })],
+    searchClient: createSearchClient(),
   })
   harness.events.on('tool.called', (event) => {
     console.log(`tool called: ${(event as { name?: string }).name ?? 'unknown'}`)
@@ -63,6 +62,12 @@ async function main(): Promise<void> {
     console.log(`agent completed in ${(event as { steps?: number }).steps ?? '?'} step(s)`)
   })
   console.log('Crawler Agent TUI')
+  console.log(
+    `Tools: ${harness.registry
+      .list()
+      .map((tool) => tool.name)
+      .join(', ')}`,
+  )
   console.log('Type a task, or :quit to exit.')
   const readline = createInterface({ input: process.stdin, output: process.stdout })
   while (true) {
