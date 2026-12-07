@@ -21,6 +21,9 @@
       "path": "../runtime"
     },
     {
+      "path": "../run-store"
+    },
+    {
       "path": "../tools-webfetch"
     },
     {

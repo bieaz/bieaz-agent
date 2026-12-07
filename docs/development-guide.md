@@ -13,6 +13,7 @@
 - WebSearch：DuckDuckGo、Tavily 单后端；
 - WebFetch：页面抓取、链接解析、正文提取和请求安全边界；
 - Crawler Agent：任务级策略、BFS、限速、重试、报告和 `crawl_site`；
+- Session / Run：JSONL 持久化、校验加载、Session 恢复和审计回放；
 - TUI：最小交互入口；
 - Demo：可复现的搜索工具闭环；
 - CI：Ubuntu、macOS、Windows 验证；
@@ -28,8 +29,8 @@
 | D    | WebFetch 与 Crawler Tools | 完成   | 增加真正抓取页面和解析内容的能力                         |
 | D1   | WebFetch 安全加固         | 完成   | 固定 DNS、拦截非公网地址、限制流式响应和完整 body 超时   |
 | E    | Crawler Agent 策略层      | 完成   | 让 Agent 在受控任务策略下推进爬取                        |
-| F    | Session / Run 持久化      | 待开发 | 保存、恢复和回放运行记录                                 |
-| G    | LLM 与任务执行鲁棒性      | 待开发 | 增加错误分类、重试、超时、取消和任务状态                 |
+| F    | Session / Run 持久化      | 完成   | 保存、恢复和回放运行记录                                 |
+| G    | LLM 与任务执行鲁棒性      | 下一步 | 增加错误分类、重试、超时、取消和任务状态                 |
 | H    | 可观测性                  | 待开发 | 增加结构化日志、trace 和指标                             |
 | I    | 端到端 Demo 与 UI         | 待开发 | 展示完整任务闭环并决定 UI 边界                           |
 
@@ -273,12 +274,15 @@ runs/<run-id>/result.json
 
 ### 完成内容
 
-1. Session 事件溯源；
-2. Agent 事件日志；
-3. 工具调用记录；
-4. 最终结果；
-5. 恢复 run；
-6. 回放 run。
+1. 新增私有 workspace `@crawler-agent/run-store`，Core 不导入文件系统或存储包；
+2. Session 记录增加连续 `seq`、时间戳、`runId` 和 `sessionId`；
+3. Agent 事件增加 `runId`、序号和时间戳；
+4. 写入 `session.jsonl`、`events.jsonl` 和 `result.json`；
+5. 通过 Runtime Plugin 安装存储服务，MiniHarness 未安装插件时保持纯内存行为；
+6. 使用临时文件写入和重命名提交，拒绝覆盖已有运行目录；
+7. 实现 `loadRun()`、`restoreSession()` 和 `replayRun()`；
+8. 覆盖路径安全、损坏记录、断序、身份不一致和最终答案不一致等失败路径；
+9. TUI 默认写入 `runs/`，并输出 `run: <runId>`。
 
 ### 后续可选
 
@@ -286,9 +290,12 @@ runs/<run-id>/result.json
 
 ### 完成标准
 
-- 可以保存并恢复 run；
-- 可以回放并得到一致结果；
-- 存储文件结构有测试覆盖。
+- 已完成运行的 Session、事件和结果可以保存、加载和恢复；
+- 可以按持久化顺序回放事件且不重新调用 Provider 或工具；
+- 存储文件结构、失败路径和跨包集成有测试覆盖；
+- `npm run check`、TUI 冒烟和离线 Demo 通过。
+
+完成记录见 [`docs/progress/0014-phase-f-run-persistence.md`](../progress/0014-phase-f-run-persistence.md)。
 
 ## 阶段 G：LLM 与任务执行鲁棒性
 
@@ -369,17 +376,17 @@ runs/<run-id>/result.json
 
 ## 核心代码优化待办（按阶段归档）
 
-| 优化项                                        | 建议阶段        | 说明                                                                   |
-| --------------------------------------------- | --------------- | ---------------------------------------------------------------------- |
-| Agent Loop 响应校验细化                       | 阶段 B 收尾补丁 | `assertLlmResponse` 逐个校验 `id`、`name`、`arguments`。               |
-| Context 生命周期错误隔离                      | 阶段 B 收尾补丁 | `rollback` / `dispose` 中单个 disposer 抛错不中断后续清理。            |
-| ToolExecutor 默认 `additionalProperties` 策略 | 阶段 B 收尾补丁 | 统一默认策略，避免新工具漏写导致 unknown 字段静默通过。                |
-| DeepSeek 非法 tool_calls 参数处理             | 阶段 B 收尾补丁 | 对非法 JSON 参数返回结构化错误或跳过，而不是回退为 `{ value }`。       |
-| Mini Harness session id 唯一性                | 阶段 F          | 改用 `crypto.randomUUID()`，避免高并发 session id 冲突。               |
-| Run / Session 标识与时间戳                    | 阶段 F / H      | 增加 `runId`、`startedAt`、`completedAt`，供持久化和观测使用。         |
-| ToolExecutor 超时可控与取消                   | 阶段 G          | Mini Harness 暴露 timeout；Agent Loop 与 Provider 透传 `AbortSignal`。 |
-| Provider / Agent 之间取消透传                 | 阶段 G          | 与 ToolExecutor 取消一起在任务执行鲁棒性阶段落地。                     |
-| Agent Loop 事件补全                           | 阶段 H          | 达到 `maxSteps` 时发出 `max-steps-reached` 事件。                      |
+| 优化项                                        | 建议阶段         | 说明                                                                   |
+| --------------------------------------------- | ---------------- | ---------------------------------------------------------------------- |
+| Agent Loop 响应校验细化                       | 阶段 B 收尾补丁  | `assertLlmResponse` 逐个校验 `id`、`name`、`arguments`。               |
+| Context 生命周期错误隔离                      | 阶段 B 收尾补丁  | `rollback` / `dispose` 中单个 disposer 抛错不中断后续清理。            |
+| ToolExecutor 默认 `additionalProperties` 策略 | 阶段 B 收尾补丁  | 统一默认策略，避免新工具漏写导致 unknown 字段静默通过。                |
+| DeepSeek 非法 tool_calls 参数处理             | 阶段 B 收尾补丁  | 对非法 JSON 参数返回结构化错误或跳过，而不是回退为 `{ value }`。       |
+| Mini Harness session id 唯一性                | 已完成（阶段 F） | 改用 `crypto.randomUUID()`，避免高并发 session id 冲突。               |
+| Run / Session 标识与时间戳                    | 已完成（阶段 F） | 增加 `runId`、`startedAt`、`completedAt`，供持久化和观测使用。         |
+| ToolExecutor 超时可控与取消                   | 阶段 G           | Mini Harness 暴露 timeout；Agent Loop 与 Provider 透传 `AbortSignal`。 |
+| Provider / Agent 之间取消透传                 | 阶段 G           | 与 ToolExecutor 取消一起在任务执行鲁棒性阶段落地。                     |
+| Agent Loop 事件补全                           | 阶段 H           | 达到 `maxSteps` 时发出 `max-steps-reached` 事件。                      |
 
 ## 暂缓项
 

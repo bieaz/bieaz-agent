@@ -9,7 +9,7 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "npm run build -w @crawler-agent/shared -w @crawler-agent/runtime -w @crawler-agent/core -w @crawler-agent/llm -w @crawler-agent/tools-websearch -w @crawler-agent/tui-core && npm run dev --workspace @crawler-agent/tui",
+    "dev": "npm run build -w @crawler-agent/shared -w @crawler-agent/runtime -w @crawler-agent/core -w @crawler-agent/llm -w @crawler-agent/tools-websearch -w @crawler-agent/run-store -w @crawler-agent/tui-core && npm run dev --workspace @crawler-agent/tui",
     "start": "node apps/tui/dist/index.js",
     "build": "npm run build --workspaces --if-present",
     "typecheck": "npm run typecheck --workspaces --if-present",

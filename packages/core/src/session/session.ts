@@ -16,11 +16,18 @@ export interface RecordedToolCall {
 }
 
 export interface RunEventRecord {
+  readonly seq: number
+  readonly at: string
+  readonly runId: string
   readonly type: string
   readonly payload: unknown
 }
 
 export interface RunRecord {
+  readonly runId: string
+  readonly sessionId: string
+  readonly startedAt: string
+  readonly completedAt: string
   readonly status: AgentStatus
   readonly steps: number
   readonly error?: string
@@ -38,8 +45,19 @@ export interface Session {
 }
 
 export function createSession(id: string): Session {
-  let seq = 0
-  const history: SessionRecord[] = []
+  return createSessionFromHistory(id, [])
+}
+
+export function restoreSession(id: string, records: readonly SessionRecord[]): Session {
+  if (records.some((record, index) => record.seq !== index + 1)) {
+    throw new Error('session records must be contiguous')
+  }
+  return createSessionFromHistory(id, records)
+}
+
+function createSessionFromHistory(id: string, initialHistory: readonly SessionRecord[]): Session {
+  let seq = initialHistory.at(-1)?.seq ?? 0
+  const history = [...initialHistory]
 
   const session: Session = {
     id,

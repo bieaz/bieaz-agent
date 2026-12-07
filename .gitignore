@@ -14,6 +14,7 @@ coverage/
 .env.*
 !.env.example
 *.log
+runs/
 
 # 编辑器与操作系统文件
 # 忽略个人编辑器状态和操作系统元数据。

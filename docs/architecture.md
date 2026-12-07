@@ -18,6 +18,7 @@ packages/
   tools-websearch/  WebSearch 工具、搜索客户端、Preset Plugin
   tools-webfetch/   WebFetch 抓取、链接解析、正文提取工具
   crawler-agent/    任务级爬虫策略、BFS、报告与 crawl_site Preset
+  run-store/        私有 JSONL 运行存储、完整性校验与审计回放
   tools-echo/       最小 Echo Preset Plugin，作为插件开发规范示例
   tui-core/   Harness 组装层
   shared/     面向应用的公共再导出层
@@ -26,7 +27,8 @@ packages/
 依赖方向：
 
 ```text
-apps/* -> tui-core -> core / runtime / llm / tools-websearch / tools-webfetch / crawler-agent
+apps/* -> tui-core -> core / runtime / llm / run-store / tools-websearch / tools-webfetch / crawler-agent
+run-store -> core / runtime
 crawler-agent -> core / runtime / tools-webfetch
 tools-websearch -> core / runtime
 tools-webfetch -> core / runtime
@@ -41,13 +43,14 @@ core -> runtime
 
 ```text
 用户输入
-  -> createMiniHarness() 创建一次 Session
+  -> createMiniHarness() 生成 runId / sessionId 并创建 Session
   -> AgentLoop 调用 Provider
   -> Provider 返回 Tool Calls 或 Final Answer
   -> ToolExecutor 通过 ToolRegistry 执行工具
   -> Tool Result 追加到 Session
   -> Provider 继续请求
   -> Final Answer / max-steps-reached / failed
+  -> 已安装 run-store 时：commit(result) 写入 Session、事件和最终结果
 ```
 
 ## 3. 插件机制
@@ -77,6 +80,7 @@ createEventDispatcher<AgentEventMap>()
 
 ```text
 toolRegistry -> ToolRegistry
+runStore -> RunStore（仅在安装 run-store Preset 时存在）
 ```
 
 ## 4. Echo preset
@@ -134,25 +138,52 @@ Crawler Agent 不绕过页面安全边界。每次 `WebFetchClient` 请求和重
 ## 5d. TUI 应用组合
 
 `apps/tui/src/harness.ts` 通过一个共享 `WebFetchClient` 组合 `webSearchPreset`、
-`webFetchPreset` 和 `crawlerPreset`。TUI 默认注册 `websearch`、`fetch_page`、`parse_links`、
-`extract_content` 和 `crawl_site`。没有 `DEEPSEEK_API_KEY` 时，MockProvider 仍固定发起
-`websearch` 调用；真实模型才会根据任务选择已加载的页面级或任务级工具。
+`webFetchPreset`、`crawlerPreset` 和 `runStorePreset`。TUI 默认注册 `websearch`、
+`fetch_page`、`parse_links`、`extract_content` 和 `crawl_site`，并将每次完成运行写入
+`runs/<run-id>/`。没有 `DEEPSEEK_API_KEY` 时，MockProvider 仍固定发起 `websearch` 调用；
+真实模型才会根据任务选择已加载的页面级或任务级工具。
 
 运行控制包括同 host 请求间隔、固定 250 ms 重试退避、瞬时错误有限重试、任务剩余预算限制和
-结构化部分报告。当前按单任务串行推进，不提供持久化、暂停、恢复或跨进程队列。
+结构化部分报告。当前按单任务串行推进；运行结果可持久化和审计回放，但不支持运行中崩溃恢复、
+暂停后续跑或跨进程队列。
+
+## 5e. Run Store preset
+
+`packages/run-store` 是私有 workspace，不发布到 npm。它通过 `runStorePreset({ store })` 将
+`RunStore` 注册为 Runtime 服务，`MiniHarness` 检测到该服务后才启用持久化；未安装时保持纯内存
+行为。存储格式固定为：
+
+```text
+runs/<run-id>/session.jsonl
+runs/<run-id>/events.jsonl
+runs/<run-id>/result.json
+```
+
+`createJsonlRunStore({ rootDir })` 负责写入、加载和回放：
+
+1. `beginRun()` 创建带 writer Session 的运行；
+2. `commit()` 先写临时文件，再原子重命名到最终文件；
+3. `loadRun()` 校验 JSONL 形状、连续序号、身份和最终答案一致性，并调用
+   `restoreSession()` 重建 Session；
+4. `replayRun()` 只按顺序发送已保存事件，不重新调用 Provider 或工具。
+
+已存在的运行目录不会被覆盖。缺失文件、损坏记录、重复目录、序号或身份不一致分别返回类型化
+`RunStoreError`。Core 不导入 `node:fs` 或 `run-store`，存储实现不进入 Core。
 
 ## 6. 阶段对应关系
 
 当前路线阶段状态：
 
-| 阶段                        | 状态 | 对应实现                                                              |
-| --------------------------- | ---- | --------------------------------------------------------------------- |
-| A 工程基线与可复现交付      | 完成 | LICENSE、版本策略、离线 Demo、`verify:clean`                          |
-| B Agent Core 可靠性强化     | 完成 | Provider 异常路径、事件隔离、object 校验、Run Record                  |
-| C WebSearch 多后端融合      | 完成 | `MultiWebSearchClient`、融合与失败策略                                |
-| D WebFetch 与 Crawler Tools | 完成 | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
-| D1 WebFetch 安全加固        | 完成 | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
-| E Crawler Agent 策略层      | 完成 | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
+| 阶段                        | 状态   | 对应实现                                                              |
+| --------------------------- | ------ | --------------------------------------------------------------------- |
+| A 工程基线与可复现交付      | 完成   | LICENSE、版本策略、离线 Demo、`verify:clean`                          |
+| B Agent Core 可靠性强化     | 完成   | Provider 异常路径、事件隔离、object 校验、Run Record                  |
+| C WebSearch 多后端融合      | 完成   | `MultiWebSearchClient`、融合与失败策略                                |
+| D WebFetch 与 Crawler Tools | 完成   | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
+| D1 WebFetch 安全加固        | 完成   | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
+| E Crawler Agent 策略层      | 完成   | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
+| F Session / Run 持久化      | 完成   | `packages/run-store`：JSONL 写入、校验加载、恢复和审计回放            |
+| G LLM 与任务执行鲁棒性      | 下一步 | 错误分类、重试、超时、取消、任务状态和资源限制                        |
 
 历史阶段对应关系：
 
@@ -180,7 +211,6 @@ Crawler Agent 不绕过页面安全边界。每次 `WebFetchClient` 请求和重
 
 ```text
 packages/
-  run-store/
   observability/
 ```
 
@@ -188,7 +218,6 @@ packages/
 
 ```text
 packages/plugins/
-  run-store/
   observability/
 ```
 

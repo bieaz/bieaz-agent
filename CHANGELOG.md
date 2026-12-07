@@ -27,6 +27,10 @@
 - 阶段 D：实现 `fetch_page` / `parse_links` / `extract_content` 工具。
 - 阶段 D：实现 URL 白名单、DNS IP 校验、SSRF 防护、重定向限制、超时、响应大小限制和 HTML 输入限制。
 - 阶段 D：引入 `node-html-parser` 作为轻量 HTML 解析依赖。
+- 阶段 E：新增 `@crawler-agent/crawler-agent` 任务级 BFS、范围策略、限速、重试和 `crawl_site`。
+- 阶段 F：新增私有 `@crawler-agent/run-store`：JSONL Session / Event 日志、最终结果、校验加载和审计回放。
+- 阶段 F：运行和会话使用 UUID，事件和 Session 记录增加连续序号与时间戳。
+- 阶段 F：TUI 默认写入 `runs/` 并输出完成运行的 `runId`。
 
 - Runtime：类型化 `ServiceToken<T>` / `createServiceToken<T>()`。
 - Runtime：插件 `dependencies` 声明、`installPlugins()` 确定性排序和循环依赖检测。
@@ -69,6 +73,8 @@
 - MockProvider 保持兼容旧版 `{ toolCall, finalAnswer }`，并在无工具时拒绝返回默认 Tool Call。
 - Runtime 测试从 14 个项目级测试扩展到 20 个，覆盖生命周期、回滚、依赖和事件契约。
 - 阶段 B 后测试总数增至 62 个；阶段 C 后增至 73 个；阶段 D 后增至 104 个。
+- 阶段 F 后测试总数增至 211 个；新增运行持久化、损坏记录、身份校验和回放测试。
+- 阶段 F：Core 仍不依赖文件系统；持久化通过私有 workspace 和 Runtime Plugin 接入。
 
 ### Fixed
 
@@ -85,8 +91,8 @@
 - 插件不支持热卸载和动态发现，这是有意保持的最小边界。
 - TUI 仍为教师要求的最低实现，继续冻结。
 - WebSearch 是工具接入示例，不是完整爬虫能力。
-- Session 仍为内存实现，尚无持久化适配器；持久化、恢复和事件源仍是后续独立阶段。
-- 尚未实现完整爬虫工具集和爬虫 Agent 策略。
+- Session / Run 持久化只覆盖已完成运行；运行中崩溃恢复、暂停续跑和跨进程队列仍待后续阶段。
+- 尚未实现完整爬虫工具集和 `robots.txt`、浏览器自动化等产品化能力。
 
 ### Development Direction
 

@@ -2,10 +2,10 @@
 
 一个小型、可测试、面向学习和后续爬虫任务的 Agent Harness。
 
-项目当前已达成教师要求的最低实现基线，并完成受控爬虫策略层：插件化 Runtime、Session、
-Tool Registry / Executor、Agent Loop、DeepSeek / Mock Provider、WebSearch、WebFetch、
-Crawler Agent 和基础 TUI。后续方向是通过可插拔能力逐步扩展为完整爬虫产品，而不是把业务
-功能写进 Core。
+项目当前已达成教师要求的最低实现基线，并完成受控爬虫策略层与运行持久化：插件化 Runtime、
+Session、Tool Registry / Executor、Agent Loop、DeepSeek / Mock Provider、WebSearch、
+WebFetch、Crawler Agent、JSONL Run Store 和基础 TUI。后续方向是通过可插拔能力逐步扩展为
+完整爬虫产品，而不是把业务功能写进 Core。
 
 ## 目录
 
@@ -33,8 +33,9 @@ Crawler Agent 和基础 TUI。后续方向是通过可插拔能力逐步扩展�
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
 - 阶段 6：整理与发布收尾已完成；GitHub Actions 在 Ubuntu、macOS、Windows 通过。
 - 阶段 6 后补充：已修复 DeepSeek 工具调用协议转换问题，真实 DeepSeek + Tavily 搜索可返回结果。详见 [`docs/current-status.md`](docs/current-status.md)。
-- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成；阶段 D：WebFetch 与 Crawler Tools 已完成；阶段 D1：WebFetch 安全加固已完成；阶段 E：Crawler Agent 策略层已完成。
-- 当前已具备页面级 Fetch / Parse / Extract，以及任务级 BFS、范围限制、页面 / 深度限制、去重、限速、有限重试和结构化报告；尚未包含持久化、恢复回放和完整产品化能力。
+- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成；阶段 D：WebFetch 与 Crawler Tools 已完成；阶段 D1：WebFetch 安全加固已完成；阶段 E：Crawler Agent 策略层已完成；阶段 F：Session / Run 持久化已完成。
+- 当前已具备页面级 Fetch / Parse / Extract，任务级 BFS、范围限制、页面 / 深度限制、去重、限速、有限重试和结构化报告，以及已完成运行的 JSONL 保存、校验加载和审计回放。
+- 阶段 F 只保存已完成的运行，不支持运行中崩溃恢复、暂停后续跑或跨进程任务队列；下一步是阶段 G：LLM 与任务执行鲁棒性。
 - 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
 
 ## 项目定位
@@ -47,6 +48,7 @@ Crawler Agent 和基础 TUI。后续方向是通过可插拔能力逐步扩展�
 - WebSearch：DuckDuckGo（默认）、Tavily（可选）；
 - WebFetch：页面抓取、链接解析、正文提取和安全边界；
 - Crawler Agent：确定性 BFS、任务级策略、运行控制和 `crawl_site` 工具；
+- Run Store：JSONL Session / Event 日志、最终结果、完整性校验和审计回放；
 - TUI：基于 Node.js 内置 readline 的最小终端入口。
 
 它强调模块边界和可测试性，而不是一次性堆叠功能。
@@ -83,6 +85,7 @@ packages/
   tools-websearch/       WebSearch 工具、搜索客户端、Preset Plugin
   tools-webfetch/        WebFetch、链接解析、正文提取与 Preset Plugin
   crawler-agent/         任务级 BFS、策略控制、报告与 crawl_site Preset
+  run-store/             私有 JSONL 运行存储、加载校验和审计回放
   tools-echo/            最小 Echo Preset Plugin，作为插件开发示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出层
@@ -91,7 +94,8 @@ packages/
 依赖方向保持单向：
 
 ```text
-apps/* -> tui-core -> core / runtime / llm / tools-websearch / tools-webfetch / crawler-agent
+apps/* -> tui-core -> core / runtime / llm / run-store / tools-websearch / tools-webfetch / crawler-agent
+run-store -> core / runtime
 crawler-agent -> core / runtime / tools-webfetch
 tools-websearch -> core / runtime
 tools-webfetch -> core / runtime
@@ -100,7 +104,8 @@ llm -> core
 core -> runtime
 ```
 
-Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实现。
+Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实现。`@crawler-agent/run-store` 是
+私有 workspace，不会发布到 npm；Core 不导入它，也不直接访问文件系统。
 
 ## 核心工作逻辑
 
@@ -117,7 +122,11 @@ Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实�
 `packages/core/src/session` 使用内存 Session 保存：
 
 - system / user / assistant / tool 消息；
-- 每次 Agent 运行的记录。
+- 带连续 `seq` 和时间戳的每次 Agent 运行记录；
+- `runId` / `sessionId` / `startedAt` / `completedAt` 运行元数据。
+
+`restoreSession(id, records)` 会校验连续序号并恢复可继续追加的 Session。Session 本身仍不
+直接读写文件；持久化由独立 Run Store 完成。
 
 ### Tools
 
@@ -137,6 +146,25 @@ Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实�
 4. 如果 Provider 返回 `final`，写入答案并结束；
 5. 如果返回 `tool-calls`，逐个执行工具并把结果写回 Session；
 6. 重复请求，直到得到最终答案、达到 `maxSteps` 或失败。
+
+### Run Store
+
+`@crawler-agent/run-store` 通过 Runtime Plugin 接入，把每次已完成的运行写入：
+
+```text
+runs/<run-id>/session.jsonl
+runs/<run-id>/events.jsonl
+runs/<run-id>/result.json
+```
+
+- `createJsonlRunStore({ rootDir })` 创建存储适配器；
+- `runStorePreset({ store })` 把存储服务注册到 Runtime Context；
+- `loadRun(runId)` 校验并加载恢复后的 Session、事件和最终结果；
+- `replayRun(runId, { onEvent })` 按持久化顺序回放事件，不重新调用 Provider 或工具。
+
+提交使用临时文件后重命名，已存在的运行目录不会被覆盖。缺失文件、损坏 JSONL、序号不连续、
+身份不一致或最终答案不一致都会返回类型化错误。TUI 默认把运行写到 `runs/`，该目录已被
+`.gitignore` 忽略。
 
 ## 完整调用循环
 
@@ -170,6 +198,7 @@ flowchart TD
        工具结果追加到 Session
        Provider 继续请求
   -> final answer / max-steps-reached / failed
+  -> 若已安装 run-store：提交 Session、事件和最终结果到 runs/<run-id>/
 ```
 
 ### WebSearch 调用循环
@@ -279,6 +308,7 @@ tool completed: websearch
 agent completed in 2 step(s)
 ...
 status: completed
+run: 5b5f5d7d-9db6-4f58-bc3f-26c9aee8a1f0
 ```
 
 没有 `DEEPSEEK_API_KEY` 时，MockProvider 固定调用 `websearch`；要由模型选择
@@ -340,6 +370,7 @@ packages/
   tools-websearch/       WebSearch 工具与预设插件
   tools-webfetch/        WebFetch 抓取、解析与正文提取工具
   crawler-agent/         任务级爬虫策略、BFS 与 crawl_site 预设插件
+  run-store/             JSONL 运行存储、加载校验与审计回放
   tools-echo/            最小 Echo 插件，作为后续插件开发规范示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出
@@ -480,28 +511,28 @@ const myPreset = definePlugin('my-tool', (context) => {
 
 ## 技术方向
 
-按 `docs/development-guide.md`，后续能力优先级如下：
+按 `docs/development-guide.md`，阶段 F 已完成，后续能力优先级如下：
 
-1. Persistence：Session、运行记录、结果存储、恢复和回放。
-2. LLM Robustness：错误分类、重试、超时、取消、流式输出和成本统计。
-3. Task Execution：长任务、任务队列、状态和资源限制。
-4. Observability：结构化日志、trace、指标和脱敏。
-5. UI / CLI：更丰富的 CLI 或 Web UI。
-6. Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。
+1. LLM Robustness：错误分类、重试、超时、取消、流式输出和成本统计。
+2. Task Execution：长任务、任务队列、状态和资源限制。
+3. Observability：结构化日志、trace、指标和脱敏。
+4. UI / CLI：更丰富的 CLI 或 Web UI。
+5. Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。
 
 每次只选择一个小阶段推进。
 
 ## 当前边界与安全说明
 
-当前已实现页面级 WebFetch 和任务级 Crawler Agent。WebFetch 包含 URL 协议白名单、DNS
-结果固定、非公网地址拦截、手动重定向、响应 Content-Type 检查、流式大小限制和完整 body
-超时。Crawler Agent 增加任务级 URL 队列、origin / host / allowlist 范围、深度 / 页面数
-限制、去重、同 host 请求间隔、有限重试和结构化报告。
+当前已实现页面级 WebFetch、任务级 Crawler Agent 和已完成运行的 JSONL 持久化。WebFetch
+包含 URL 协议白名单、DNS 结果固定、非公网地址拦截、手动重定向、响应 Content-Type 检查、
+流式大小限制和完整 body 超时。Crawler Agent 增加任务级 URL 队列、origin / host /
+allowlist 范围、深度 / 页面数限制、去重、同 host 请求间隔、有限重试和结构化报告。Run Store
+保存已完成运行的 Session、事件和最终结果，并支持校验加载与审计回放。
 
 当前仍不是完整爬虫产品，后续还需要：
 
 - `robots.txt` 解析与更完整的站点规则；
-- Session / Run 持久化、暂停、恢复和回放；
+- 运行中崩溃恢复、暂停后继续和跨进程任务队列；
 - 结构化日志、trace、指标与统一凭据脱敏；
 - 多主机并发调度与更完整的资源限制；
 - Cookie、代理或浏览器渲染能力（如确有需要）。

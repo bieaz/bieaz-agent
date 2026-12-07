@@ -1,5 +1,6 @@
 import { crawlerPreset } from '@crawler-agent/crawler-agent/index.js'
 import type { CrawlerPolicy } from '@crawler-agent/crawler-agent/index.js'
+import { createJsonlRunStore, runStorePreset } from '@crawler-agent/run-store/index.js'
 import { WebFetchClient, webFetchPreset } from '@crawler-agent/tools-webfetch/index.js'
 import { webSearchPreset } from '@crawler-agent/tools-websearch/index.js'
 import type { WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
@@ -11,10 +12,12 @@ export interface TuiHarnessOptions {
   readonly searchClient: WebSearchClient
   readonly fetchClient?: WebFetchClient
   readonly crawlerPolicy?: Partial<Omit<CrawlerPolicy, 'scope'>>
+  readonly runsDir?: string
 }
 
 export async function createTuiHarness(options: TuiHarnessOptions): Promise<MiniHarness> {
   const fetchClient = options.fetchClient ?? new WebFetchClient()
+  const runStore = createJsonlRunStore({ rootDir: options.runsDir ?? 'runs' })
   const crawler = options.crawlerPolicy
     ? crawlerPreset({ client: fetchClient, policy: options.crawlerPolicy })
     : crawlerPreset({ client: fetchClient })
@@ -22,6 +25,7 @@ export async function createTuiHarness(options: TuiHarnessOptions): Promise<Mini
   return createMiniHarness({
     provider: options.provider,
     plugins: [
+      runStorePreset({ store: runStore }),
       webSearchPreset({ client: options.searchClient }),
       webFetchPreset({ client: fetchClient }),
       crawler,

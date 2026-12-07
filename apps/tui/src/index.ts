@@ -77,6 +77,7 @@ async function main(): Promise<void> {
     const result = await harness.run(input)
     console.log(result.answer)
     console.log(`status: ${result.status}`)
+    console.log(`run: ${result.runId}`)
   }
   readline.close()
 }

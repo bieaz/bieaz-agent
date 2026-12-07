@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import type { AssistantMessage } from '../session/index.js'
 import type { Provider, LlmResponse } from '../llm.js'
 import type { ToolExecutor, ToolRegistry } from '../tools/index.js'
@@ -9,6 +10,7 @@ export const DEFAULT_SYSTEM_PROMPT = 'You are a helpful agent.'
 
 export interface AgentRunOptions {
   readonly maxSteps?: number
+  readonly runId?: string
 }
 
 export type AgentRunResult = RunRecord & {
@@ -32,8 +34,11 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
   return {
     async run(session, input, options = {}) {
       const maxSteps = options.maxSteps ?? 8
+      const runId = options.runId ?? randomUUID()
+      const startedAt = new Date().toISOString()
       let steps = 0
       let answer = ''
+      let eventSeq = 0
       const recordedToolCalls: RecordedToolCall[] = []
       const recordedEvents: RunEventRecord[] = []
 
@@ -41,11 +46,17 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         type: K,
         event: AgentEventMap[K],
       ): Promise<void> => {
-        recordedEvents.push({ type, payload: event })
+        recordedEvents.push({
+          seq: ++eventSeq,
+          at: new Date().toISOString(),
+          runId,
+          type,
+          payload: event,
+        })
         await dependencies.events.emit(type, event)
       }
 
-      await emitAndRecord('agent.started', { sessionId: session.id, input })
+      await emitAndRecord('agent.started', { runId, sessionId: session.id, input })
       const systemPrompt = dependencies.systemPrompt ?? DEFAULT_SYSTEM_PROMPT
       const hasSystemMessage = session.messages().some((message) => message.role === 'system')
       if (!hasSystemMessage) {
@@ -55,7 +66,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       try {
         while (steps < maxSteps) {
           steps++
-          await emitAndRecord('agent.step', { sessionId: session.id, step: steps })
+          await emitAndRecord('agent.step', { runId, sessionId: session.id, step: steps })
           const response = await dependencies.provider.request({
             systemPrompt,
             messages: session.messages(),
@@ -68,11 +79,17 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             session.appendMessage(message)
             const status: AgentStatus = 'completed'
             await emitAndRecord('agent.completed', {
+              runId,
               sessionId: session.id,
               steps,
               answer,
             })
+            const completedAt = new Date().toISOString()
             const result: AgentRunResult = {
+              runId,
+              sessionId: session.id,
+              startedAt,
+              completedAt,
               status,
               steps,
               answer,
@@ -90,6 +107,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           session.appendMessage(assistant)
           for (const call of response.toolCalls) {
             await emitAndRecord('tool.called', {
+              runId,
               sessionId: session.id,
               name: call.name,
             })
@@ -107,6 +125,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
               isError: execution.result.isError === true,
             })
             await emitAndRecord(execution.result.isError ? 'tool.failed' : 'tool.completed', {
+              runId,
               sessionId: session.id,
               name: call.name,
               durationMs: execution.durationMs,
@@ -114,7 +133,12 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           }
         }
         const status: AgentStatus = 'max-steps-reached'
+        const completedAt = new Date().toISOString()
         const result: AgentRunResult = {
+          runId,
+          sessionId: session.id,
+          startedAt,
+          completedAt,
           status,
           steps,
           answer: '',
@@ -126,8 +150,13 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         const status: AgentStatus = 'failed'
-        await emitAndRecord('agent.failed', { sessionId: session.id, error: message })
+        await emitAndRecord('agent.failed', { runId, sessionId: session.id, error: message })
+        const completedAt = new Date().toISOString()
         const result: AgentRunResult = {
+          runId,
+          sessionId: session.id,
+          startedAt,
+          completedAt,
           status,
           steps,
           answer: '',

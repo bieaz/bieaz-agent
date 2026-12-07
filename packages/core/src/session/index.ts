@@ -13,4 +13,4 @@ export type {
   Session,
   SessionRecord,
 } from './session.js'
-export { createSession } from './session.js'
+export { createSession, restoreSession } from './session.js'

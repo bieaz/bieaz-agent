@@ -1,10 +1,14 @@
-import { describe, expect, it } from 'vitest'
+import { access, mkdtemp, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
 import { createMockProvider } from '@crawler-agent/llm/index.js'
 import { WebFetchClient } from '@crawler-agent/tools-webfetch/index.js'
 import type { WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
 import { createTuiHarness } from '../src/harness.js'
 
 const publicDns = async () => [{ address: '93.184.216.34', family: 4 }]
+const temporaryDirectories: string[] = []
 
 const searchClient: WebSearchClient = {
   async search(input) {
@@ -18,6 +22,20 @@ function pageResponse(body: string): Response {
     headers: { 'content-type': 'text/html; charset=utf-8' },
   })
 }
+
+async function createTemporaryDirectory(): Promise<string> {
+  const directory = await mkdtemp(join(tmpdir(), 'crawler-tui-'))
+  temporaryDirectories.push(directory)
+  return directory
+}
+
+afterEach(async () => {
+  await Promise.all(
+    temporaryDirectories
+      .splice(0)
+      .map((directory) => rm(directory, { recursive: true, force: true })),
+  )
+})
 
 describe('TUI harness', () => {
   it('registers search, page fetch, and crawl tools together', async () => {
@@ -79,6 +97,42 @@ describe('TUI harness', () => {
       expect(calls).toEqual(['https://example.com/', 'https://example.com/child'])
       expect(result.answer).toContain('"pagesAttempted": 2')
       expect(result.answer).toContain('"status": "completed"')
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  it('persists runs under the configured directory', async () => {
+    const runsDir = await createTemporaryDirectory()
+    const harness = await createTuiHarness({
+      provider: createMockProvider({
+        toolCall: {
+          id: 'persist-1',
+          name: 'websearch',
+          arguments: { query: 'persist this run' },
+        },
+        finalAnswer: () => 'persisted TUI answer',
+      }),
+      searchClient,
+      runsDir,
+    })
+
+    try {
+      expect(harness.runStore).toBeDefined()
+      expect(harness.registry.list().map((tool) => tool.name)).toEqual([
+        'websearch',
+        'fetch_page',
+        'parse_links',
+        'extract_content',
+        'crawl_site',
+      ])
+
+      const result = await harness.run('persist this TUI run')
+      const runDirectory = join(runsDir, result.runId)
+
+      await expect(access(join(runDirectory, 'session.jsonl'))).resolves.toBeUndefined()
+      await expect(access(join(runDirectory, 'events.jsonl'))).resolves.toBeUndefined()
+      await expect(access(join(runDirectory, 'result.json'))).resolves.toBeUndefined()
     } finally {
       await harness.dispose()
     }
