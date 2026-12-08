@@ -29,7 +29,6 @@ describe('providers', () => {
       ],
     })
     const request = {
-      systemPrompt: '',
       messages: [
         { role: 'user', content: 'hello' },
         {
@@ -58,7 +57,7 @@ describe('providers', () => {
       script: [{ error: new Error('model request failed') }],
     })
 
-    await expect(provider.request({ systemPrompt: '', messages: [], tools: [] })).rejects.toThrow(
+    await expect(provider.request({ messages: [], tools: [] })).rejects.toThrow(
       'model request failed',
     )
   })
@@ -66,7 +65,7 @@ describe('providers', () => {
   it('mock provider requires tools before returning a default tool call', async () => {
     const provider = createMockProvider()
 
-    await expect(provider.request({ systemPrompt: '', messages: [], tools: [] })).rejects.toThrow(
+    await expect(provider.request({ messages: [], tools: [] })).rejects.toThrow(
       'MockProvider cannot return a tool call when no tools are provided',
     )
   })
@@ -76,7 +75,7 @@ describe('providers', () => {
       toolCall: { id: 'legacy-call', name: 'echo', arguments: { value: 'hello' } },
       finalAnswer: ({ toolResults }) => `received ${toolResults[0]}`,
     })
-    const first = await provider.request({ systemPrompt: '', messages: [], tools: [echoTool] })
+    const first = await provider.request({ messages: [], tools: [echoTool] })
     expect(first).toEqual({
       type: 'tool-calls',
       toolCalls: [{ id: 'legacy-call', name: 'echo', arguments: { value: 'hello' } }],
@@ -87,9 +86,7 @@ describe('providers', () => {
     const fetchImpl = vi.fn().mockRejectedValue(new TypeError('network failed'))
     const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
 
-    await expect(provider.request({ systemPrompt: '', messages: [], tools: [] })).rejects.toThrow(
-      'network failed',
-    )
+    await expect(provider.request({ messages: [], tools: [] })).rejects.toThrow('network failed')
   })
 
   it('DeepSeek provider reports malformed responses as a diagnostic error', async () => {
@@ -100,7 +97,7 @@ describe('providers', () => {
     )
     const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
 
-    await expect(provider.request({ systemPrompt: '', messages: [], tools: [] })).rejects.toThrow(
+    await expect(provider.request({ messages: [], tools: [] })).rejects.toThrow(
       'DeepSeek response contained no choices',
     )
   })
@@ -110,10 +107,9 @@ describe('providers', () => {
       toolCall: { id: '1', name: 'echo', arguments: { value: 'hello' } },
       finalAnswer: ({ toolResults }) => `received ${toolResults[0]}`,
     })
-    const first = await provider.request({ systemPrompt: '', messages: [], tools: [echoTool] })
+    const first = await provider.request({ messages: [], tools: [echoTool] })
     expect(first.type).toBe('tool-calls')
     const second = await provider.request({
-      systemPrompt: '',
       messages: [{ role: 'tool', toolCallId: '1', name: 'echo', content: 'echo:hello' }],
       tools: [],
     })
@@ -131,7 +127,6 @@ describe('providers', () => {
     )
     const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
     await provider.request({
-      systemPrompt: 'You are a helpful agent.',
       messages: [
         { role: 'system', content: 'Session system prompt.' },
         { role: 'user', content: 'hello' },
@@ -145,6 +140,25 @@ describe('providers', () => {
       { role: 'system', content: 'Session system prompt.' },
       { role: 'user', content: 'hello' },
     ])
+  })
+
+  it('DeepSeek provider does not synthesize a system message', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    await provider.request({
+      messages: [{ role: 'user', content: 'hello' }],
+      tools: [],
+    })
+
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
+      messages: Array<{ role: string; content: string }>
+    }
+    expect(body.messages).toEqual([{ role: 'user', content: 'hello' }])
   })
 
   it('DeepSeek provider parses tool calls', async () => {
@@ -166,7 +180,7 @@ describe('providers', () => {
       ),
     )
     const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
-    const response = await provider.request({ systemPrompt: '', messages: [], tools: [] })
+    const response = await provider.request({ messages: [], tools: [] })
     expect(response.type).toBe('tool-calls')
     if (response.type === 'tool-calls') {
       expect(response.toolCalls[0]).toEqual({
@@ -185,7 +199,6 @@ describe('providers', () => {
     )
     const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
     await provider.request({
-      systemPrompt: 'You are a helpful agent.',
       messages: [
         { role: 'system', content: 'Session system prompt.' },
         { role: 'user', content: 'search Node.js' },

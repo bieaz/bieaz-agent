@@ -4,8 +4,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   createAgentLoop,
-  createToolExecutor,
+  createSession,
   createToolRegistry,
+  createToolRuntime,
 } from '@crawler-agent/core/index.js'
 import type {
   AgentEventMap,
@@ -67,13 +68,13 @@ describe('jsonl run store', () => {
     registry.register(echoTool)
     const loop = createAgentLoop({
       provider: scriptedProvider(),
-      registry,
-      executor: createToolExecutor(registry),
+      runtime: createToolRuntime(registry),
       events: createEventDispatcher<AgentEventMap>(),
     })
-    const writer = await store.beginRun({ runId, sessionId })
+    const session = createSession(sessionId)
+    const writer = await store.beginRun({ runId, sessionId, session })
 
-    const result = await loop.run(writer.session, 'persist this run', { runId })
+    const result = await loop.run(session, 'persist this run', { runId })
     await writer.commit(result)
 
     const runDirectory = join(rootDir, runId)
@@ -91,8 +92,8 @@ describe('jsonl run store', () => {
     const loaded = await store.loadRun(runId)
     expect(loaded.runId).toBe(runId)
     expect(loaded.sessionId).toBe(sessionId)
-    expect(loaded.session.messages()).toEqual(writer.session.messages())
-    expect(loaded.session.records()).toEqual(writer.session.records())
+    expect(loaded.session.messages()).toEqual(session.messages())
+    expect(loaded.session.records()).toEqual(session.records())
     expect(loaded.events).toEqual(result.events)
     expect(loaded.result).toEqual(result)
     expect(loaded.result.status).toBe('completed')
@@ -107,5 +108,51 @@ describe('jsonl run store', () => {
         message: { role: 'user', content: 'continue from restored session' },
       }),
     )
+  })
+
+  it.each([
+    [
+      'failed',
+      {
+        async request() {
+          throw new Error('persisted provider failure')
+        },
+      } satisfies Provider,
+      undefined,
+    ],
+    [
+      'max-steps-reached',
+      {
+        async request() {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'call-1', name: 'missing', arguments: {} }],
+          } as const
+        },
+      } satisfies Provider,
+      1,
+    ],
+  ])('persists %s results without a fabricated answer', async (status, provider, maxSteps) => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-${status}`, sessionId: `${sessionId}-${status}` }
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    const result = await loop.run(session, 'produce a terminal result', {
+      runId: ids.runId,
+      ...(maxSteps === undefined ? {} : { maxSteps }),
+    })
+    await writer.commit(result)
+    const loaded = await store.loadRun(ids.runId)
+
+    expect(loaded.result.status).toBe(status)
+    expect(loaded.result).not.toHaveProperty('answer')
+    expect(loaded.result).toEqual(result)
   })
 })

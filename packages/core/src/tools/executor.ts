@@ -11,6 +11,10 @@ export interface ToolExecutor {
   execute(call: ToolCall): Promise<ToolExecution>
 }
 
+export interface ToolRuntime extends ToolExecutor {
+  list(): readonly import('./types.js').ToolDefinition[]
+}
+
 export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): ToolExecutor {
   return {
     async execute(call) {
@@ -30,6 +34,16 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
       } catch (error) {
         return failure(call, error instanceof Error ? error.message : String(error), started)
       }
+    },
+  }
+}
+
+export function createToolRuntime(registry: ToolRegistry, timeoutMs = 5000): ToolRuntime {
+  const executor = createToolExecutor(registry, timeoutMs)
+  return {
+    execute: executor.execute,
+    list() {
+      return registry.list()
     },
   }
 }

@@ -31,6 +31,7 @@
 - 阶段 F：新增私有 `@crawler-agent/run-store`：JSONL Session / Event 日志、最终结果、校验加载和审计回放。
 - 阶段 F：运行和会话使用 UUID，事件和 Session 记录增加连续序号与时间戳。
 - 阶段 F：TUI 默认写入 `runs/` 并输出完成运行的 `runId`。
+- 文档：新增 `docs/current-roadmap.md`，明确 G/H/I/J 阶段和未来需求落位。
 
 - Runtime：类型化 `ServiceToken<T>` / `createServiceToken<T>()`。
 - Runtime：插件 `dependencies` 声明、`installPlugins()` 确定性排序和循环依赖检测。
@@ -75,6 +76,10 @@
 - 阶段 B 后测试总数增至 62 个；阶段 C 后增至 73 个；阶段 D 后增至 104 个。
 - 阶段 F 后测试总数增至 211 个；新增运行持久化、损坏记录、身份校验和回放测试。
 - 阶段 F：Core 仍不依赖文件系统；持久化通过私有 workspace 和 Runtime Plugin 接入。
+- 能力扩展规则从“新能力优先独立 workspace / Preset Plugin”改为按职责拆分：Agent 可见工具走
+  `ToolDefinition` / Preset，外部适配器按依赖和生命周期拆 workspace，执行契约留在 Core，
+  UI 与图片识别结果展示留在应用 / presentation 层。
+- 文档明确 H 负责展示数据契约、I 负责 TUI 视觉与交互、J 负责图片识别和图片资产引用。
 
 ### Fixed
 
@@ -89,7 +94,10 @@
 
 - 字符串服务键已移除，`Context` 只接受 `ServiceToken<T>`。
 - 插件不支持热卸载和动态发现，这是有意保持的最小边界。
-- TUI 仍为教师要求的最低实现，继续冻结。
+- 阶段 G、H 的 TUI 保持最小可用；视觉、布局、工具调用卡片、公开推理摘要和来源链接展示留到
+  阶段 I。
+- 图片识别能力尚未实现；阶段 J 只完成 Provider 中立的 image content part、图片引用、视觉模型适配
+  和识别结果展示，不包含图片生成、视频、音频或文档解析。
 - WebSearch 是工具接入示例，不是完整爬虫能力。
 - Session / Run 持久化只覆盖已完成运行；运行中崩溃恢复、暂停续跑和跨进程队列仍待后续阶段。
 - 尚未实现完整爬虫工具集和 `robots.txt`、浏览器自动化等产品化能力。
@@ -97,6 +105,8 @@
 ### Development Direction
 
 - 教师要求仅作为最低实现基线。
-- 新能力通过独立 workspace 和 Preset Plugin 接入。
+- 扩展按职责和生命周期决定 workspace、Plugin、Core 契约或 UI 边界；不把所有新能力强制做成
+  workspace 或插件。
+- 阶段 H、I、J 分别负责稳定展示数据、实现 TUI 交互和增加图片识别能力。
 - 阶段 0–5 的原始验收缺口已收敛；阶段 6 的 CI、发布检查清单和离线 Demo 验证已补齐，远端 CI 已在 Ubuntu / macOS / Windows 全部通过。
 - `0003` 日志因过早提交，原计划新增的 `0004` 文档同步记录已整合回该日志，并修正重复编号。

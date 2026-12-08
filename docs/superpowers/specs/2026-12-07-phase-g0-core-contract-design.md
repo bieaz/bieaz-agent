@@ -1,6 +1,6 @@
 # 阶段 G0：Core 契约收口与方案 A 设计
 
-> 状态：待确认
+> 状态：已完成
 > 日期：2026-12-07
 > 适用范围：阶段 G 之前的 Core、RunStore、MiniHarness 与文档调整
 
@@ -235,6 +235,7 @@ runInSession(sessionId, input) // 持久 Session，多轮运行
 - RunStore 改为接收 Session 后会改变内部初始化顺序；
 - 这些改动在当前私有 workspace 内可控，且能在进入阶段 G 前消除主要接口歧义。
 
-## 9. 待确认
+## 9. 实施状态
 
-本设计确认后，下一步编写分步实施计划；设计确认前不改产品代码。
+本设计已按方案 A 实现，并通过 G0 的全量验证。阶段 G 以此契约为起点，不重新定义
+Run / Session 生命周期、终止状态或 Provider 历史来源。

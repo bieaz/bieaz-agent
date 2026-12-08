@@ -29,6 +29,7 @@ describe('session', () => {
       completedAt: '2026-12-07T00:00:01.000Z',
       status: 'completed',
       steps: 2,
+      answer: 'done',
     })
 
     expect(session.id).toBe('session-1')

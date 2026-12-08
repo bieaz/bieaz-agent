@@ -1,4 +1,4 @@
-# Development Guide
+# 开发指南
 
 > 本文件把当前开发方向整合为按字母命名的阶段，用于明确每个阶段该完成什么功能、如何验收，以及不能提前做什么。
 > 阶段顺序是建议顺序，每次只推进一个阶段。
@@ -8,7 +8,7 @@
 项目已经具备：
 
 - Runtime：Context、Plugin、EventDispatcher；
-- Core：Session、Tool Registry / Executor、Agent Loop；
+- Core：Session、Tool Runtime、Agent Loop；
 - LLM：MockProvider、DeepSeekProvider；
 - WebSearch：DuckDuckGo、Tavily 单后端；
 - WebFetch：页面抓取、链接解析、正文提取和请求安全边界；
@@ -30,9 +30,24 @@
 | D1   | WebFetch 安全加固         | 完成   | 固定 DNS、拦截非公网地址、限制流式响应和完整 body 超时   |
 | E    | Crawler Agent 策略层      | 完成   | 让 Agent 在受控任务策略下推进爬取                        |
 | F    | Session / Run 持久化      | 完成   | 保存、恢复和回放运行记录                                 |
+| G0   | Core 契约收口             | 完成   | 固化 Run 级 Session，并统一 Core 接口与终止记录          |
 | G    | LLM 与任务执行鲁棒性      | 下一步 | 增加错误分类、重试、超时、取消和任务状态                 |
-| H    | 可观测性                  | 待开发 | 增加结构化日志、trace 和指标                             |
-| I    | 端到端 Demo 与 UI         | 待开发 | 展示完整任务闭环并决定 UI 边界                           |
+| H    | 可观测性与展示数据契约    | 待开发 | 提供稳定事件、来源、推理摘要、工具调用和运行指标         |
+| I    | 端到端 Demo 与 TUI 交互   | 待开发 | 升级视觉、布局、工具卡片、状态交互和来源链接展示         |
+| J    | 图像理解能力              | 待开发 | 图片来源安全处理、视觉模型适配、图片识别和结果展示       |
+
+### 未来能力落位
+
+| 需求                 | H：契约与数据                                 | I：TUI 展示                       | J：图像理解                                   |
+| -------------------- | --------------------------------------------- | --------------------------------- | --------------------------------------------- |
+| 页面美观、布局、主题 | 不负责视觉实现                                | 主责；G、H 期间不改最小 TUI       | 只适配后续图片来源展示                        |
+| 工具调用显示         | 定义状态、参数摘要、耗时、错误和脱敏规则      | 实现工具调用卡片和增量状态        | 适配图片识别工具结果                          |
+| 思考过程显示         | 定义可公开的推理摘要、步骤和进度事件          | 展示摘要和步骤，不展示隐藏思维链  | 展示图片识别处理进度                          |
+| 信息来源链接         | 定义标题、URL、域名、时间、来源工具和引用关系 | 展示可复制 / 可点击链接与来源列表 | 增加图片来源和识别结果                        |
+| 图片识别             | H 定义图片来源和识别结果的可展示结构          | I 展示图片、来源和文本识别结果    | J 定义 image content part、图片引用和视觉适配 |
+
+原则：H 先稳定数据，I 再做展示，J 再增加图片识别能力。不得让 TUI 直接解析非结构化日志，
+也不得为了视觉效果把 Task、Run 或工具状态复制到 UI 私有模型。
 
 ## 阶段 A：工程基线与可复现交付
 
@@ -297,96 +312,319 @@ runs/<run-id>/result.json
 
 完成记录见 [`docs/progress/0014-phase-f-run-persistence.md`](../progress/0014-phase-f-run-persistence.md)。
 
-## 阶段 G：LLM 与任务执行鲁棒性
+## 阶段 G0：Core 契约收口
 
 ### 目标
 
-处理长任务、失败重试和资源限制。
+在增加取消、重试和任务状态之前，先固定 Run 与 Session 的生命周期，避免阶段 G 在模糊
+模型上继续扩展接口。
 
-### 完成内容
+### 范围
 
-1. 统一 LLM 错误分类；
-2. 重试和退避策略；
-3. Provider 超时；
-4. AbortSignal 取消（Agent Loop 与 Provider 之间透传 `AbortSignal`）；
-5. 流式输出；
-6. token / cost 统计；
-7. 任务队列；
-8. 任务状态；
-9. stop / resume / retry；
-10. 资源限制。
+1. 正式采用方案 A：一次用户输入、一个 Run、一个独立 Session；
+2. Session 归调用方所有，RunStore 只接收、校验和持久化调用方传入的 Session；
+3. 为未来升级到 Session 跨多个 Run 的 B/C 方案保留接口接缝；
+4. 将 SessionRecord、RunRecord 和 AgentRunResult 改为按状态区分的类型；
+5. 统一 completed、failed 和 max-steps 的 Run 收尾路径；
+6. 消除 `LlmRequest.systemPrompt` 与 messages 中 system message 的双真相；
+7. 补全 Provider Tool Call 响应校验；
+8. 收敛 Registry 与 Executor 为统一的 ToolRuntime；
+9. 由调用方生成 runId，Core 不直接依赖 `node:crypto`。
+
+### 明确不做
+
+- 不实现跨 Run 的多轮 Session；
+- 不增加 SessionStore、`runInSession()` 或 TUI 的继续会话命令；
+- 不实现取消、超时、重试和任务队列；
+- 不新增 `max-steps-reached` 事件，该项仍属于阶段 H。
 
 ### 完成标准
 
-- 可重试错误与不可重试错误可区分；
-- 取消请求能传播到任务；
-- 失败任务可以恢复或安全结束。
+- 文档明确写出方案 A 的边界；
+- TUI 每次输入仍创建不同的 runId 和 sessionId；
+- RunStore 不再自行创建 Session；
+- Core 类型不再允许缺少载荷的 SessionRecord；
+- completed、failed、max-steps 的字段约束与终止记录一致；
+- `npm run check` 通过。
 
-## 阶段 H：可观测性
+详细设计见
+[`docs/superpowers/specs/2026-12-07-phase-g0-core-contract-design.md`](superpowers/specs/2026-12-07-phase-g0-core-contract-design.md)。
+完成记录见 [`docs/progress/0015-phase-g0-core-contract.md`](../progress/0015-phase-g0-core-contract.md)。
+
+## 阶段 G：LLM 与任务执行鲁棒性
+
+> **前置条件：** 先完成 G0。G 不得绕过 G0 的类型和生命周期契约，直接给现有 Agent Loop
+> 叠加超时或重试。
 
 ### 目标
 
-出现问题时可定位，而不是只能看到最终成功或失败。
+把当前“单次任务执行器”升级为“可控的任务执行引擎”，使长任务能够被取消、重试、暂停、
+恢复，并且每次执行尝试都有可解释的状态和持久化记录。
+
+### 核心概念
+
+阶段 G 必须明确区分 Task 和 Run：
+
+```text
+Task：用户提出的一个完整任务，可以包含多次执行尝试
+Run： Task 的一次实际执行尝试，拥有独立的 runId 和 Session
+```
+
+示例：
+
+```text
+Task：爬取 example.com 并生成报告
+  -> Run 1：Provider 网络失败
+  -> Run 2：用户取消
+  -> Run 3：完成
+```
+
+Task 用于表达用户提交的任务，Run 用于表达一次真实执行。不得再用同一个状态字段同时表示
+“任务重试后成功”和“某次执行失败”。
+
+### 状态模型
+
+建议使用两套状态：
+
+```ts
+type TaskStatus = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled'
+
+type RunStatus = 'completed' | 'failed' | 'cancelled' | 'max-steps-reached'
+```
+
+状态必须满足：
+
+- 一个 Task 可以包含多个 Run；
+- 每次 Run 都有独立的 runId 和 Session；
+- 任务级重试创建新的 Run，不修改旧的失败记录；
+- 只有当前 Run 可以被取消；
+- 终态记录不可被后续执行覆盖。
+
+### 职责划分
+
+- Provider：识别请求错误、执行请求超时和请求级重试；
+- ToolExecutor：执行单次工具超时、取消和结构化错误返回；
+- AgentLoop：维护当前 Run 的状态、步骤和终止记录；
+- TaskScheduler 或应用层：维护队列、任务级重试、stop/resume 和资源限制；
+- RunStore：持久化 Run、事件、结果和恢复所需的检查点，不决定任务策略。
+
+### 取消语义
+
+1. 应用层创建 `AbortSignal` 并传入 AgentLoop；
+2. AgentLoop 将 signal 透传给 Provider 和 ToolExecutor；
+3. 取消只终止当前 Run；
+4. 取消后不得再产生新的 Provider 请求或工具调用；
+5. 已产生的消息和事件可以保存，Run 以 `cancelled` 终态结束；
+6. 取消不是删除记录，也不能被伪装成普通 Provider 失败。
+
+### 重试语义
+
+必须区分两层重试：
+
+```text
+Provider 请求重试
+  -> 发生在同一个 Run 内
+  -> 只用于可重试的临时错误
+  -> 记录每次请求尝试
+
+任务级重试
+  -> 创建新的 Run
+  -> 保留旧 Run 的失败记录
+  -> 可以由用户触发，也可以由任务策略触发
+```
+
+不可重试错误包括非法参数、认证失败、内容违规和已经取消等错误。重试必须有次数上限、
+退避策略和总预算，不能无限重试。
+
+### stop / resume 语义
+
+- stop 触发当前 Run 的取消，并保存可验证的终止记录；
+- resume 必须从明确的检查点继续，不能重新执行已经完成的副作用工具；
+- 如果无法安全恢复，则创建新 Run 并明确告知这是重试，不是原地继续；
+- 恢复所需的数据结构必须在进入阶段 G 前设计，不能依靠回放事件重新执行工具。
 
 ### 完成内容
 
-1. structured log；
-2. run ID / session ID / step ID；
-3. 工具耗时；
-4. 工具错误；
-5. Provider 请求耗时；
-6. token 使用量；
-7. 请求失败次数；
-8. 日志脱敏；
-9. trace 输出；
-10. Agent Loop 达到 `maxSteps` 时发出 `max-steps-reached` 事件。
+1. 统一 LLM、Provider、工具和取消错误分类；
+2. 可重试错误与不可重试错误可区分；
+3. Provider 请求超时与退避重试；
+4. `AbortSignal` 从 Harness 透传到 AgentLoop、Provider 和 ToolExecutor；
+5. 工具执行支持真正的取消，而不只是 `Promise.race()`；
+6. Task 与 Run 的状态模型；
+7. 任务队列、stop、resume 和任务级 retry；
+8. 运行预算、最大运行时间、并发限制和其他资源限制；
+9. 流式输出、token 使用量和 cost 统计；
+10. 取消、失败和重试路径的持久化与一致性规则。
+
+### 完成标准
+
+- 取消能传播到当前 Run 的 Provider 和工具，且不会继续产生副作用；
+- 可重试错误和不可重试错误有明确分类与测试；
+- Provider 重试不会创建新 Run，任务级重试会创建新 Run；
+- Task 和 Run 的状态可同时准确表达；
+- 停止后可以安全恢复，或者明确转为新的 Run；
+- 失败或取消的 Run 不会污染后续任务的 Session；
+- 部分执行记录可以校验、加载和审计；
+- 任务队列和资源限制有成功、失败和取消测试；
+- `npm run check` 通过。
+
+### 阶段完成后的结果
+
+阶段 G 完成后，以下接口歧义必须消失：
+
+- 取消作用于 Task 还是 Run；
+- 重试是复用旧 Run 还是创建新 Run；
+- Provider 请求重试与任务级重试如何区分；
+- TaskStatus 与 RunStatus 如何表达；
+- 部分运行记录是否保存，如何恢复；
+- 超时与取消如何传递到 Provider 和工具。
+
+方案 A 下仍不解决的问题是“跨输入多轮上下文”。该问题属于未来的 B/C 升级，不再是
+阶段 G 的接口歧义。
+
+## 阶段 H：可观测性与展示数据契约
+
+### 目标
+
+出现问题时可定位，并为阶段 I 的 TUI 和后续图片识别展示提供稳定、结构化、可脱敏的数据来源。
+
+阶段 G5 负责产生流式输出、usage 和运行指标等执行数据；阶段 H 不重复实现取消或重试，而是把
+G 已产生的数据、工具调用、公开推理摘要、来源和日志关联关系收敛为稳定的展示 / 观测契约。
+
+### 完成内容
+
+1. 结构化日志；
+2. Run / Session / Step / Task 标识；
+3. 工具名称、状态、耗时、错误和经过脱敏的参数摘要；
+4. Provider 请求耗时、尝试次数和错误分类；
+5. token 使用量、cost 和运行预算；
+6. 请求失败次数与重试记录；
+7. 日志和事件脱敏；
+8. trace 输出；
+9. 可公开的 Agent 进度 / 推理摘要事件，不暴露模型隐藏思维链；
+10. 来源信息事件，保留标题、URL、域名、抓取时间和来源工具；
+11. Agent Loop 达到 `maxSteps` 时发出 `max-steps-reached` 事件。
+
+H 的产出应是 Provider / UI 中立的事件和 DTO，不绑定某个终端渲染框架。至少要让阶段 I 能只靠
+公开契约渲染工具调用、步骤进度、来源列表和运行指标；具体类型名和字段在 H 开始时按 TDD 设计，
+不在路线文档中提前锁死。
 
 ### 完成标准
 
 - 每次运行可追踪；
 - 日志不包含密钥或敏感内容；
-- 工具和 Provider 关键指标可见。
+- 工具、Provider、来源和运行指标有稳定结构；
+- UI 不需要解析非结构化日志或 Core 内部对象；
+- 推理摘要与原始隐藏思维链明确区分。
 
-## 阶段 I：端到端 Demo 与 UI
+## 阶段 I：端到端 Demo 与 TUI 交互
 
 ### 目标
 
-展示完整爬虫任务闭环。
+展示完整爬虫任务闭环，并把当前最小 TUI 升级为可理解、可信、可操作的任务界面。
 
 ### 端到端 Demo 应展示
 
-1. 用户输入爬虫任务；
+1. 用户输入爬虫任务；阶段 J 完成后再接入图片输入和识别结果；
 2. Agent 调用 `crawl_site` 发起受控爬取；
 3. Crawler Agent 执行 BFS、范围校验、去重、限速和重试；
 4. 输出结构化 `CrawlReport`；
 5. 保存 run record；
 6. 展示事件日志和关键运行指标。
 
-### UI 边界
+### TUI 展示范围
 
-- 先做 CLI Demo；
-- 核心稳定后再评估 Web UI；
-- TUI 已完成基础工具接入，本阶段不继续扩展交互形态。
+1. 页面布局、层级、间距、主题和状态视觉设计；
+2. Task / Run 状态、步骤进度、耗时和资源使用；
+3. 工具调用卡片：名称、状态、参数摘要、耗时、结果和错误；
+4. 可公开的推理摘要 / 进度展示，不展示模型隐藏的原始思维链；
+5. 信息来源列表：标题、域名、URL、来源工具和引用关系；
+6. stop / retry / resume 等阶段 G 提供的操作入口；
+7. 终端不支持点击时仍能以可复制文本展示链接；
+8. 流式文本和工具调用状态的增量更新。
+
+### 技术边界
+
+- TUI 技术选型在本阶段开始时决定，不在阶段 G 提前引入大型 UI 依赖；
+- UI 通过阶段 H 的结构化事件、Run/Task 公开状态和结果模型展示数据；
+- 页面状态、布局和渲染逻辑放在 `apps/tui` 或独立 presentation 包，不进入 Core；
+- 先完成终端 TUI；Web UI 仍作为后续独立评估项。
 
 ### 完成标准
 
 - Demo 可从输入到结构化结果完整运行；
+- 工具调用、错误、运行指标和来源链接可追踪；
+- 推理摘要与隐藏思维链有明确边界；
+- stop / retry / resume 在 UI 中有明确状态反馈；
 - run record 和事件日志可查看；
 - UI 通过应用边界访问 Core。
 
+## 阶段 J：图像理解能力
+
+### 目标
+
+让爬虫 Agent 能够读取并识别图片内容，用于理解用户提供的图片，以及分析爬取页面中发现的图片。
+识别结果是文本或结构化文本，不生成、编辑或转换图片。图像理解必须先稳定输入、来源和安全边界，
+再接入 Provider 和 TUI。
+
+### 范围
+
+包含：
+
+1. 用户随任务提供的图片（本地文件或受控 URI）；
+2. 爬取页面中发现、且通过 WebFetch 安全边界获取的图片；
+3. 图片描述、OCR、标签或基于图片的文本问答等识别结果；
+4. TUI 展示图片来源、图片引用和识别结果。
+
+不包含：
+
+- 图片生成、图片编辑、修复、截图生成或任何媒体生产；
+- 视频、音频、PDF / Office 文档解析；
+- 通用媒体编辑器或媒体内容生产平台。
+
+### 实施任务
+
+阶段 J 不强制细分子阶段，作为一个阶段完成以下三个任务：
+
+1. **图片输入契约**：增加 Provider 中立的 image content part 和图片引用元数据，完成 MIME、大小、来源和校验规则；
+2. **视觉模型适配**：实现至少一个真实视觉 Provider 的图像输入适配，并用 MockProvider 覆盖成功、非图片响应、超限和不支持输入等失败路径；
+3. **爬虫与 TUI 接入**：从用户输入或爬取页面取得图片，安全获取后交给视觉模型识别，并在 TUI / 结果中展示来源和文本识别结果。
+
+第一条端到端路径只选择一种图片来源；建议优先爬取页面图片，因为这与项目定位最直接。用户直接
+提供图片作为同一阶段的增量，不另立阶段。具体选择在 J 开始时确认。
+
+### 关键约束
+
+- Session JSONL 默认保存图片 ID、URI、MIME、大小和校验信息，不直接保存大体积 base64；
+- Provider 只接收统一的 image content part，厂商私有格式在 LLM adapter 内转换；
+- 图片必须经过路径、来源、类型和大小校验；远程图片必须复用 WebFetch 安全边界；
+- 图片来源和识别结果必须可审计，不得由 UI 猜测或拼接；
+- 没有真实 Provider 支持时，使用 MockProvider 固定契约和失败路径；
+- 不把视觉模型协议、二进制存储或安全检查写进具体爬虫或 TUI。
+
+### 完成标准
+
+- 文本能力不被破坏；
+- 至少一种图片来源可以端到端识别图片并返回文本结果；
+- 图片引用可持久化、校验和回放；
+- Provider 适配和 Mock 路径有测试；
+- TUI 可以展示图片来源和识别结果；
+- 不产生任何图片生成、视频、音频或文档处理依赖；
+- `npm run check` 通过。
+
 ## 核心代码优化待办（按阶段归档）
 
-| 优化项                                        | 建议阶段         | 说明                                                                   |
-| --------------------------------------------- | ---------------- | ---------------------------------------------------------------------- |
-| Agent Loop 响应校验细化                       | 阶段 B 收尾补丁  | `assertLlmResponse` 逐个校验 `id`、`name`、`arguments`。               |
-| Context 生命周期错误隔离                      | 阶段 B 收尾补丁  | `rollback` / `dispose` 中单个 disposer 抛错不中断后续清理。            |
-| ToolExecutor 默认 `additionalProperties` 策略 | 阶段 B 收尾补丁  | 统一默认策略，避免新工具漏写导致 unknown 字段静默通过。                |
-| DeepSeek 非法 tool_calls 参数处理             | 阶段 B 收尾补丁  | 对非法 JSON 参数返回结构化错误或跳过，而不是回退为 `{ value }`。       |
-| Mini Harness session id 唯一性                | 已完成（阶段 F） | 改用 `crypto.randomUUID()`，避免高并发 session id 冲突。               |
-| Run / Session 标识与时间戳                    | 已完成（阶段 F） | 增加 `runId`、`startedAt`、`completedAt`，供持久化和观测使用。         |
-| ToolExecutor 超时可控与取消                   | 阶段 G           | Mini Harness 暴露 timeout；Agent Loop 与 Provider 透传 `AbortSignal`。 |
-| Provider / Agent 之间取消透传                 | 阶段 G           | 与 ToolExecutor 取消一起在任务执行鲁棒性阶段落地。                     |
-| Agent Loop 事件补全                           | 阶段 H           | 达到 `maxSteps` 时发出 `max-steps-reached` 事件。                      |
+| 优化项                                        | 建议阶段          | 说明                                                                   |
+| --------------------------------------------- | ----------------- | ---------------------------------------------------------------------- |
+| Agent Loop 响应校验细化                       | 已完成（阶段 G0） | `assertLlmResponse` 逐个校验 `id`、`name`、`arguments` 和 `content`。  |
+| Context 生命周期错误隔离                      | 阶段 B 收尾补丁   | `rollback` / `dispose` 中单个 disposer 抛错不中断后续清理。            |
+| ToolExecutor 默认 `additionalProperties` 策略 | 阶段 B 收尾补丁   | 统一默认策略，避免新工具漏写导致 unknown 字段静默通过。                |
+| DeepSeek 非法 tool_calls 参数处理             | 阶段 B 收尾补丁   | 对非法 JSON 参数返回结构化错误或跳过，而不是回退为 `{ value }`。       |
+| Mini Harness session id 唯一性                | 已完成（阶段 F）  | 改用 `crypto.randomUUID()`，避免高并发 session id 冲突。               |
+| Run / Session 标识与时间戳                    | 已完成（阶段 F）  | 增加 `runId`、`startedAt`、`completedAt`，供持久化和观测使用。         |
+| ToolExecutor 超时可控与取消                   | 阶段 G            | Mini Harness 暴露 timeout；Agent Loop 与 Provider 透传 `AbortSignal`。 |
+| Provider / Agent 之间取消透传                 | 阶段 G            | 与 ToolExecutor 取消一起在任务执行鲁棒性阶段落地。                     |
+| Agent Loop 事件补全                           | 阶段 H            | 达到 `maxSteps` 时发出 `max-steps-reached` 事件。                      |
 
 ## 暂缓项
 
@@ -410,7 +648,7 @@ runs/<run-id>/result.json
 3. 完成后再进入下一阶段。
 4. 用户可见的变化必须同步更新 README。
 5. 架构或依赖方向变化必须同步更新 architecture 文档。
-6. 每个阶段完成后新增编号递增的 `docs/progress/*.md`。
+6. 新阶段默认新增编号递增的 `docs/progress/*.md`；同一大阶段内的子阶段共用一份日志并分章节记录。
 7. 每个阶段关闭前执行：
 
 ```sh

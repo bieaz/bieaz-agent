@@ -2,7 +2,9 @@
 
 > **沟通前提：** 不要迎合或吹捧任何人。必须给出客观、真实、可验证的建议；只要论据充分，可以直接反驳用户的判断。未经证据支持的赞美、附和和模糊乐观表述都违反本前提。
 > 本文档记录当前实现的真实架构。原始阶段路线已冻结在 `docs/archive/`，本文件不依赖历史日志作为当前事实。
-> 后续会话开发前应先阅读本文件、`docs/development-constraints.md`、`docs/current-status.md` 和 `docs/development-guide.md`。
+> 后续会话开发前应先阅读 `AGENTS.md`、`docs/current-status.md`、`docs/current-roadmap.md`、
+> 本文件、`docs/development-constraints.md`、`docs/development-guide.md` 和当前
+> `docs/progress/*.md`。
 
 ## 1. 当前分层
 
@@ -13,7 +15,7 @@ apps/
 
 packages/
   runtime/    Context、Plugin、EventDispatcher
-  core/       Session、Message、Tools、Agent Loop、统一 LLM 类型
+  core/       Session、Message、Tools / ToolRuntime、Agent Loop、统一 LLM 类型
   llm/        MockProvider、DeepSeekProvider
   tools-websearch/  WebSearch 工具、搜索客户端、Preset Plugin
   tools-webfetch/   WebFetch 抓取、链接解析、正文提取工具
@@ -44,9 +46,10 @@ core -> runtime
 ```text
 用户输入
   -> createMiniHarness() 生成 runId / sessionId 并创建 Session
-  -> AgentLoop 调用 Provider
+  -> 调用方把 Session 交给 RunStore 建立 writer（未启用持久化时跳过）
+  -> AgentLoop 接收调用方持有的 Session，并调用 Provider
   -> Provider 返回 Tool Calls 或 Final Answer
-  -> ToolExecutor 通过 ToolRegistry 执行工具
+  -> ToolRuntime 列出并执行 ToolRegistry 中的工具
   -> Tool Result 追加到 Session
   -> Provider 继续请求
   -> Final Answer / max-steps-reached / failed
@@ -143,6 +146,11 @@ Crawler Agent 不绕过页面安全边界。每次 `WebFetchClient` 请求和重
 `runs/<run-id>/`。没有 `DEEPSEEK_API_KEY` 时，MockProvider 仍固定发起 `websearch` 调用；
 真实模型才会根据任务选择已加载的页面级或任务级工具。
 
+`apps/tui` 在阶段 G、H 保持最小交互形态；`packages/tui-core` 只负责 Harness 组装和公开接口
+适配。阶段 H 先把工具调用、公开推理摘要、来源和运行指标稳定为结构化事件 / DTO；阶段 I 再把
+布局、主题、卡片、状态交互和链接展示放到 `apps/tui` 或独立 presentation 包。这样 UI 不需要
+读取 Core 私有对象、解析非结构化日志或依赖模型隐藏的原始思维链。
+
 运行控制包括同 host 请求间隔、固定 250 ms 重试退避、瞬时错误有限重试、任务剩余预算限制和
 结构化部分报告。当前按单任务串行推进；运行结果可持久化和审计回放，但不支持运行中崩溃恢复、
 暂停后续跑或跨进程队列。
@@ -161,14 +169,15 @@ runs/<run-id>/result.json
 
 `createJsonlRunStore({ rootDir })` 负责写入、加载和回放：
 
-1. `beginRun()` 创建带 writer Session 的运行；
+1. `beginRun()` 接收调用方创建的 Session，并校验 `session.id === sessionId`；
 2. `commit()` 先写临时文件，再原子重命名到最终文件；
-3. `loadRun()` 校验 JSONL 形状、连续序号、身份和最终答案一致性，并调用
+3. `loadRun()` 校验 JSONL 形状、连续序号、身份和终止状态一致性，并调用
    `restoreSession()` 重建 Session；
 4. `replayRun()` 只按顺序发送已保存事件，不重新调用 Provider 或工具。
 
 已存在的运行目录不会被覆盖。缺失文件、损坏记录、重复目录、序号或身份不一致分别返回类型化
-`RunStoreError`。Core 不导入 `node:fs` 或 `run-store`，存储实现不进入 Core。
+`RunStoreError`。Session 所有权属于调用方，RunStore 不创建或替换 Session。Core 不导入
+`node:fs`、`node:crypto` 或 `run-store`，存储实现不进入 Core。
 
 ## 6. 阶段对应关系
 
@@ -183,6 +192,7 @@ runs/<run-id>/result.json
 | D1 WebFetch 安全加固        | 完成   | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
 | E Crawler Agent 策略层      | 完成   | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
 | F Session / Run 持久化      | 完成   | `packages/run-store`：JSONL 写入、校验加载、恢复和审计回放            |
+| G0 Core 契约收口            | 完成   | Run 级 Session、状态判别联合、ToolRuntime、Provider 单一消息真源      |
 | G LLM 与任务执行鲁棒性      | 下一步 | 错误分类、重试、超时、取消、任务状态和资源限制                        |
 
 历史阶段对应关系：
@@ -207,20 +217,47 @@ runs/<run-id>/result.json
 
 ## 7. 后续扩展方向
 
-新增能力必须以独立包和 Preset Plugin 接入，例如：
+扩展按职责和生命周期拆包，不以“所有能力都必须插件化”为绝对规则。是否新增 workspace、
+是否使用 Plugin、是否进入 Core 是三个独立决定：
 
 ```text
-packages/
-  observability/
+Agent 可见工具
+  -> ToolDefinition + Preset Plugin
+  -> 有独立依赖 / 生命周期时进入独立 workspace
+  -> 例如 websearch、webfetch、crawl_site
+
+跨模块执行契约
+  -> 留在 Core 或明确的契约层
+  -> 例如取消、错误分类、Task / Run 状态、检查点、可观测事件和展示 DTO
+
+外部适配器 / 存储
+  -> 独立 workspace 或适配器层
+  -> 例如 Provider、搜索客户端、run store、日志 / trace / 指标导出器
+
+UI / 展示
+  -> 位于 apps 或独立 presentation 包
+  -> 阶段 H 稳定输入契约，阶段 I 实现视觉和交互
 ```
 
-能力数量增多后可以再收敛到：
+能力数量增多后可以把外部能力适配器收敛到：
 
 ```text
 packages/plugins/
   observability/
 ```
 
-但不要新建顶级 `plugins/` 目录。
+但不要新建顶级 `plugins/` 目录。只有当能力具有独立依赖、配置、生命周期或复用边界时才新增
+workspace；仅为形式上的解耦而增加包会提高维护成本。
 
-后续阶段顺序以 `docs/development-guide.md` 为准。当前项目进度以 `docs/current-status.md` 为权威说明。
+图像理解按同样规则拆分：Provider 中立的 image content part 和图片引用属于契约层；二进制文件、
+对象存储和视觉模型适配属于独立适配层；图片来源、引用和文本识别结果的视觉呈现属于 UI。远程图片
+必须复用 WebFetch 的协议、DNS、SSRF、重定向、类型和大小边界。大体积二进制不直接进入 Session
+JSONL，Provider 私有格式只在 LLM adapter 内转换。阶段 J 不包含图片生成、编辑、视频、音频或文档解析。
+
+未来阶段顺序以 `docs/development-guide.md` 为准：
+
+- 阶段 H 提供可观测性和 UI 所需的稳定事件、工具调用、公开推理摘要、来源和指标契约；
+- 阶段 I 完成端到端 Demo，并实现 TUI 视觉、布局、工具卡片、状态交互和来源链接展示；
+- 阶段 J 完成图片来源安全处理、视觉模型适配、图片识别结果持久化和展示；只输出文本或结构化文本，不生产媒体资产。
+
+当前项目进度以 `docs/current-status.md` 为权威说明。

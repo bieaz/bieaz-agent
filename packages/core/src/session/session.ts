@@ -1,13 +1,19 @@
-import type { AgentStatus, Message } from './types.js'
+import type { Message } from './types.js'
 import type { ToolCall, ToolResult } from '../tools/index.js'
 
-export interface SessionRecord {
-  readonly seq: number
-  readonly at: string
-  readonly kind: 'message' | 'run'
-  readonly message?: Message
-  readonly run?: RunRecord
-}
+export type SessionRecord =
+  | {
+      readonly seq: number
+      readonly at: string
+      readonly kind: 'message'
+      readonly message: Message
+    }
+  | {
+      readonly seq: number
+      readonly at: string
+      readonly kind: 'run'
+      readonly run: RunRecord
+    }
 
 export interface RecordedToolCall {
   readonly call: ToolCall
@@ -23,18 +29,32 @@ export interface RunEventRecord {
   readonly payload: unknown
 }
 
-export interface RunRecord {
+interface RunRecordBase {
   readonly runId: string
   readonly sessionId: string
   readonly startedAt: string
   readonly completedAt: string
-  readonly status: AgentStatus
   readonly steps: number
-  readonly error?: string
-  readonly answer?: string
   readonly toolCalls?: readonly RecordedToolCall[]
   readonly events?: readonly RunEventRecord[]
 }
+
+export type RunRecord =
+  | (RunRecordBase & {
+      readonly status: 'completed'
+      readonly answer: string
+      readonly error?: never
+    })
+  | (RunRecordBase & {
+      readonly status: 'failed'
+      readonly error: string
+      readonly answer?: never
+    })
+  | (RunRecordBase & {
+      readonly status: 'max-steps-reached'
+      readonly answer?: never
+      readonly error?: never
+    })
 
 export interface Session {
   readonly id: string
@@ -68,7 +88,7 @@ function createSessionFromHistory(id: string, initialHistory: readonly SessionRe
       history.push({ seq: ++seq, at: new Date().toISOString(), kind: 'run', run: record })
     },
     messages() {
-      return history.flatMap((item) => (item.message ? [item.message] : []))
+      return history.flatMap((item) => (item.kind === 'message' ? [item.message] : []))
     },
     records() {
       return [...history]

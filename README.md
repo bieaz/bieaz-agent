@@ -3,7 +3,7 @@
 一个小型、可测试、面向学习和后续爬虫任务的 Agent Harness。
 
 项目当前已达成教师要求的最低实现基线，并完成受控爬虫策略层与运行持久化：插件化 Runtime、
-Session、Tool Registry / Executor、Agent Loop、DeepSeek / Mock Provider、WebSearch、
+Session、Tool Registry / Runtime、Agent Loop、DeepSeek / Mock Provider、WebSearch、
 WebFetch、Crawler Agent、JSONL Run Store 和基础 TUI。后续方向是通过可插拔能力逐步扩展为
 完整爬虫产品，而不是把业务功能写进 Core。
 
@@ -33,9 +33,10 @@ WebFetch、Crawler Agent、JSONL Run Store 和基础 TUI。后续方向是通过
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
 - 阶段 6：整理与发布收尾已完成；GitHub Actions 在 Ubuntu、macOS、Windows 通过。
 - 阶段 6 后补充：已修复 DeepSeek 工具调用协议转换问题，真实 DeepSeek + Tavily 搜索可返回结果。详见 [`docs/current-status.md`](docs/current-status.md)。
-- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成；阶段 D：WebFetch 与 Crawler Tools 已完成；阶段 D1：WebFetch 安全加固已完成；阶段 E：Crawler Agent 策略层已完成；阶段 F：Session / Run 持久化已完成。
+- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成；阶段 D：WebFetch 与 Crawler Tools 已完成；阶段 D1：WebFetch 安全加固已完成；阶段 E：Crawler Agent 策略层已完成；阶段 F：Session / Run 持久化已完成；阶段 G0：Core 契约收口已完成。
 - 当前已具备页面级 Fetch / Parse / Extract，任务级 BFS、范围限制、页面 / 深度限制、去重、限速、有限重试和结构化报告，以及已完成运行的 JSONL 保存、校验加载和审计回放。
-- 阶段 F 只保存已完成的运行，不支持运行中崩溃恢复、暂停后续跑或跨进程任务队列；下一步是阶段 G：LLM 与任务执行鲁棒性。
+- 阶段 G0 采用方案 A：一次用户输入对应一个 Run 和一个独立 Session；当前仍不支持跨输入上下文，也不支持运行中崩溃恢复、暂停后继续或跨进程任务队列；下一步是阶段 G：LLM 与任务执行鲁棒性。
+- G 之后计划推进 H 可观测性与展示数据契约、I 端到端 Demo 与 TUI 交互、J 图像理解能力。阶段 I 将重新设计页面视觉、工具调用、推理摘要和来源链接展示；阶段 J 只做图片识别，不包含图片生成、视频、音频或文档解析。
 - 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
 
 ## 项目定位
@@ -43,7 +44,7 @@ WebFetch、Crawler Agent、JSONL Run Store 和基础 TUI。后续方向是通过
 本项目提供的是一个 **Agent 运行基座**：
 
 - Runtime：Context、Plugin、EventDispatcher；
-- Core：Session、Message、Tool Registry / Executor、Agent Loop；
+- Core：Session、Message、Tool Registry / Runtime、Agent Loop；
 - LLM Adapter：MockProvider、DeepSeekProvider；
 - WebSearch：DuckDuckGo（默认）、Tavily（可选）；
 - WebFetch：页面抓取、链接解析、正文提取和安全边界；
@@ -133,6 +134,7 @@ Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实�
 `packages/core/src/tools` 提供：
 
 - `ToolRegistry`：注册、查找和列出工具；
+- `ToolRuntime`：向 AgentLoop 提供统一工具列表和执行能力；
 - `ToolExecutor`：执行工具、参数校验、超时和结构化错误；
 - `ToolDefinition`：工具名称、描述、参数 schema 和执行函数。
 
@@ -140,7 +142,7 @@ Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实�
 
 `packages/core/src/agent` 维护最小闭环：
 
-1. 创建 Session；
+1. 接收调用方创建并持有的 Session；
 2. 写入 system 和 user 消息；
 3. 调用 Provider；
 4. 如果 Provider 返回 `final`，写入答案并结束；
@@ -163,21 +165,21 @@ runs/<run-id>/result.json
 - `replayRun(runId, { onEvent })` 按持久化顺序回放事件，不重新调用 Provider 或工具。
 
 提交使用临时文件后重命名，已存在的运行目录不会被覆盖。缺失文件、损坏 JSONL、序号不连续、
-身份不一致或最终答案不一致都会返回类型化错误。TUI 默认把运行写到 `runs/`，该目录已被
+身份不一致、终止状态不一致或 Session 与结果不一致都会返回类型化错误。TUI 默认把运行写到 `runs/`，该目录已被
 `.gitignore` 忽略。
 
 ## 完整调用循环
 
 ```mermaid
 flowchart TD
-  A[用户输入] --> B[createMiniHarness 创建 Session]
+  A[用户输入] --> B[createMiniHarness 创建独立 Session]
   B --> C[AgentLoop 写入 system + user 消息]
   C --> D[Provider.request]
   D --> E{响应类型}
   E -->|final| F[写入最终答案]
   F --> G[agent.completed]
   E -->|tool-calls| H[遍历 toolCalls]
-  H --> I[ToolExecutor 执行工具]
+  H --> I[ToolRuntime 执行工具]
   I --> J[工具结果写入 Session]
   J --> C
   I -->|失败| K[tool.failed]
@@ -190,11 +192,11 @@ flowchart TD
 
 ```text
 用户输入
-  -> createMiniHarness() 创建 Session
-  -> AgentLoop 写入 system + user 消息
+  -> createMiniHarness() 为本 Run 创建独立 Session
+  -> AgentLoop 接收该 Session 并写入 system + user 消息
   -> Provider 返回 final 或 tool-calls
   -> 如果是 tool-calls：
-       ToolExecutor 通过 ToolRegistry 执行工具
+       ToolRuntime 通过 ToolRegistry 执行工具
        工具结果追加到 Session
        Provider 继续请求
   -> final answer / max-steps-reached / failed
@@ -206,7 +208,7 @@ flowchart TD
 ```text
 用户搜索任务
   -> Provider 决定是否调用 websearch 以及 query / maxResults
-  -> ToolExecutor 调用 websearch 工具
+  -> ToolRuntime 调用 websearch 工具
   -> WebSearchClient 请求 DuckDuckGo 或 Tavily
   -> 搜索结果 JSON 写回 Session
   -> Provider 基于结果生成最终回答
@@ -217,7 +219,7 @@ flowchart TD
 ```text
 用户爬取任务
   -> Provider 决定是否调用 crawl_site 以及安全任务参数
-  -> ToolExecutor 调用 crawl_site
+  -> ToolRuntime 调用 crawl_site
   -> CrawlerAgent 执行确定性 BFS
   -> WebFetchClient 在每个请求和重定向 hop 前执行任务范围守卫
   -> CrawlerAgent 汇总页面、失败、计数和停止原因
@@ -482,7 +484,8 @@ const harness = await createMiniHarness({
 
 ### 新增工具
 
-新增工具或能力时，应实现 Preset Plugin，而不是修改 Core：
+新增 Agent 需要直接调用、需要向模型暴露 schema 的工具时，应实现 `ToolDefinition`，通过
+Preset Plugin 注册，而不是修改 Core：
 
 ```ts
 import { definePlugin } from '@crawler-agent/runtime/index.js'
@@ -497,33 +500,43 @@ const myPreset = definePlugin('my-tool', (context) => {
 `websearch`、`webfetch` 和 `crawler` preset 都采用这一模式。应用只加载需要的 preset；
 `crawlerPreset` 不会额外暴露 `fetch_page`、`parse_links` 或 `extract_content`。
 
+这不是“所有新能力都必须做成插件”的规则：
+
+- 外部搜索、抓取、模型、存储和监控适配器按依赖与生命周期决定是否拆 workspace；
+- 取消、错误分类、Task / Run 状态、检查点和展示 DTO 留在 Core 或明确契约层；
+- TUI 视觉、布局和交互位于应用 / presentation 层，通过公开事件和结果读取数据；
+- 图像输入协议属于 Provider 中立契约层，二进制资产由独立存储层管理，识别结果展示属于 UI。
+
 ## 开发逻辑与约束
 
 - 每次只推进一个明确的小阶段或小模块。
 - 每个阶段必须有目标、边界、验收标准和测试。
 - 阶段记录放在 `docs/progress/`，编号递增。
-- 新工具实现 `ToolDefinition`，通过 Preset Plugin 注册。
+- 只有 Agent 直接调用的工具才必须实现 `ToolDefinition`；执行状态、展示 DTO 和 UI 功能不为此强行走插件。
 - 新模型实现 `Provider`。
 - 新搜索或外部服务实现对应 Client 接口。
 - 应用层只组装，不复制 Core 逻辑。
 - 不擅自 commit、push 或修改历史；提交信息使用 Conventional Commits，并在用户确认后执行。
-- TUI 保持最小交互形态；新增工具通过 Preset 显式接入，不在 TUI 内复制业务逻辑。
+- 阶段 G、H 保持最小可用 TUI；阶段 I 再实现页面美观、布局、工具调用卡片、公开推理摘要和来源链接展示。
+- “思考过程”只展示可公开的推理摘要、执行步骤和状态，不展示模型隐藏的原始思维链。
+- 阶段 J 只支持图片识别，不强制细分子阶段；内部完成图片输入契约、视觉模型适配、爬虫 / TUI 接入三个任务。
 
 ## 技术方向
 
-按 `docs/development-guide.md`，阶段 F 已完成，后续能力优先级如下：
+按 [`docs/current-roadmap.md`](docs/current-roadmap.md) 与
+[`docs/development-guide.md`](docs/development-guide.md)，阶段 F 与 G0 已完成，后续能力优先级如下：
 
-1. LLM Robustness：错误分类、重试、超时、取消、流式输出和成本统计。
-2. Task Execution：长任务、任务队列、状态和资源限制。
-3. Observability：结构化日志、trace、指标和脱敏。
-4. UI / CLI：更丰富的 CLI 或 Web UI。
-5. Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。
+1. 阶段 G：错误分类、重试、取消、Task / Run 状态、调度、流式输出和成本指标。
+2. 阶段 H：工具调用、公开推理摘要、来源、运行指标和脱敏的稳定展示契约。
+3. 阶段 I：端到端 Demo，以及 TUI 视觉、布局、工具卡片、状态交互和来源链接。
+4. 阶段 J：Provider 中立的图片输入、视觉模型适配、图片识别结果持久化和 TUI 展示；不包含生成能力。
+5. 后续 Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。
 
 每次只选择一个小阶段推进。
 
 ## 当前边界与安全说明
 
-当前已实现页面级 WebFetch、任务级 Crawler Agent 和已完成运行的 JSONL 持久化。WebFetch
+当前已实现页面级 WebFetch、任务级 Crawler Agent、已完成运行的 JSONL 持久化，以及方案 A 的 Run 级 Session 契约。WebFetch
 包含 URL 协议白名单、DNS 结果固定、非公网地址拦截、手动重定向、响应 Content-Type 检查、
 流式大小限制和完整 body 超时。Crawler Agent 增加任务级 URL 队列、origin / host /
 allowlist 范围、深度 / 页面数限制、去重、同 host 请求间隔、有限重试和结构化报告。Run Store

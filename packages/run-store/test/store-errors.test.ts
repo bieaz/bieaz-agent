@@ -4,9 +4,9 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createAgentLoop,
-  createToolExecutor,
   createSession,
   createToolRegistry,
+  createToolRuntime,
 } from '@crawler-agent/core/index.js'
 import type {
   AgentEventMap,
@@ -69,14 +69,14 @@ async function persistValidRun(
   registry.register(echoTool)
   const loop = createAgentLoop({
     provider: scriptedProvider(),
-    registry,
-    executor: createToolExecutor(registry),
+    runtime: createToolRuntime(registry),
     events: createEventDispatcher<AgentEventMap>(),
   })
-  const writer = await store.beginRun(ids)
-  const result = await loop.run(writer.session, 'persist a valid run', { runId: ids.runId })
+  const session = createSession(ids.sessionId)
+  const writer = await store.beginRun({ ...ids, session })
+  const result = await loop.run(session, 'persist a valid run', { runId: ids.runId })
   await writer.commit(result)
-  return { ids, writer, result }
+  return { ids, session, writer, result }
 }
 
 async function expectStoreError(
@@ -133,12 +133,12 @@ describe('jsonl run store errors', () => {
     registry.register(echoTool)
     const loop = createAgentLoop({
       provider: scriptedProvider(),
-      registry,
-      executor: createToolExecutor(registry),
+      runtime: createToolRuntime(registry),
       events: createEventDispatcher<AgentEventMap>(),
     })
-    const writer = await store.beginRun({ runId, sessionId })
-    const result = await loop.run(writer.session, 'persist then replay', { runId })
+    const session = createSession(sessionId)
+    const writer = await store.beginRun({ runId, sessionId, session })
+    const result = await loop.run(session, 'persist then replay', { runId })
     await writer.commit(result)
     const callsBeforeReplay = execute.mock.calls.length
     const replayedEvents: RunEventRecord[] = []
@@ -174,8 +174,13 @@ describe('jsonl run store errors', () => {
     await writeFile(occupiedRoot, 'occupied', 'utf8')
     const store = createJsonlRunStore({ rootDir: occupiedRoot })
 
+    const unsafeSessionId = nextId()
     await expectStoreError(
-      store.beginRun({ runId: '../outside', sessionId: nextId() }),
+      store.beginRun({
+        runId: '../outside',
+        sessionId: unsafeSessionId,
+        session: createSession(unsafeSessionId),
+      }),
       'invalid-run-id',
     )
     await expectStoreError(store.loadRun('..\\outside'), 'invalid-run-id')
@@ -235,17 +240,71 @@ describe('jsonl run store errors', () => {
     await expectStoreError(store.loadRun(resultRun.ids.runId), 'invalid-record')
   })
 
-  it('rejects committing a result when the writer session lacks its run record', async () => {
+  it('rejects persisted tool calls whose arguments are not an object', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const malformedRun = await persistValidRun(store)
+
+    await updateJsonlFile(join(rootDir, malformedRun.ids.runId, 'session.jsonl'), (record) => {
+      if (record.kind === 'message') {
+        const message = record.message as Record<string, unknown>
+        const toolCalls = message.toolCalls as Record<string, unknown>[] | undefined
+        if (toolCalls?.[0]) {
+          toolCalls[0].arguments = []
+        }
+      }
+    })
+
+    await expectStoreError(store.loadRun(malformedRun.ids.runId), 'invalid-record')
+  })
+
+  it('rejects failed runs that carry a successful answer', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const failedRun = await persistValidRun(store)
+    const resultPath = join(rootDir, failedRun.ids.runId, 'result.json')
+    const sessionPath = join(rootDir, failedRun.ids.runId, 'session.jsonl')
+
+    await updateJsonFile(resultPath, (result) => {
+      result.status = 'failed'
+      result.error = 'failed after persistence'
+      result.answer = 'must not be present'
+    })
+    await updateJsonlFile(sessionPath, (record) => {
+      if (record.kind === 'run') {
+        const run = record.run as Record<string, unknown>
+        run.status = 'failed'
+        run.error = 'failed after persistence'
+        run.answer = 'must not be present'
+      }
+    })
+
+    await expectStoreError(store.loadRun(failedRun.ids.runId), 'invalid-record')
+  })
+
+  it('rejects a Session whose id differs from the declared session id', async () => {
     const rootDir = await createTemporaryDirectory()
     const store = createJsonlRunStore({ rootDir })
     const ids = { runId: nextId(), sessionId: nextId() }
-    const writer = await store.beginRun(ids)
+
+    await expectStoreError(
+      store.beginRun({ ...ids, session: createSession(nextId()) }),
+      'invalid-record',
+    )
+    expect(await readdir(rootDir)).toEqual([])
+  })
+
+  it('rejects committing a result from a different Session', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: nextId(), sessionId: nextId() }
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
     const registry = createToolRegistry()
     registry.register(echoTool)
     const loop = createAgentLoop({
       provider: scriptedProvider(),
-      registry,
-      executor: createToolExecutor(registry),
+      runtime: createToolRuntime(registry),
       events: createEventDispatcher<AgentEventMap>(),
     })
     const result = await loop.run(createSession(ids.sessionId), 'run against another session', {
@@ -271,15 +330,17 @@ describe('jsonl run store errors', () => {
     registry.register(echoTool)
     const loop = createAgentLoop({
       provider: scriptedProvider(),
-      registry,
-      executor: createToolExecutor(registry),
+      runtime: createToolRuntime(registry),
       events: createEventDispatcher<AgentEventMap>(),
     })
+    const duplicateSessionId = nextId()
+    const duplicateSession = createSession(duplicateSessionId)
     const duplicateWriter = await store.beginRun({
       runId: first.ids.runId,
-      sessionId: nextId(),
+      sessionId: duplicateSessionId,
+      session: duplicateSession,
     })
-    const duplicateResult = await loop.run(duplicateWriter.session, 'duplicate run', {
+    const duplicateResult = await loop.run(duplicateSession, 'duplicate run', {
       runId: first.ids.runId,
     })
 

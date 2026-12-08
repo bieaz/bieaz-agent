@@ -2,8 +2,8 @@ import { randomUUID } from 'node:crypto'
 import { createAgentLoop, DEFAULT_SYSTEM_PROMPT } from '@crawler-agent/core/index.js'
 import {
   createSession,
-  createToolExecutor,
   createToolRegistry,
+  createToolRuntime,
   toolRegistryToken,
 } from '@crawler-agent/core/index.js'
 import {
@@ -16,7 +16,6 @@ import type {
   AgentEventMap,
   AgentRunResult,
   Provider,
-  Session,
   ToolRegistry,
 } from '@crawler-agent/core/index.js'
 import type { EventDispatcher, Plugin } from '@crawler-agent/runtime/index.js'
@@ -41,11 +40,10 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
   const events = createEventDispatcher<AgentEventMap>()
   const context = createContext(events)
   const registry = createToolRegistry()
-  const executor = createToolExecutor(registry)
+  const runtime = createToolRuntime(registry)
   const loop = createAgentLoop({
     provider: options.provider,
-    registry,
-    executor,
+    runtime,
     events,
     systemPrompt: options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
   })
@@ -61,9 +59,9 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
     async run(input) {
       const runId = randomUUID()
       const sessionId = randomUUID()
+      const session = createSession(sessionId)
       const writer =
-        runStore === undefined ? undefined : await runStore.beginRun({ runId, sessionId })
-      const session: Session = writer === undefined ? createSession(sessionId) : writer.session
+        runStore === undefined ? undefined : await runStore.beginRun({ runId, sessionId, session })
       const result = await loop.run(session, input, {
         maxSteps: options.maxSteps ?? 4,
         runId,

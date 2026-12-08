@@ -2,8 +2,13 @@ import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { createSession, restoreSession } from '@crawler-agent/core/index.js'
-import type { AgentRunResult, RunEventRecord, SessionRecord } from '@crawler-agent/core/index.js'
+import { restoreSession } from '@crawler-agent/core/index.js'
+import type {
+  AgentRunResult,
+  RunEventRecord,
+  RunRecord,
+  SessionRecord,
+} from '@crawler-agent/core/index.js'
 import { RunStoreError } from './errors.js'
 import type { JsonlRunStore, RunWriter, StoredRun } from './types.js'
 
@@ -24,11 +29,13 @@ export function createJsonlRunStore(options: JsonlRunStoreOptions): JsonlRunStor
       if (input.sessionId.length === 0) {
         throw new RunStoreError('invalid-record', 'session id must not be empty')
       }
-      const session = createSession(input.sessionId)
+      if (input.session.id !== input.sessionId) {
+        throw new RunStoreError('invalid-record', 'session id does not match session object')
+      }
+      const { session } = input
       return {
         runId: input.runId,
         sessionId: input.sessionId,
-        session,
         async commit(result) {
           await commitRun(
             runsRoot,
@@ -314,11 +321,7 @@ function isAgentRunResult(value: unknown): value is AgentRunResult {
   if (!isRunRecord(value)) {
     return false
   }
-  return (
-    typeof value.answer === 'string' &&
-    Array.isArray(value.toolCalls) &&
-    Array.isArray(value.events)
-  )
+  return Array.isArray(value.toolCalls) && Array.isArray(value.events)
 }
 
 function isMessage(value: unknown): boolean {
@@ -353,7 +356,8 @@ function isToolCall(value: unknown): boolean {
     value.id.length > 0 &&
     typeof value.name === 'string' &&
     value.name.length > 0 &&
-    isObject(value.arguments)
+    isObject(value.arguments) &&
+    !Array.isArray(value.arguments)
   )
 }
 
@@ -391,30 +395,37 @@ function isRunEventRecord(value: unknown): value is RunEventRecord {
   )
 }
 
-function isRunRecord(value: unknown): value is Record<string, unknown> {
+function isRunRecord(value: unknown): value is RunRecord {
   if (!isObject(value)) {
     return false
   }
-  return (
+  const baseValid =
     typeof value.runId === 'string' &&
     value.runId.length > 0 &&
     typeof value.sessionId === 'string' &&
     value.sessionId.length > 0 &&
     isTimestamp(value.startedAt) &&
     isTimestamp(value.completedAt) &&
-    (value.status === 'completed' ||
-      value.status === 'failed' ||
-      value.status === 'max-steps-reached') &&
     typeof value.steps === 'number' &&
     Number.isInteger(value.steps) &&
     value.steps >= 0 &&
-    (value.error === undefined || typeof value.error === 'string') &&
-    (value.answer === undefined || typeof value.answer === 'string') &&
     (value.toolCalls === undefined ||
       (Array.isArray(value.toolCalls) && value.toolCalls.every(isRecordedToolCall))) &&
     (value.events === undefined ||
       (Array.isArray(value.events) && value.events.every(isRunEventRecord)))
-  )
+  if (!baseValid) {
+    return false
+  }
+  if (value.status === 'completed') {
+    return typeof value.answer === 'string' && value.error === undefined
+  }
+  if (value.status === 'failed') {
+    return typeof value.error === 'string' && value.answer === undefined
+  }
+  if (value.status === 'max-steps-reached') {
+    return value.answer === undefined && value.error === undefined
+  }
+  return false
 }
 
 function isTimestamp(value: unknown): value is string {

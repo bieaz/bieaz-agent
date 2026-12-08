@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createToolExecutor, createToolRegistry } from '../src/index.js'
+import { createToolExecutor, createToolRegistry, createToolRuntime } from '../src/index.js'
 import type { ToolDefinition } from '../src/index.js'
 
 const schemaTool: ToolDefinition = {
@@ -40,6 +40,19 @@ function createToolRegistryWith(tool: ToolDefinition) {
 }
 
 describe('tool executor runtime validation', () => {
+  it('exposes the registry and executes through one runtime', async () => {
+    const registry = createToolRegistryWith(schemaTool)
+    const runtime = createToolRuntime(registry)
+
+    expect(runtime.list()).toEqual([schemaTool])
+    const result = await runtime.execute({
+      id: 'runtime-call',
+      name: 'schema-tool',
+      arguments: { text: 'three', count: 2 },
+    })
+    expect(result.result).toEqual({ content: 'ok' })
+  })
+
   it('executes valid arguments', async () => {
     const result = await execution({ text: 'three', count: 3 })
     expect(result.result.isError).toBeUndefined()

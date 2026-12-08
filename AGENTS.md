@@ -4,11 +4,15 @@ For normal development, read only:
 
 - `README.md`
 - `docs/README.md`
+- `docs/current-status.md`
+- `docs/current-roadmap.md`
 - `docs/architecture.md`
 - `docs/development-constraints.md`
-- `docs/current-roadmap.md`
+- `docs/development-guide.md`
 - `docs/release-checklist.md`
-- The active `docs/progress/*.md` file, currently `0007-cleanup-and-release.md`
+- The active `docs/progress/*.md` file, currently `0016-phase-g-execution-robustness.md`
+- The active phase plan referenced by the active progress file, currently
+  `docs/superpowers/plans/2026-12-07-phase-g-execution-robustness.md`
 
 Do not read files under `docs/archive/**` unless the user explicitly asks for:
 

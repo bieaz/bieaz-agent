@@ -25,7 +25,7 @@ export class DeepSeekProvider implements Provider {
         },
         body: JSON.stringify({
           model: this.options.model ?? 'deepseek-chat',
-          messages: toWireMessages(request),
+          messages: toWireMessages(request.messages),
           tools: request.tools.map((tool) => ({
             type: 'function',
             function: {
@@ -72,12 +72,7 @@ interface DeepSeekResponse {
   }>
 }
 
-function toWireMessages(request: LlmRequest): Array<Record<string, unknown>> {
-  const hasSystemMessage = request.messages.some((message) => message.role === 'system')
-  const messages = hasSystemMessage
-    ? request.messages
-    : [{ role: 'system' as const, content: request.systemPrompt }, ...request.messages]
-
+function toWireMessages(messages: LlmRequest['messages']): Array<Record<string, unknown>> {
   return messages.map((message) => {
     switch (message.role) {
       case 'assistant': {

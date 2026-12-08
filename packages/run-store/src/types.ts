@@ -3,12 +3,12 @@ import type { AgentRunResult, RunEventRecord, Session } from '@crawler-agent/cor
 export interface BeginRunInput {
   readonly runId: string
   readonly sessionId: string
+  readonly session: Session
 }
 
 export interface RunWriter {
   readonly runId: string
   readonly sessionId: string
-  readonly session: Session
   commit(result: AgentRunResult): Promise<void>
 }
 

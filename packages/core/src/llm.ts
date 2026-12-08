@@ -2,7 +2,6 @@ import type { Message } from './session/types.js'
 import type { ToolDefinition } from './tools/types.js'
 
 export interface LlmRequest {
-  readonly systemPrompt: string
   readonly messages: readonly Message[]
   readonly tools: readonly ToolDefinition[]
 }
