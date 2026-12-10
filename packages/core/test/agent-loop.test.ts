@@ -1,9 +1,9 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { createAgentLoop } from '../src/index.js'
 import { createSession, createToolRegistry, createToolRuntime } from '../src/index.js'
 import type { AgentEventMap } from '../src/index.js'
 import { createEventDispatcher } from '@crawler-agent/runtime/index.js'
-import type { Provider, Session, ToolDefinition } from '../src/index.js'
+import type { Provider, Session, ToolDefinition, ToolExecutionContext } from '../src/index.js'
 
 const defaultRunOptions = { runId: 'run-test' } as const
 
@@ -113,18 +113,26 @@ describe('agent loop', () => {
     expect(result.events?.map((event) => event.type)).toEqual([
       'agent.started',
       'agent.step',
+      'provider.attempt.started',
+      'provider.attempt.completed',
       'tool.called',
       'tool.completed',
       'agent.step',
+      'provider.attempt.started',
+      'provider.attempt.completed',
       'agent.completed',
     ])
     const run = session.records().find((record) => record.kind === 'run')?.run
     expect(run?.events?.map((event) => event.type)).toEqual([
       'agent.started',
       'agent.step',
+      'provider.attempt.started',
+      'provider.attempt.completed',
       'tool.called',
       'tool.completed',
       'agent.step',
+      'provider.attempt.started',
+      'provider.attempt.completed',
       'agent.completed',
     ])
   })
@@ -146,7 +154,7 @@ describe('agent loop', () => {
     expect(result.sessionId).toBe('session-core-1')
     expect(Number.isNaN(Date.parse(result.startedAt))).toBe(false)
     expect(Number.isNaN(Date.parse(result.completedAt))).toBe(false)
-    expect(result.events?.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6])
+    expect(result.events?.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])
     expect(result.events?.every((event) => event.runId === 'run-core-1')).toBe(true)
     expect(result.events?.every((event) => !Number.isNaN(Date.parse(event.at)))).toBe(true)
     expect(
@@ -229,7 +237,15 @@ describe('agent loop', () => {
       events,
     })
     const session = createSession('provider-failure')
-    let failedEvent: { sessionId: string; error: string } | undefined
+    let failedEvent:
+      | {
+          sessionId: string
+          error: string
+          errorCode: string
+          retryable: boolean
+          attempts: number
+        }
+      | undefined
     events.on('agent.failed', (event) => {
       failedEvent = event
     })
@@ -253,12 +269,17 @@ describe('agent loop', () => {
       runId: 'run-test',
       sessionId: 'provider-failure',
       error: 'model request failed',
+      errorCode: 'unknown',
+      retryable: false,
+      attempts: 1,
     })
     const runRecords = session.records().filter((record) => record.kind === 'run')
     expect(runRecords).toHaveLength(1)
     expect(runRecords[0]?.run?.events?.map((event) => event.type)).toEqual([
       'agent.started',
       'agent.step',
+      'provider.attempt.started',
+      'provider.attempt.failed',
       'agent.failed',
     ])
     expect(runRecords[0]).toEqual(
@@ -455,5 +476,224 @@ describe('agent loop', () => {
     expect(result.steps).toBe(2)
     expect(result).not.toHaveProperty('answer')
     expect(result).not.toHaveProperty('error')
+  })
+
+  it('returns cancelled without requesting the provider when the run is already aborted', async () => {
+    const request = vi.fn(async () => ({ type: 'final' as const, content: 'must not run' }))
+    const loop = createAgentLoop({
+      provider: { request },
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const controller = new AbortController()
+    controller.abort('user')
+    const session = createSession('cancelled-before-start')
+
+    const result = await loop.run(session, 'cancel me', {
+      runId: 'cancelled-run',
+      signal: controller.signal,
+    })
+
+    expect(request).not.toHaveBeenCalled()
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'cancelled',
+        cancelReason: 'user',
+        steps: 0,
+        toolCalls: [],
+      }),
+    )
+    expect(result).not.toHaveProperty('answer')
+    expect(result).not.toHaveProperty('error')
+    expect(result.events?.map((event) => event.type)).toEqual(['agent.started', 'agent.cancelled'])
+    expect(session.records().at(-1)).toEqual(
+      expect.objectContaining({
+        kind: 'run',
+        run: expect.objectContaining({ status: 'cancelled', cancelReason: 'user' }),
+      }),
+    )
+  })
+
+  it('stops waiting for the provider and cancels the run when the signal aborts', async () => {
+    const controller = new AbortController()
+    let providerCalls = 0
+    const provider: Provider = {
+      async request() {
+        providerCalls++
+        await new Promise<void>((resolve) => {
+          controller.signal.addEventListener('abort', () => resolve(), { once: true })
+        })
+        return { type: 'final', content: 'late provider result' }
+      },
+    }
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const session = createSession('cancelled-provider')
+    const running = loop.run(session, 'wait for provider', {
+      runId: 'provider-cancel-run',
+      signal: controller.signal,
+    })
+
+    await vi.waitFor(() => expect(providerCalls).toBe(1))
+    controller.abort('user')
+    const result = await running
+
+    expect(providerCalls).toBe(1)
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'cancelled',
+        cancelReason: 'user',
+        steps: 1,
+        toolCalls: [],
+      }),
+    )
+    expect(result).not.toHaveProperty('answer')
+    expect(result.events?.map((event) => event.type)).toEqual([
+      'agent.started',
+      'agent.step',
+      'provider.attempt.started',
+      'agent.cancelled',
+    ])
+  })
+
+  it('returns cancelled with a timeout reason when the run budget expires', async () => {
+    const provider: Provider = {
+      async request() {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        return { type: 'final', content: 'too late' }
+      },
+    }
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    const result = await loop.run(createSession('timed-out-run'), 'timeout', {
+      runId: 'timeout-run',
+      timeoutMs: 10,
+    })
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'cancelled',
+        cancelReason: 'timeout',
+        steps: 1,
+      }),
+    )
+    expect(result).not.toHaveProperty('answer')
+    expect(result).not.toHaveProperty('error')
+  })
+
+  it('passes cancellation to an in-flight tool and records tool.cancelled without a result', async () => {
+    const controller = new AbortController()
+    let providerCalls = 0
+    let toolStarted = false
+    let toolContext: ToolExecutionContext | undefined
+    const tool: ToolDefinition = {
+      name: 'cancellable-tool',
+      description: 'Wait for the run to cancel.',
+      parameters: { type: 'object' },
+      execute(_input, context) {
+        toolStarted = true
+        toolContext = context
+        return new Promise((resolve) => {
+          context?.signal.addEventListener('abort', () => resolve({ content: 'late result' }), {
+            once: true,
+          })
+        })
+      },
+    }
+    const registry = createToolRegistry()
+    registry.register(tool)
+    const provider: Provider = {
+      async request() {
+        providerCalls++
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: 'tool-call-1', name: 'cancellable-tool', arguments: {} }],
+        }
+      },
+    }
+    const events = createEventDispatcher<AgentEventMap>()
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry),
+      events,
+    })
+    const session = createSession('cancelled-tool')
+    const running = loop.run(session, 'cancel the tool', {
+      runId: 'cancelled-tool-run',
+      signal: controller.signal,
+    })
+
+    await vi.waitFor(() => expect(toolStarted).toBe(true))
+    expect(toolContext?.signal).toBeInstanceOf(AbortSignal)
+    controller.abort('user')
+    const result = await running
+
+    expect(providerCalls).toBe(1)
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'cancelled',
+        cancelReason: 'user',
+        steps: 1,
+        toolCalls: [],
+      }),
+    )
+    expect(result).not.toHaveProperty('answer')
+    expect(result).not.toHaveProperty('error')
+    expect(session.messages()).toEqual([
+      { role: 'system', content: 'You are a helpful agent.' },
+      { role: 'user', content: 'cancel the tool' },
+      {
+        role: 'assistant',
+        content: '',
+        toolCalls: [{ id: 'tool-call-1', name: 'cancellable-tool', arguments: {} }],
+      },
+    ])
+    expect(result.events?.map((event) => event.type)).toEqual([
+      'agent.started',
+      'agent.step',
+      'provider.attempt.started',
+      'provider.attempt.completed',
+      'tool.called',
+      'tool.cancelled',
+      'agent.cancelled',
+    ])
+    expect(result.events?.find((event) => event.type === 'tool.cancelled')?.payload).toEqual({
+      runId: 'cancelled-tool-run',
+      sessionId: 'cancelled-tool',
+      callId: 'tool-call-1',
+      name: 'cancellable-tool',
+      durationMs: expect.any(Number),
+      cancelReason: 'user',
+    })
+  })
+
+  it('passes the run cancellation signal to provider requests', async () => {
+    const controller = new AbortController()
+    let requestSignal: AbortSignal | undefined
+    const loop = createAgentLoop({
+      provider: {
+        async request(_request, options) {
+          requestSignal = options?.signal
+          return { type: 'final', content: 'done' }
+        },
+      },
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    await loop.run(createSession('provider-signal'), 'run', {
+      runId: 'provider-signal-run',
+      signal: controller.signal,
+    })
+
+    expect(requestSignal).toBeInstanceOf(AbortSignal)
+    expect(requestSignal?.aborted).toBe(false)
   })
 })

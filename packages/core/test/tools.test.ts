@@ -56,7 +56,10 @@ describe('tool executor runtime validation', () => {
   it('executes valid arguments', async () => {
     const result = await execution({ text: 'three', count: 3 })
     expect(result.result.isError).toBeUndefined()
-    expect(schemaTool.execute).toHaveBeenCalledWith({ text: 'three', count: 3 })
+    expect(schemaTool.execute).toHaveBeenCalledWith(
+      { text: 'three', count: 3 },
+      { signal: expect.any(AbortSignal), timeoutMs: 5000 },
+    )
   })
 
   it('rejects missing required arguments before execution', async () => {
@@ -196,5 +199,78 @@ describe('tool executor runtime validation', () => {
     })
     expect(execution.result).toEqual({ content: 'execution failed', isError: true })
     expect(execution.durationMs).toBeGreaterThanOrEqual(0)
+  })
+
+  it('passes the effective signal and timeout to the tool execution context', async () => {
+    const execute = vi.fn(
+      (_input: Record<string, unknown>, _context?: { signal: AbortSignal; timeoutMs: number }) => ({
+        content: 'context received',
+      }),
+    )
+    const tool: ToolDefinition = {
+      name: 'context-tool',
+      description: 'Observe execution context.',
+      parameters: { type: 'object' },
+      execute,
+    }
+    const controller = new AbortController()
+    const executor = createToolExecutor(createToolRegistryWith(tool), 5000)
+
+    await executor.execute(
+      { id: 'context-call', name: 'context-tool', arguments: {} },
+      { signal: controller.signal, timeoutMs: 25 },
+    )
+
+    expect(execute).toHaveBeenCalledWith({}, { signal: expect.any(AbortSignal), timeoutMs: 25 })
+  })
+
+  it('rejects an in-flight tool execution when the caller signal aborts', async () => {
+    const controller = new AbortController()
+    const tool: ToolDefinition = {
+      name: 'cancellable-tool',
+      description: 'Wait for cancellation.',
+      parameters: { type: 'object' },
+      execute(_input, context) {
+        return new Promise((resolve) => {
+          const signal = context?.signal ?? controller.signal
+          signal.addEventListener('abort', () => resolve({ content: 'late result' }), {
+            once: true,
+          })
+        })
+      },
+    }
+    const executor = createToolExecutor(createToolRegistryWith(tool))
+    const running = executor.execute(
+      { id: 'cancel-call', name: 'cancellable-tool', arguments: {} },
+      { signal: controller.signal },
+    )
+
+    controller.abort('user')
+
+    await expect(running).rejects.toMatchObject({ name: 'ToolExecutionCancelledError' })
+  })
+
+  it('returns a structured timeout error from the tool executor', async () => {
+    const tool: ToolDefinition = {
+      name: 'slow-tool',
+      description: 'Finish after the timeout.',
+      parameters: { type: 'object' },
+      async execute() {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        return { content: 'late result' }
+      },
+    }
+    const executor = createToolExecutor(createToolRegistryWith(tool))
+
+    const execution = await executor.execute(
+      { id: 'timeout-call', name: 'slow-tool', arguments: {} },
+      { timeoutMs: 5 },
+    )
+
+    expect(execution.result).toEqual({
+      content: 'tool timed out after 5ms',
+      isError: true,
+      errorCode: 'timeout',
+    })
   })
 })

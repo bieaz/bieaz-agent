@@ -362,10 +362,25 @@ function isToolCall(value: unknown): boolean {
 }
 
 function isToolResult(value: unknown): boolean {
+  if (
+    !isObject(value) ||
+    typeof value.content !== 'string' ||
+    (value.isError !== undefined && typeof value.isError !== 'boolean')
+  ) {
+    return false
+  }
+  if (value.errorCode === undefined) {
+    return true
+  }
+  return isToolErrorCode(value.errorCode) && value.isError === true
+}
+
+function isToolErrorCode(value: unknown): boolean {
   return (
-    isObject(value) &&
-    typeof value.content === 'string' &&
-    (value.isError === undefined || typeof value.isError === 'boolean')
+    value === 'timeout' ||
+    value === 'invalid-input' ||
+    value === 'not-found' ||
+    value === 'execution-error'
   )
 }
 
@@ -412,20 +427,116 @@ function isRunRecord(value: unknown): value is RunRecord {
     (value.toolCalls === undefined ||
       (Array.isArray(value.toolCalls) && value.toolCalls.every(isRecordedToolCall))) &&
     (value.events === undefined ||
-      (Array.isArray(value.events) && value.events.every(isRunEventRecord)))
+      (Array.isArray(value.events) && value.events.every(isRunEventRecord))) &&
+    (value.usage === undefined || isRunUsage(value.usage)) &&
+    (value.metrics === undefined || isRunMetrics(value.metrics))
   if (!baseValid) {
     return false
   }
   if (value.status === 'completed') {
-    return typeof value.answer === 'string' && value.error === undefined
+    return (
+      typeof value.answer === 'string' &&
+      value.error === undefined &&
+      value.cancelReason === undefined
+    )
   }
   if (value.status === 'failed') {
-    return typeof value.error === 'string' && value.answer === undefined
+    return (
+      typeof value.error === 'string' &&
+      value.answer === undefined &&
+      value.cancelReason === undefined &&
+      hasValidProviderFailureMetadata(value)
+    )
   }
   if (value.status === 'max-steps-reached') {
-    return value.answer === undefined && value.error === undefined
+    return (
+      value.answer === undefined && value.error === undefined && value.cancelReason === undefined
+    )
+  }
+  if (value.status === 'cancelled') {
+    return (
+      isRunCancelReason(value.cancelReason) &&
+      value.answer === undefined &&
+      value.error === undefined
+    )
   }
   return false
+}
+
+function isRunCancelReason(value: unknown): boolean {
+  return value === 'user' || value === 'timeout' || value === 'shutdown' || value === 'unknown'
+}
+
+function hasValidProviderFailureMetadata(value: Record<string, unknown>): boolean {
+  if (
+    value.errorCode === undefined &&
+    value.retryable === undefined &&
+    value.attempts === undefined
+  ) {
+    return true
+  }
+  return (
+    isAgentErrorCode(value.errorCode) &&
+    typeof value.retryable === 'boolean' &&
+    typeof value.attempts === 'number' &&
+    Number.isInteger(value.attempts) &&
+    value.attempts >= 1
+  )
+}
+
+function isAgentErrorCode(value: unknown): boolean {
+  return (
+    value === 'invalid-request' ||
+    value === 'authentication' ||
+    value === 'authorization' ||
+    value === 'rate-limit' ||
+    value === 'timeout' ||
+    value === 'network' ||
+    value === 'server-error' ||
+    value === 'invalid-response' ||
+    value === 'content-policy' ||
+    value === 'resource-limit' ||
+    value === 'cancelled' ||
+    value === 'unknown'
+  )
+}
+
+function isRunUsage(value: unknown): boolean {
+  if (!isObject(value) || Array.isArray(value)) {
+    return false
+  }
+  return (
+    (value.inputTokens === undefined || isTokenCount(value.inputTokens)) &&
+    (value.outputTokens === undefined || isTokenCount(value.outputTokens)) &&
+    (value.totalTokens === undefined || isTokenCount(value.totalTokens)) &&
+    (value.estimatedCostUsd === undefined || isNonNegativeFiniteNumber(value.estimatedCostUsd))
+  )
+}
+
+function isRunMetrics(value: unknown): boolean {
+  if (!isObject(value) || Array.isArray(value)) {
+    return false
+  }
+  return (
+    isNonNegativeFiniteNumber(value.durationMs) &&
+    isNonNegativeFiniteNumber(value.providerDurationMs) &&
+    isNonNegativeInteger(value.providerAttempts) &&
+    isNonNegativeInteger(value.providerRetries) &&
+    isNonNegativeInteger(value.toolCalls) &&
+    isNonNegativeFiniteNumber(value.toolDurationMs)
+  )
+}
+
+function isTokenCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isNonNegativeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+}
+
+function isNonNegativeFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
 function isTimestamp(value: unknown): value is string {

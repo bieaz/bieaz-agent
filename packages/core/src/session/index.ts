@@ -8,8 +8,11 @@ export type {
 } from './types.js'
 export type {
   RecordedToolCall,
+  RunCancelReason,
   RunEventRecord,
+  RunMetrics,
   RunRecord,
+  RunUsage,
   Session,
   SessionRecord,
 } from './session.js'

@@ -21,6 +21,7 @@ packages/
   tools-webfetch/   WebFetch 抓取、链接解析、正文提取工具
   crawler-agent/    任务级爬虫策略、BFS、报告与 crawl_site Preset
   run-store/        私有 JSONL 运行存储、完整性校验与审计回放
+  task-engine/      Task 状态、任务级 retry、单进程调度、检查点与资源预算
   tools-echo/       最小 Echo Preset Plugin，作为插件开发规范示例
   tui-core/   Harness 组装层
   shared/     面向应用的公共再导出层
@@ -30,6 +31,7 @@ packages/
 
 ```text
 apps/* -> tui-core -> core / runtime / llm / run-store / tools-websearch / tools-webfetch / crawler-agent
+task-engine -> core / runtime / run-store
 run-store -> core / runtime
 crawler-agent -> core / runtime / tools-webfetch
 tools-websearch -> core / runtime
@@ -52,9 +54,106 @@ core -> runtime
   -> ToolRuntime 列出并执行 ToolRegistry 中的工具
   -> Tool Result 追加到 Session
   -> Provider 继续请求
-  -> Final Answer / max-steps-reached / failed
+  -> Final Answer / max-steps-reached / failed / cancelled
   -> 已安装 run-store 时：commit(result) 写入 Session、事件和最终结果
 ```
+
+AgentLoop 的 Run 控制通过 `AgentRunOptions.signal` 和 `timeoutMs` 建立统一的取消边界，并将
+signal 透传给 Provider 与 ToolExecutor。Run 级超时和外部取消进入 `cancelled` 终态，事件流记录
+`agent.cancelled`；正在执行的工具被取消时记录 `tool.cancelled`，不伪造未完成的 Tool Result。
+Provider 单次请求 timeout 与 Tool 单次执行 timeout 是各自边界的错误，不和 Run 取消混为一谈。
+工具是否真正停止仍取决于工具实现是否监听执行上下文中的 signal。
+
+## 2b. Provider 错误与请求级重试
+
+Core 是 Provider 错误和重试契约的唯一来源：
+
+```ts
+type AgentErrorCode =
+  | 'invalid-request'
+  | 'authentication'
+  | 'authorization'
+  | 'rate-limit'
+  | 'timeout'
+  | 'network'
+  | 'server-error'
+  | 'invalid-response'
+  | 'content-policy'
+  | 'cancelled'
+  | 'unknown'
+
+class ProviderRequestError extends Error {
+  readonly code: AgentErrorCode
+  readonly retryable: boolean
+  readonly httpStatus?: number
+  readonly retryAfterMs?: number
+}
+```
+
+具体 LLM adapter 只负责把厂商错误映射为这套类型。DeepSeekProvider 将 401/403、408、429、
+可恢复 5xx、网络异常、请求 timeout、外部取消和无效响应分别映射为稳定错误码，并解析
+`Retry-After`；不会把原始错误 body 放入 Run 记录。
+
+Provider 请求级重试由 AgentLoop 负责，并始终发生在同一个 Run 内：
+
+1. `ProviderRetryPolicy.maxAttempts` 包含第一次请求，默认 `3` 次；
+2. 只有 `ProviderRequestError.retryable === true` 的错误才重试；
+3. 退避使用指数增长、最大退避时间和可配置 full jitter；Provider 提供 `Retry-After` 时优先使用；
+4. `requestTimeoutMs` 约束单次请求，`totalBudgetMs` 约束重试调度窗口；
+5. Run `signal` 在退避期间保持有效，取消后不会开始下一次请求；
+6. 普通异常映射为不可重试的 `unknown`，无效响应映射为不可重试的 `invalid-response`。
+
+事件流记录：
+
+```text
+provider.attempt.started
+provider.attempt.completed
+provider.attempt.failed
+provider.retry.scheduled
+```
+
+失败 Run 同时记录 `errorCode`、`retryable` 和 `attempts`。这三个字段必须成套存在，RunStore
+会严格校验新记录，同时允许缺少结构化字段的旧 failed Run 加载。
+
+## 2c. Task Engine 与单进程调度
+
+`packages/task-engine` 在 Core 的 Run 契约之上提供 Task 层：
+
+```text
+Task：用户提出的完整任务
+  -> runIds: 多次执行尝试
+  -> currentRunId: 当前或最后一次执行
+
+Run：一次实际执行
+  -> 独立 runId / Session
+  -> 独立终态和持久化记录
+```
+
+`createJsonTaskStore()` 使用 `task.json` 保存当前 Task，使用 `task-events.jsonl` 保存不可变任务事件，
+通过版本号拒绝过期更新。`createTaskManager()` 负责显式状态转换和任务级 retry；retry 永远创建新
+Run，不修改旧 Run。
+
+`createTaskScheduler()` 负责单进程 FIFO、`maxConcurrentRuns`、`maxQueueLength`、stop、retry、
+safe resume、重启对账和资源预算。安全检查点只保存在初始输入完成、Tool 批次完成并写入 Session、
+下一次 Provider 请求之前的边界。工具执行中取消或工具不响应取消时，checkpoint 标记为
+`resume-unsafe`，调度器不会伪装成安全恢复。
+
+当前边界是单进程：没有跨进程持久队列、任务抢占、分布式锁或自动崩溃恢复。进程重启后，没有活动
+执行者的 `running` Task 会被标记为 `failed/interrupted`，保留最后检查点但不自动 resume。
+
+## 2d. 流式输出、usage 与运行指标
+
+Core 提供可选 `StreamingProvider`。AgentLoop 将流式文本转换为公开的 `agent.delta` 事件，在内部
+拼接 Provider 的 Tool Call 分片，并在流成功完成后聚合 token usage、`CostEstimator` 结果和
+`RunMetrics`。Provider 未报告 usage 时保持 `undefined`，不伪造 token 或 cost。
+
+DeepSeekProvider 实现 SSE 流式响应，发送 `stream_options.include_usage`，并映射取消、timeout、
+HTTP、网络和无效响应错误。RunStore 严格校验并持久化可选 `usage`/`metrics`；TaskStore 在每次
+Run、任务级 retry 和 safe resume 后汇总量。Run 明细是权威来源，Task 汇总是展示和预算视图。
+
+流式 delta 目前在 Provider attempt 完成前发出。若流中途失败并触发同 Run 的请求级重试，事件
+消费者可能收到重复增量；最终 Run answer/usage 不重复。展示层应在阶段 H/I 通过 attempt 级流标识
+或缓冲提交策略处理该风险。
 
 ## 3. 插件机制
 
@@ -183,17 +282,17 @@ runs/<run-id>/result.json
 
 当前路线阶段状态：
 
-| 阶段                        | 状态   | 对应实现                                                              |
-| --------------------------- | ------ | --------------------------------------------------------------------- |
-| A 工程基线与可复现交付      | 完成   | LICENSE、版本策略、离线 Demo、`verify:clean`                          |
-| B Agent Core 可靠性强化     | 完成   | Provider 异常路径、事件隔离、object 校验、Run Record                  |
-| C WebSearch 多后端融合      | 完成   | `MultiWebSearchClient`、融合与失败策略                                |
-| D WebFetch 与 Crawler Tools | 完成   | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
-| D1 WebFetch 安全加固        | 完成   | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
-| E Crawler Agent 策略层      | 完成   | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
-| F Session / Run 持久化      | 完成   | `packages/run-store`：JSONL 写入、校验加载、恢复和审计回放            |
-| G0 Core 契约收口            | 完成   | Run 级 Session、状态判别联合、ToolRuntime、Provider 单一消息真源      |
-| G LLM 与任务执行鲁棒性      | 下一步 | 错误分类、重试、超时、取消、任务状态和资源限制                        |
+| 阶段                        | 状态 | 对应实现                                                              |
+| --------------------------- | ---- | --------------------------------------------------------------------- |
+| A 工程基线与可复现交付      | 完成 | LICENSE、版本策略、离线 Demo、`verify:clean`                          |
+| B Agent Core 可靠性强化     | 完成 | Provider 异常路径、事件隔离、object 校验、Run Record                  |
+| C WebSearch 多后端融合      | 完成 | `MultiWebSearchClient`、融合与失败策略                                |
+| D WebFetch 与 Crawler Tools | 完成 | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
+| D1 WebFetch 安全加固        | 完成 | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
+| E Crawler Agent 策略层      | 完成 | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
+| F Session / Run 持久化      | 完成 | `packages/run-store`：JSONL 写入、校验加载、恢复和审计回放            |
+| G0 Core 契约收口            | 完成 | Run 级 Session、状态判别联合、ToolRuntime、Provider 单一消息真源      |
+| G LLM 与任务执行鲁棒性      | 完成 | Task/Run 状态、单进程调度、取消/重试、resume、流式、usage 和指标      |
 
 历史阶段对应关系：
 

@@ -9,11 +9,13 @@
 
 - Runtime：Context、Plugin、EventDispatcher；
 - Core：Session、Tool Runtime、Agent Loop；
-- LLM：MockProvider、DeepSeekProvider；
+- LLM：MockProvider、DeepSeekProvider，以及统一 Provider 错误分类、请求级重试和 SSE 流式；
 - WebSearch：DuckDuckGo、Tavily 单后端；
 - WebFetch：页面抓取、链接解析、正文提取和请求安全边界；
 - Crawler Agent：任务级策略、BFS、限速、重试、报告和 `crawl_site`；
 - Session / Run：JSONL 持久化、校验加载、Session 恢复和审计回放；
+- Task Engine：Task / Run 双层状态、任务级 retry、单进程调度、stop/resume、检查点和资源预算；
+- Execution Metrics：流式事件、token usage、cost、Provider/Tool/Run 指标和 Task 级汇总；
 - TUI：最小交互入口；
 - Demo：可复现的搜索工具闭环；
 - CI：Ubuntu、macOS、Windows 验证；
@@ -31,7 +33,7 @@
 | E    | Crawler Agent 策略层      | 完成   | 让 Agent 在受控任务策略下推进爬取                        |
 | F    | Session / Run 持久化      | 完成   | 保存、恢复和回放运行记录                                 |
 | G0   | Core 契约收口             | 完成   | 固化 Run 级 Session，并统一 Core 接口与终止记录          |
-| G    | LLM 与任务执行鲁棒性      | 下一步 | 增加错误分类、重试、超时、取消和任务状态                 |
+| G    | LLM 与任务执行鲁棒性      | 完成   | Task/Run 状态、调度、取消/重试、resume、流式和指标       |
 | H    | 可观测性与展示数据契约    | 待开发 | 提供稳定事件、来源、推理摘要、工具调用和运行指标         |
 | I    | 端到端 Demo 与 TUI 交互   | 待开发 | 升级视觉、布局、工具卡片、状态交互和来源链接展示         |
 | J    | 图像理解能力              | 待开发 | 图片来源安全处理、视觉模型适配、图片识别和结果展示       |
@@ -353,6 +355,9 @@ runs/<run-id>/result.json
 
 ## 阶段 G：LLM 与任务执行鲁棒性
 
+> 当前进度：G1-G5 已全部完成。G3 提供 Task 状态与任务级 retry，G4 提供单进程 TaskScheduler、
+> 队列、stop/resume、检查点和资源预算，G5 提供流式输出、usage、cost 和运行指标。下一步进入阶段 H。
+
 > **前置条件：** 先完成 G0。G 不得绕过 G0 的类型和生命周期契约，直接给现有 Agent Loop
 > 叠加超时或重试。
 
@@ -402,9 +407,9 @@ type RunStatus = 'completed' | 'failed' | 'cancelled' | 'max-steps-reached'
 
 ### 职责划分
 
-- Provider：识别请求错误、执行请求超时和请求级重试；
+- Provider：识别请求错误、执行单次请求超时，并映射为统一错误；
 - ToolExecutor：执行单次工具超时、取消和结构化错误返回；
-- AgentLoop：维护当前 Run 的状态、步骤和终止记录；
+- AgentLoop：维护当前 Run 的状态、步骤、Provider 请求级重试和终止记录；
 - TaskScheduler 或应用层：维护队列、任务级重试、stop/resume 和资源限制；
 - RunStore：持久化 Run、事件、结果和恢复所需的检查点，不决定任务策略。
 
@@ -445,16 +450,16 @@ Provider 请求重试
 
 ### 完成内容
 
-1. 统一 LLM、Provider、工具和取消错误分类；
-2. 可重试错误与不可重试错误可区分；
-3. Provider 请求超时与退避重试；
-4. `AbortSignal` 从 Harness 透传到 AgentLoop、Provider 和 ToolExecutor；
-5. 工具执行支持真正的取消，而不只是 `Promise.race()`；
-6. Task 与 Run 的状态模型；
-7. 任务队列、stop、resume 和任务级 retry；
-8. 运行预算、最大运行时间、并发限制和其他资源限制；
-9. 流式输出、token 使用量和 cost 统计；
-10. 取消、失败和重试路径的持久化与一致性规则。
+1. 统一 LLM、Provider、工具和取消错误分类（G1/G2 已完成）；
+2. 可重试错误与不可重试错误可区分（G2 已完成）；
+3. Provider 请求超时与退避重试（G1/G2 已完成）；
+4. `AbortSignal` 从 Harness 透传到 AgentLoop、Provider 和 ToolExecutor（G1 已完成）；
+5. 工具执行接收取消 signal，是否停止由工具实现决定（G1 已完成）；
+6. Task 与 Run 的状态模型（G3 已完成）；
+7. 任务队列、stop、resume 和任务级 retry（G4 已完成）；
+8. 运行预算、最大运行时间、并发限制和其他资源限制（G4 已完成）；
+9. 流式输出、token 使用量和 cost 统计（G5 已完成）；
+10. 取消、失败和重试路径的持久化与一致性规则（G3-G5 已完成）。
 
 ### 完成标准
 
@@ -481,6 +486,29 @@ Provider 请求重试
 
 方案 A 下仍不解决的问题是“跨输入多轮上下文”。该问题属于未来的 B/C 升级，不再是
 阶段 G 的接口歧义。
+
+### 阶段 G 实际落地结构
+
+```text
+TaskStore / TaskManager
+  -> Task 状态、runIds、任务事件、任务级 retry
+
+TaskScheduler
+  -> 单进程 FIFO、并发/队列限制、stop、retry、safe resume、reconcile
+  -> 安全检查点、resume-unsafe、Task 资源预算
+
+AgentLoop
+  -> Run 生命周期、取消/超时、Provider 请求级重试
+  -> agent.delta、usage、cost、RunMetrics
+
+RunStore / TaskStore
+  -> Run 明细权威持久化
+  -> Task usage/metrics 汇总与严格校验
+```
+
+边界：当前调度器不跨进程，不自动恢复崩溃中的 Task；TUI 在 G 阶段保持冻结。流式 delta 在
+Provider attempt 完成前发出，若流中途失败后重试，展示层可能收到重复增量，需在 H/I 设计
+attempt 级流标识或缓冲提交策略。
 
 ## 阶段 H：可观测性与展示数据契约
 
@@ -622,8 +650,8 @@ H 的产出应是 Provider / UI 中立的事件和 DTO，不绑定某个终端�
 | DeepSeek 非法 tool_calls 参数处理             | 阶段 B 收尾补丁   | 对非法 JSON 参数返回结构化错误或跳过，而不是回退为 `{ value }`。       |
 | Mini Harness session id 唯一性                | 已完成（阶段 F）  | 改用 `crypto.randomUUID()`，避免高并发 session id 冲突。               |
 | Run / Session 标识与时间戳                    | 已完成（阶段 F）  | 增加 `runId`、`startedAt`、`completedAt`，供持久化和观测使用。         |
-| ToolExecutor 超时可控与取消                   | 阶段 G            | Mini Harness 暴露 timeout；Agent Loop 与 Provider 透传 `AbortSignal`。 |
-| Provider / Agent 之间取消透传                 | 阶段 G            | 与 ToolExecutor 取消一起在任务执行鲁棒性阶段落地。                     |
+| ToolExecutor 超时可控与取消                   | 已完成（G1）      | Mini Harness 暴露 timeout；Agent Loop 与 Provider 透传 `AbortSignal`。 |
+| Provider / Agent 之间取消透传                 | 已完成（G1/G2）   | 取消、单次请求 timeout 和 Provider 请求级重试已落地。                  |
 | Agent Loop 事件补全                           | 阶段 H            | 达到 `maxSteps` 时发出 `max-steps-reached` 事件。                      |
 
 ## 暂缓项

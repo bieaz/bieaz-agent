@@ -37,14 +37,30 @@ export interface ToolCall {
   readonly arguments: Readonly<Record<string, unknown>>
 }
 
+export type ToolErrorCode = 'timeout' | 'invalid-input' | 'not-found' | 'execution-error'
+
 export interface ToolResult {
   readonly content: string
   readonly isError?: boolean
+  readonly errorCode?: ToolErrorCode
+}
+
+export interface ToolExecutionOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+}
+
+export interface ToolExecutionContext {
+  readonly signal: AbortSignal
+  readonly timeoutMs: number
 }
 
 export interface ToolDefinition {
   readonly name: string
   readonly description: string
   readonly parameters: ToolSchema
-  execute(input: Record<string, unknown>): Promise<ToolResult> | ToolResult
+  execute(
+    input: Record<string, unknown>,
+    context?: ToolExecutionContext,
+  ): Promise<ToolResult> | ToolResult
 }

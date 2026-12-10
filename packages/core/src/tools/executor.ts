@@ -1,4 +1,10 @@
-import type { ToolCall, ToolPropertySchema, ToolResult } from './types.js'
+import type {
+  ToolCall,
+  ToolExecutionContext,
+  ToolExecutionOptions,
+  ToolPropertySchema,
+  ToolResult,
+} from './types.js'
 import type { ToolRegistry } from './registry.js'
 
 export interface ToolExecution {
@@ -8,7 +14,7 @@ export interface ToolExecution {
 }
 
 export interface ToolExecutor {
-  execute(call: ToolCall): Promise<ToolExecution>
+  execute(call: ToolCall, options?: ToolExecutionOptions): Promise<ToolExecution>
 }
 
 export interface ToolRuntime extends ToolExecutor {
@@ -17,22 +23,59 @@ export interface ToolRuntime extends ToolExecutor {
 
 export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): ToolExecutor {
   return {
-    async execute(call) {
+    async execute(call, options = {}) {
       const started = performance.now()
-      const tool = registry.get(call.name)
-      if (!tool) {
-        return failure(call, `tool not found: ${call.name}`, started)
+      const effectiveTimeoutMs = Math.max(0, options.timeoutMs ?? timeoutMs)
+      const executionController = new AbortController()
+      const externalSignal = options.signal
+      const onExternalAbort = () => executionController.abort(externalSignal?.reason)
+      if (externalSignal?.aborted) {
+        onExternalAbort()
+      } else {
+        externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
       }
+      let timer: ReturnType<typeof setTimeout> | undefined
       try {
+        throwIfExecutionCancelled(executionController.signal, externalSignal)
+        const tool = registry.get(call.name)
+        if (!tool) {
+          return failure(call, `tool not found: ${call.name}`, started)
+        }
         assertObject(call.arguments)
         const validationError = validateArguments(call.arguments, tool.parameters)
         if (validationError) {
           return failure(call, validationError, started)
         }
-        const result = await withTimeout(Promise.resolve(tool.execute(call.arguments)), timeoutMs)
+        throwIfExecutionCancelled(executionController.signal, externalSignal)
+        let timedOut = false
+        timer = setTimeout(() => {
+          timedOut = true
+          executionController.abort('timeout')
+        }, effectiveTimeoutMs)
+        const context: ToolExecutionContext = {
+          signal: executionController.signal,
+          timeoutMs: effectiveTimeoutMs,
+        }
+        const result = await waitForTool(
+          Promise.resolve().then(() => tool.execute(call.arguments, context)),
+          executionController.signal,
+          () =>
+            timedOut
+              ? new ToolTimeoutError(effectiveTimeoutMs)
+              : new ToolExecutionCancelledError(externalSignal?.reason),
+        )
         return { call, result, durationMs: performance.now() - started }
       } catch (error) {
+        if (error instanceof ToolExecutionCancelledError) {
+          throw error
+        }
+        if (error instanceof ToolTimeoutError) {
+          return failure(call, error.message, started, 'timeout')
+        }
         return failure(call, error instanceof Error ? error.message : String(error), started)
+      } finally {
+        clearTimeout(timer)
+        externalSignal?.removeEventListener('abort', onExternalAbort)
       }
     },
   }
@@ -41,17 +84,24 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
 export function createToolRuntime(registry: ToolRegistry, timeoutMs = 5000): ToolRuntime {
   const executor = createToolExecutor(registry, timeoutMs)
   return {
-    execute: executor.execute,
+    execute(call, options) {
+      return executor.execute(call, options)
+    },
     list() {
       return registry.list()
     },
   }
 }
 
-function failure(call: ToolCall, message: string, started: number): ToolExecution {
+function failure(
+  call: ToolCall,
+  message: string,
+  started: number,
+  errorCode?: ToolResult['errorCode'],
+): ToolExecution {
   return {
     call,
-    result: { content: message, isError: true },
+    result: { content: message, isError: true, ...(errorCode === undefined ? {} : { errorCode }) },
     durationMs: performance.now() - started,
   }
 }
@@ -182,19 +232,54 @@ function assertObject(value: unknown): void {
   }
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(
-          () => reject(new Error(`tool timed out after ${timeoutMs}ms`)),
-          timeoutMs,
-        )
-      }),
-    ])
-  } finally {
-    clearTimeout(timer)
+export class ToolExecutionCancelledError extends Error {
+  constructor(readonly cancelReason: unknown) {
+    super('tool execution cancelled')
+    this.name = 'ToolExecutionCancelledError'
   }
+}
+
+class ToolTimeoutError extends Error {
+  constructor(timeoutMs: number) {
+    super(`tool timed out after ${timeoutMs}ms`)
+    this.name = 'ToolTimeoutError'
+  }
+}
+
+function throwIfExecutionCancelled(
+  executionSignal: AbortSignal,
+  externalSignal: AbortSignal | undefined,
+): void {
+  if (executionSignal.aborted && externalSignal?.aborted) {
+    throw new ToolExecutionCancelledError(externalSignal.reason)
+  }
+}
+
+function waitForTool<T>(
+  promise: Promise<T>,
+  signal: AbortSignal,
+  createAbortError: () => Error,
+): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(createAbortError())
+  }
+  return new Promise<T>((resolve, reject) => {
+    let settled = false
+    const cleanup = () => signal.removeEventListener('abort', onAbort)
+    const settle = (callback: () => void) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      callback()
+    }
+    const onAbort = () => settle(() => reject(createAbortError()))
+    signal.addEventListener('abort', onAbort, { once: true })
+    promise.then(
+      (value) => settle(() => resolve(value)),
+      (error: unknown) => settle(() => reject(error)),
+    )
+    if (signal.aborted) {
+      onAbort()
+    }
+  })
 }

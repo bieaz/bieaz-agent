@@ -13,9 +13,12 @@ import {
 } from '@crawler-agent/runtime/index.js'
 import { runStoreToken } from '@crawler-agent/run-store/index.js'
 import type {
+  AgentCheckpoint,
   AgentEventMap,
   AgentRunResult,
+  CostEstimator,
   Provider,
+  ProviderRetryPolicy,
   ToolRegistry,
 } from '@crawler-agent/core/index.js'
 import type { EventDispatcher, Plugin } from '@crawler-agent/runtime/index.js'
@@ -28,11 +31,22 @@ export interface MiniHarnessOptions {
   readonly maxSteps?: number
 }
 
+export interface MiniHarnessRunOptions {
+  readonly signal?: AbortSignal
+  readonly timeoutMs?: number
+  readonly providerRetry?: Partial<ProviderRetryPolicy>
+  readonly maxProviderRequests?: number
+  readonly maxToolCalls?: number
+  readonly inputMode?: 'append' | 'existing'
+  readonly costEstimator?: CostEstimator
+  readonly checkpoint?: (checkpoint: AgentCheckpoint) => void | Promise<void>
+}
+
 export interface MiniHarness {
   readonly events: EventDispatcher<AgentEventMap>
   readonly registry: ToolRegistry
   readonly runStore?: RunStore
-  run(input: string): Promise<AgentRunResult>
+  run(input: string, options?: MiniHarnessRunOptions): Promise<AgentRunResult>
   dispose(): Promise<void>
 }
 
@@ -56,7 +70,7 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
     events,
     registry,
     ...(runStore !== undefined ? { runStore } : {}),
-    async run(input) {
+    async run(input, runOptions) {
       const runId = randomUUID()
       const sessionId = randomUUID()
       const session = createSession(sessionId)
@@ -65,6 +79,22 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
       const result = await loop.run(session, input, {
         maxSteps: options.maxSteps ?? 4,
         runId,
+        ...(runOptions?.signal === undefined ? {} : { signal: runOptions.signal }),
+        ...(runOptions?.timeoutMs === undefined ? {} : { timeoutMs: runOptions.timeoutMs }),
+        ...(runOptions?.providerRetry === undefined
+          ? {}
+          : { providerRetry: runOptions.providerRetry }),
+        ...(runOptions?.maxProviderRequests === undefined
+          ? {}
+          : { maxProviderRequests: runOptions.maxProviderRequests }),
+        ...(runOptions?.maxToolCalls === undefined
+          ? {}
+          : { maxToolCalls: runOptions.maxToolCalls }),
+        ...(runOptions?.inputMode === undefined ? {} : { inputMode: runOptions.inputMode }),
+        ...(runOptions?.costEstimator === undefined
+          ? {}
+          : { costEstimator: runOptions.costEstimator }),
+        ...(runOptions?.checkpoint === undefined ? {} : { checkpoint: runOptions.checkpoint }),
       })
       if (writer !== undefined) {
         await writer.commit(result)

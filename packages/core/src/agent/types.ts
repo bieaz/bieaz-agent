@@ -1,1 +1,8 @@
-export type { AgentLoop, AgentLoopDependencies, AgentRunOptions, AgentRunResult } from './agent.js'
+export type {
+  AgentCheckpoint,
+  AgentCheckpointReason,
+  AgentLoop,
+  AgentLoopDependencies,
+  AgentRunOptions,
+  AgentRunResult,
+} from './agent.js'

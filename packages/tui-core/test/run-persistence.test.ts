@@ -130,4 +130,86 @@ describe('mini harness run persistence', () => {
       await maxStepsHarness.dispose()
     }
   })
+
+  it('exposes API-level cancellation and persists the cancelled Run', async () => {
+    const store = createJsonlRunStore({ rootDir: await createTemporaryDirectory() })
+    let notifyStarted!: () => void
+    const providerStarted = new Promise<void>((resolve) => {
+      notifyStarted = resolve
+    })
+    const harness = await createMiniHarness({
+      provider: {
+        async request(_request, options) {
+          notifyStarted()
+          await new Promise<void>((resolve) => {
+            options?.signal?.addEventListener('abort', () => resolve(), { once: true })
+          })
+          return { type: 'final', content: 'late answer' }
+        },
+      },
+      plugins: [runStorePreset({ store })],
+    })
+
+    try {
+      const controller = new AbortController()
+      const running = harness.run('cancel this harness run', { signal: controller.signal })
+      await providerStarted
+      controller.abort('user')
+      const result = await running
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          status: 'cancelled',
+          cancelReason: 'user',
+          toolCalls: [],
+        }),
+      )
+      expect(result).not.toHaveProperty('answer')
+      expect(result).not.toHaveProperty('error')
+
+      const loaded = await store.loadRun(result.runId)
+      expect(loaded.result).toEqual(result)
+      expect(loaded.events.map((event) => event.type)).toEqual([
+        'agent.started',
+        'agent.step',
+        'provider.attempt.started',
+        'agent.cancelled',
+      ])
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  it('exposes an API-level Run timeout without treating it as a provider failure', async () => {
+    const store = createJsonlRunStore({ rootDir: await createTemporaryDirectory() })
+    const harness = await createMiniHarness({
+      provider: {
+        async request() {
+          await new Promise((resolve) => setTimeout(resolve, 50))
+          return { type: 'final', content: 'too late' }
+        },
+      },
+      plugins: [runStorePreset({ store })],
+    })
+
+    try {
+      const result = await harness.run('time out this harness run', { timeoutMs: 5 })
+
+      expect(result).toEqual(
+        expect.objectContaining({
+          status: 'cancelled',
+          cancelReason: 'timeout',
+        }),
+      )
+      expect(result).not.toHaveProperty('answer')
+      expect(result).not.toHaveProperty('error')
+
+      const loaded = await store.loadRun(result.runId)
+      expect(loaded.result).toEqual(result)
+      expect(loaded.result.status).toBe('cancelled')
+      expect(loaded.result.cancelReason).toBe('timeout')
+    } finally {
+      await harness.dispose()
+    }
+  })
 })

@@ -26,4 +26,4 @@ export interface ToolMessage {
   readonly isError?: boolean
 }
 
-export type AgentStatus = 'completed' | 'max-steps-reached' | 'failed'
+export type AgentStatus = 'completed' | 'max-steps-reached' | 'failed' | 'cancelled'

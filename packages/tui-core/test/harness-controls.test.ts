@@ -1,0 +1,116 @@
+import { describe, expect, it, vi } from 'vitest'
+import { toolRegistryToken } from '@crawler-agent/core/index.js'
+import type { AgentCheckpoint, LlmRequest, ToolDefinition } from '@crawler-agent/core/index.js'
+import type { Plugin } from '@crawler-agent/runtime/index.js'
+import { createMiniHarness } from '../src/index.js'
+
+const echoTool: ToolDefinition = {
+  name: 'echo',
+  description: 'Echo a value.',
+  parameters: { type: 'object' },
+  execute: vi.fn(() => ({ content: 'echo' })),
+}
+
+const echoPlugin: Plugin = {
+  name: 'echo-test',
+  install(context) {
+    context.require(toolRegistryToken).register(echoTool)
+  },
+}
+
+describe('mini harness run controls', () => {
+  it('passes input mode, cost estimation, and checkpoints to the agent loop', async () => {
+    let receivedRequest: LlmRequest | undefined
+    const checkpoints: AgentCheckpoint[] = []
+    const harness = await createMiniHarness({
+      provider: {
+        async request(request) {
+          receivedRequest = request
+          return {
+            type: 'final',
+            content: 'existing context answer',
+            usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+          }
+        },
+      },
+    })
+
+    try {
+      const result = await harness.run('this input is not appended', {
+        inputMode: 'existing',
+        costEstimator: (usage) => (usage.inputTokens ?? 0) * 0.01,
+        checkpoint: (checkpoint) => {
+          checkpoints.push(checkpoint)
+        },
+      })
+
+      expect(receivedRequest?.messages).toEqual([])
+      expect(result.usage).toEqual({
+        inputTokens: 4,
+        outputTokens: 2,
+        totalTokens: 6,
+        estimatedCostUsd: 0.04,
+      })
+      expect(checkpoints).toEqual([
+        expect.objectContaining({
+          reason: 'initial-input',
+          steps: 0,
+          providerRequests: 0,
+          toolCalls: 0,
+        }),
+      ])
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  it('enforces the per-run provider request limit', async () => {
+    const request = vi.fn(async () => ({ type: 'final' as const, content: 'unexpected' }))
+    const harness = await createMiniHarness({ provider: { request } })
+
+    try {
+      const result = await harness.run('do not call the provider', { maxProviderRequests: 0 })
+
+      expect(request).not.toHaveBeenCalled()
+      expect(result).toEqual(
+        expect.objectContaining({
+          status: 'failed',
+          errorCode: 'resource-limit',
+          retryable: false,
+        }),
+      )
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  it('enforces the per-run tool call limit', async () => {
+    vi.mocked(echoTool.execute).mockClear()
+    const harness = await createMiniHarness({
+      provider: {
+        async request() {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'echo-1', name: 'echo', arguments: {} }],
+          }
+        },
+      },
+      plugins: [echoPlugin],
+    })
+
+    try {
+      const result = await harness.run('do not execute the tool', { maxToolCalls: 0 })
+
+      expect(echoTool.execute).not.toHaveBeenCalled()
+      expect(result).toEqual(
+        expect.objectContaining({
+          status: 'failed',
+          errorCode: 'resource-limit',
+          retryable: false,
+        }),
+      )
+    } finally {
+      await harness.dispose()
+    }
+  })
+})

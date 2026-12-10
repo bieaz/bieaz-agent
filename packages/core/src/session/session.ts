@@ -1,3 +1,4 @@
+import type { AgentErrorCode, LlmUsage } from '../llm.js'
 import type { Message } from './types.js'
 import type { ToolCall, ToolResult } from '../tools/index.js'
 
@@ -29,6 +30,33 @@ export interface RunEventRecord {
   readonly payload: unknown
 }
 
+export type RunCancelReason = 'user' | 'timeout' | 'shutdown' | 'unknown'
+
+export type ProviderFailureMetadata =
+  | {
+      readonly errorCode?: never
+      readonly retryable?: never
+      readonly attempts?: never
+    }
+  | {
+      readonly errorCode: AgentErrorCode
+      readonly retryable: boolean
+      readonly attempts: number
+    }
+
+export interface RunUsage extends LlmUsage {
+  readonly estimatedCostUsd?: number
+}
+
+export interface RunMetrics {
+  readonly durationMs: number
+  readonly providerDurationMs: number
+  readonly providerAttempts: number
+  readonly providerRetries: number
+  readonly toolCalls: number
+  readonly toolDurationMs: number
+}
+
 interface RunRecordBase {
   readonly runId: string
   readonly sessionId: string
@@ -37,6 +65,8 @@ interface RunRecordBase {
   readonly steps: number
   readonly toolCalls?: readonly RecordedToolCall[]
   readonly events?: readonly RunEventRecord[]
+  readonly usage?: RunUsage
+  readonly metrics?: RunMetrics
 }
 
 export type RunRecord =
@@ -49,9 +79,15 @@ export type RunRecord =
       readonly status: 'failed'
       readonly error: string
       readonly answer?: never
-    })
+    } & ProviderFailureMetadata)
   | (RunRecordBase & {
       readonly status: 'max-steps-reached'
+      readonly answer?: never
+      readonly error?: never
+    })
+  | (RunRecordBase & {
+      readonly status: 'cancelled'
+      readonly cancelReason: RunCancelReason
       readonly answer?: never
       readonly error?: never
     })

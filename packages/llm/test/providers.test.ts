@@ -1,12 +1,44 @@
 import { describe, expect, it, vi } from 'vitest'
-import { DeepSeekProvider, createMockProvider } from '../src/index.js'
-import type { LlmRequest, ToolDefinition } from '@crawler-agent/core/index.js'
+import { DeepSeekProvider, ProviderRequestError, createMockProvider } from '../src/index.js'
+import type { LlmRequest, ProviderStreamEvent, ToolDefinition } from '@crawler-agent/core/index.js'
 
 const echoTool: ToolDefinition = {
   name: 'echo',
   description: 'Echo the input.',
   parameters: { type: 'object' },
   execute: () => ({ content: 'echo' }),
+}
+
+async function captureRejection(promise: Promise<unknown>): Promise<unknown> {
+  try {
+    await promise
+  } catch (error) {
+    return error
+  }
+  throw new Error('expected promise to reject')
+}
+
+function streamResponse(chunks: readonly Uint8Array[]): Response {
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) {
+        controller.enqueue(chunk)
+      }
+      controller.close()
+    },
+  })
+  return new Response(body, { headers: { 'content-type': 'text/event-stream' } })
+}
+
+async function collectStream(
+  provider: DeepSeekProvider,
+  request: LlmRequest,
+): Promise<readonly ProviderStreamEvent[]> {
+  const events: ProviderStreamEvent[] = []
+  for await (const event of provider.stream(request)) {
+    events.push(event)
+  }
+  return events
 }
 
 describe('providers', () => {
@@ -62,6 +94,28 @@ describe('providers', () => {
     )
   })
 
+  it('mock provider preserves structured provider errors from its script', async () => {
+    const expected = new ProviderRequestError('rate limited', {
+      code: 'rate-limit',
+      retryable: true,
+      httpStatus: 429,
+      retryAfterMs: 250,
+    })
+    const provider = createMockProvider({ script: [{ error: expected }] })
+
+    const error = await captureRejection(provider.request({ messages: [], tools: [] }))
+
+    expect(error).toBe(expected)
+    expect(error).toEqual(
+      expect.objectContaining({
+        code: 'rate-limit',
+        retryable: true,
+        httpStatus: 429,
+        retryAfterMs: 250,
+      }),
+    )
+  })
+
   it('mock provider requires tools before returning a default tool call', async () => {
     const provider = createMockProvider()
 
@@ -99,6 +153,295 @@ describe('providers', () => {
 
     await expect(provider.request({ messages: [], tools: [] })).rejects.toThrow(
       'DeepSeek response contained no choices',
+    )
+  })
+
+  it('DeepSeek provider forwards the request cancellation signal to fetch', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+    const controller = new AbortController()
+
+    await provider.request(
+      { messages: [], tools: [] },
+      { signal: controller.signal, timeoutMs: 1000 },
+    )
+
+    expect(fetchImpl.mock.calls[0]?.[1]?.signal).toBeTruthy()
+    expect(fetchImpl.mock.calls[0]?.[1]?.signal?.aborted).toBe(false)
+  })
+
+  it('DeepSeek provider maps external cancellation to a non-retryable cancelled error', async () => {
+    const fetchImpl = vi.fn(
+      (_input: unknown, init?: { readonly signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('request aborted', 'AbortError')),
+            { once: true },
+          )
+        }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+    const controller = new AbortController()
+    const pending = provider.request({ messages: [], tools: [] }, { signal: controller.signal })
+
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce())
+    controller.abort('user')
+    const error = await captureRejection(pending)
+
+    expect(error).toBeInstanceOf(ProviderRequestError)
+    expect(error).toEqual(
+      expect.objectContaining({
+        code: 'cancelled',
+        retryable: false,
+      }),
+    )
+  })
+
+  it.each([
+    [400, 'invalid-request', false],
+    [401, 'authentication', false],
+    [403, 'authorization', false],
+    [404, 'invalid-request', false],
+    [408, 'timeout', true],
+    [422, 'invalid-request', false],
+    [429, 'rate-limit', true],
+    [500, 'server-error', true],
+    [501, 'server-error', false],
+    [502, 'server-error', true],
+    [503, 'server-error', true],
+    [504, 'server-error', true],
+  ] as const)(
+    'DeepSeek provider maps HTTP %i to a structured provider error',
+    async (status, code, retryable) => {
+      const fetchImpl = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ error: { message: 'provider error' } }), {
+          status,
+          headers: { 'content-type': 'application/json' },
+        }),
+      )
+      const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+      const error = await captureRejection(provider.request({ messages: [], tools: [] }))
+
+      expect(error).toBeInstanceOf(ProviderRequestError)
+      expect(error).toEqual(
+        expect.objectContaining({
+          code,
+          retryable,
+          httpStatus: status,
+          message: `DeepSeek request failed: HTTP ${status}`,
+        }),
+      )
+    },
+  )
+
+  it('DeepSeek provider parses Retry-After seconds into retryAfterMs', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ error: { message: 'rate limited' } }), {
+        status: 429,
+        headers: {
+          'content-type': 'application/json',
+          'retry-after': '2',
+        },
+      }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const error = await captureRejection(provider.request({ messages: [], tools: [] }))
+
+    expect(error).toEqual(
+      expect.objectContaining({
+        code: 'rate-limit',
+        retryable: true,
+        retryAfterMs: 2000,
+      }),
+    )
+  })
+
+  it('DeepSeek provider parses an HTTP-date Retry-After value', async () => {
+    const now = Math.floor(Date.now() / 1000) * 1000
+    vi.spyOn(Date, 'now').mockReturnValue(now)
+    const retryAt = new Date(now + 3000).toUTCString()
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response('rate limited', {
+        status: 429,
+        headers: {
+          'retry-after': retryAt,
+        },
+      }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const error = await captureRejection(provider.request({ messages: [], tools: [] }))
+
+    expect(error).toEqual(expect.objectContaining({ retryAfterMs: 3000 }))
+    vi.restoreAllMocks()
+  })
+
+  it('DeepSeek provider classifies fetch network failures as retryable network errors', async () => {
+    const fetchImpl = vi.fn().mockRejectedValue(new TypeError('network failed'))
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const error = await captureRejection(provider.request({ messages: [], tools: [] }))
+
+    expect(error).toBeInstanceOf(ProviderRequestError)
+    expect(error).toEqual(
+      expect.objectContaining({
+        message: 'network failed',
+        code: 'network',
+        retryable: true,
+      }),
+    )
+  })
+
+  it('DeepSeek provider classifies malformed JSON responses as non-retryable', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response('{not-json', {
+        headers: { 'content-type': 'application/json' },
+      }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const error = await captureRejection(provider.request({ messages: [], tools: [] }))
+
+    expect(error).toBeInstanceOf(ProviderRequestError)
+    expect(error).toEqual(
+      expect.objectContaining({
+        code: 'invalid-response',
+        retryable: false,
+      }),
+    )
+  })
+
+  it('DeepSeek provider reports a request timeout as a provider error', async () => {
+    const fetchImpl = vi.fn(
+      (_input: unknown, init?: { readonly signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          if (!init?.signal) {
+            reject(new Error('missing request signal'))
+            return
+          }
+          init.signal.addEventListener('abort', () => reject(new Error('request aborted')), {
+            once: true,
+          })
+        }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const error = await captureRejection(
+      provider.request({ messages: [], tools: [] }, { timeoutMs: 5 }),
+    )
+
+    expect(error).toBeInstanceOf(ProviderRequestError)
+    expect(error).toEqual(
+      expect.objectContaining({
+        message: 'DeepSeek request timed out after 5ms',
+        code: 'timeout',
+        retryable: true,
+      }),
+    )
+  })
+
+  it('DeepSeek provider streams text, tool-call fragments, and usage from SSE', async () => {
+    const sse = [
+      'data: {"choices":[{"delta":{"content":"你"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"好"}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"echo","arguments":"{\\"value\\":"}}]}}]}\n\n',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"hello\\"}"}}]}}]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":7,"total_tokens":19}}\n\n',
+      'data: [DONE]\n\n',
+    ].join('')
+    const bytes = new TextEncoder().encode(sse)
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        streamResponse([bytes.slice(0, 47), bytes.slice(47, 131), bytes.slice(131)]),
+      )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const events = await collectStream(provider, { messages: [], tools: [echoTool] })
+
+    expect(events).toEqual([
+      { type: 'text-delta', delta: '你' },
+      { type: 'text-delta', delta: '好' },
+      {
+        type: 'tool-call-delta',
+        index: 0,
+        id: 'call-1',
+        name: 'echo',
+        argumentsDelta: '{"value":',
+      },
+      { type: 'tool-call-delta', index: 0, argumentsDelta: '"hello"}' },
+      {
+        type: 'usage',
+        usage: { inputTokens: 12, outputTokens: 7, totalTokens: 19 },
+      },
+    ])
+    const body = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as {
+      stream: boolean
+      stream_options: { include_usage: boolean }
+    }
+    expect(body.stream).toBe(true)
+    expect(body.stream_options).toEqual({ include_usage: true })
+  })
+
+  it('DeepSeek provider includes usage in a non-streaming response', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: 'done' } }],
+          usage: { prompt_tokens: 9, completion_tokens: 4, total_tokens: 13 },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const response = await provider.request({ messages: [], tools: [] })
+
+    expect(response).toEqual({
+      type: 'final',
+      content: 'done',
+      usage: { inputTokens: 9, outputTokens: 4, totalTokens: 13 },
+    })
+  })
+
+  it('DeepSeek streaming maps an external abort to a cancelled provider error', async () => {
+    const fetchImpl = vi.fn(
+      (_input: unknown, init?: { readonly signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('request aborted', 'AbortError')),
+            { once: true },
+          )
+        }),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+    const controller = new AbortController()
+    const collecting = (async () => {
+      for await (const _event of provider.stream(
+        { messages: [], tools: [] },
+        { signal: controller.signal },
+      )) {
+        // The provider abort prevents an event from being emitted.
+      }
+    })()
+
+    await vi.waitFor(() => expect(fetchImpl).toHaveBeenCalledOnce())
+    controller.abort('user')
+    const error = await captureRejection(collecting)
+
+    expect(error).toEqual(
+      expect.objectContaining({
+        code: 'cancelled',
+        retryable: false,
+      }),
     )
   })
 

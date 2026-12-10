@@ -2,10 +2,10 @@
 
 一个小型、可测试、面向学习和后续爬虫任务的 Agent Harness。
 
-项目当前已达成教师要求的最低实现基线，并完成受控爬虫策略层与运行持久化：插件化 Runtime、
-Session、Tool Registry / Runtime、Agent Loop、DeepSeek / Mock Provider、WebSearch、
-WebFetch、Crawler Agent、JSONL Run Store 和基础 TUI。后续方向是通过可插拔能力逐步扩展为
-完整爬虫产品，而不是把业务功能写进 Core。
+项目当前已达成教师要求的最低实现基线，并完成受控爬虫策略层、Task/Run 执行引擎与运行持久化：
+插件化 Runtime、Session、Tool Registry / Runtime、Agent Loop、DeepSeek / Mock Provider、
+WebSearch、WebFetch、Crawler Agent、Task Engine、JSONL Run Store 和基础 TUI。后续方向是通过
+可插拔能力逐步扩展为完整爬虫产品，而不是把业务功能写进 Core。
 
 ## 目录
 
@@ -33,9 +33,9 @@ WebFetch、Crawler Agent、JSONL Run Store 和基础 TUI。后续方向是通过
 - 阶段 0–5：最小实现已落地，但不是完整产品形态。
 - 阶段 6：整理与发布收尾已完成；GitHub Actions 在 Ubuntu、macOS、Windows 通过。
 - 阶段 6 后补充：已修复 DeepSeek 工具调用协议转换问题，真实 DeepSeek + Tavily 搜索可返回结果。详见 [`docs/current-status.md`](docs/current-status.md)。
-- 阶段 A：工程基线与可复现交付已完成；阶段 B：Agent Core 可靠性强化已完成；阶段 C：WebSearch 多后端融合已完成；阶段 D：WebFetch 与 Crawler Tools 已完成；阶段 D1：WebFetch 安全加固已完成；阶段 E：Crawler Agent 策略层已完成；阶段 F：Session / Run 持久化已完成；阶段 G0：Core 契约收口已完成。
-- 当前已具备页面级 Fetch / Parse / Extract，任务级 BFS、范围限制、页面 / 深度限制、去重、限速、有限重试和结构化报告，以及已完成运行的 JSONL 保存、校验加载和审计回放。
-- 阶段 G0 采用方案 A：一次用户输入对应一个 Run 和一个独立 Session；当前仍不支持跨输入上下文，也不支持运行中崩溃恢复、暂停后继续或跨进程任务队列；下一步是阶段 G：LLM 与任务执行鲁棒性。
+- 阶段 A-F、G0-G5 已完成：工程基线、Core 可靠性、多后端搜索、WebFetch、Crawler Agent、Run 持久化、Task 状态/调度/重试、取消/超时、流式输出、usage 和运行指标均已落地。
+- 当前已具备页面级 Fetch / Parse / Extract，任务级 BFS、范围限制、页面 / 深度限制、去重、限速、有限重试和结构化报告，以及 Run / Task 的 JSON 持久化、调度、暂停后安全恢复和审计回放。
+- 阶段 G0 仍采用方案 A：一次用户输入对应一个 Run 和一个独立 Session，因此尚不支持跨输入上下文。G1-G5 已提供 Run 取消/超时、Provider 请求级重试、Task 状态与任务级 retry、单进程调度、安全检查点、流式输出、usage/cost/metrics；跨进程队列和自动崩溃恢复仍不在当前范围。
 - G 之后计划推进 H 可观测性与展示数据契约、I 端到端 Demo 与 TUI 交互、J 图像理解能力。阶段 I 将重新设计页面视觉、工具调用、推理摘要和来源链接展示；阶段 J 只做图片识别，不包含图片生成、视频、音频或文档解析。
 - 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
 
@@ -87,6 +87,7 @@ packages/
   tools-webfetch/        WebFetch、链接解析、正文提取与 Preset Plugin
   crawler-agent/         任务级 BFS、策略控制、报告与 crawl_site Preset
   run-store/             私有 JSONL 运行存储、加载校验和审计回放
+  task-engine/           Task 状态、单进程调度、任务级 retry、检查点与资源预算
   tools-echo/            最小 Echo Preset Plugin，作为插件开发示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出层
@@ -96,6 +97,7 @@ packages/
 
 ```text
 apps/* -> tui-core -> core / runtime / llm / run-store / tools-websearch / tools-webfetch / crawler-agent
+task-engine -> core / runtime / run-store
 run-store -> core / runtime
 crawler-agent -> core / runtime / tools-webfetch
 tools-websearch -> core / runtime
@@ -105,8 +107,9 @@ llm -> core
 core -> runtime
 ```
 
-Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实现。`@crawler-agent/run-store` 是
-私有 workspace，不会发布到 npm；Core 不导入它，也不直接访问文件系统。
+Core 不依赖具体搜索服务、具体模型、具体 UI 或具体存储实现。`@crawler-agent/run-store` 和
+`@crawler-agent/task-engine` 都是私有 workspace，不会发布到 npm；Core 不导入它们，也不直接访问
+文件系统。
 
 ## 核心工作逻辑
 
@@ -373,6 +376,7 @@ packages/
   tools-webfetch/        WebFetch 抓取、解析与正文提取工具
   crawler-agent/         任务级爬虫策略、BFS 与 crawl_site 预设插件
   run-store/             JSONL 运行存储、加载校验与审计回放
+  task-engine/           Task 状态、调度、任务级 retry、检查点与资源预算
   tools-echo/            最小 Echo 插件，作为后续插件开发规范示例
   tui-core/              Harness 组装层与 preset 注册表
   shared/                面向应用的公共导出
@@ -524,23 +528,22 @@ const myPreset = definePlugin('my-tool', (context) => {
 ## 技术方向
 
 按 [`docs/current-roadmap.md`](docs/current-roadmap.md) 与
-[`docs/development-guide.md`](docs/development-guide.md)，阶段 F 与 G0 已完成，后续能力优先级如下：
+[`docs/development-guide.md`](docs/development-guide.md)，阶段 A-F、G0-G5 已完成，后续能力优先级如下：
 
-1. 阶段 G：错误分类、重试、取消、Task / Run 状态、调度、流式输出和成本指标。
-2. 阶段 H：工具调用、公开推理摘要、来源、运行指标和脱敏的稳定展示契约。
-3. 阶段 I：端到端 Demo，以及 TUI 视觉、布局、工具卡片、状态交互和来源链接。
-4. 阶段 J：Provider 中立的图片输入、视觉模型适配、图片识别结果持久化和 TUI 展示；不包含生成能力。
-5. 后续 Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。
+1. 阶段 H：工具调用、公开推理摘要、来源、运行指标和脱敏的稳定展示契约。
+2. 阶段 I：端到端 Demo，以及 TUI 视觉、布局、工具卡片、状态交互、流式展示和来源链接。
+3. 阶段 J：Provider 中立的图片输入、视觉模型适配、图片识别结果持久化和 TUI 展示；不包含生成能力。
+4. 后续 Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。
 
 每次只选择一个小阶段推进。
 
 ## 当前边界与安全说明
 
-当前已实现页面级 WebFetch、任务级 Crawler Agent、已完成运行的 JSONL 持久化，以及方案 A 的 Run 级 Session 契约。WebFetch
+当前已实现页面级 WebFetch、任务级 Crawler Agent、已完成运行的 JSONL 持久化、方案 A 的 Run 级 Session 契约，以及 Provider 错误分类与同 Run 请求级重试。WebFetch
 包含 URL 协议白名单、DNS 结果固定、非公网地址拦截、手动重定向、响应 Content-Type 检查、
 流式大小限制和完整 body 超时。Crawler Agent 增加任务级 URL 队列、origin / host /
 allowlist 范围、深度 / 页面数限制、去重、同 host 请求间隔、有限重试和结构化报告。Run Store
-保存已完成运行的 Session、事件和最终结果，并支持校验加载与审计回放。
+保存已完成运行的 Session、事件和最终结果，并支持校验加载与审计回放；失败 Run 带有结构化错误码、重试标记和尝试次数。
 
 当前仍不是完整爬虫产品，后续还需要：
 

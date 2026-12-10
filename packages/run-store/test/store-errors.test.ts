@@ -7,6 +7,7 @@ import {
   createSession,
   createToolRegistry,
   createToolRuntime,
+  ProviderRequestError,
 } from '@crawler-agent/core/index.js'
 import type {
   AgentEventMap,
@@ -79,6 +80,64 @@ async function persistValidRun(
   return { ids, session, writer, result }
 }
 
+async function persistCancelledRun(
+  store: ReturnType<typeof createJsonlRunStore>,
+  ids: { readonly runId: string; readonly sessionId: string } = {
+    runId: nextId(),
+    sessionId: nextId(),
+  },
+) {
+  const session = createSession(ids.sessionId)
+  const writer = await store.beginRun({ ...ids, session })
+  const loop = createAgentLoop({
+    provider: {
+      async request() {
+        throw new Error('cancelled provider must not be called')
+      },
+    },
+    runtime: createToolRuntime(createToolRegistry()),
+    events: createEventDispatcher<AgentEventMap>(),
+  })
+  const controller = new AbortController()
+  controller.abort('user')
+  const result = await loop.run(session, 'cancelled run', {
+    runId: ids.runId,
+    signal: controller.signal,
+  })
+  await writer.commit(result)
+  return { ids, session, writer, result }
+}
+
+async function persistProviderFailure(
+  store: ReturnType<typeof createJsonlRunStore>,
+  ids: { readonly runId: string; readonly sessionId: string } = {
+    runId: nextId(),
+    sessionId: nextId(),
+  },
+) {
+  const session = createSession(ids.sessionId)
+  const writer = await store.beginRun({ ...ids, session })
+  const loop = createAgentLoop({
+    provider: {
+      async request() {
+        throw new ProviderRequestError('provider unavailable', {
+          code: 'server-error',
+          retryable: true,
+          httpStatus: 503,
+        })
+      },
+    },
+    runtime: createToolRuntime(createToolRegistry()),
+    events: createEventDispatcher<AgentEventMap>(),
+  })
+  const result = await loop.run(session, 'provider failure', {
+    runId: ids.runId,
+    providerRetry: { maxAttempts: 1, baseDelayMs: 0, maxDelayMs: 0, jitter: 'none' },
+  })
+  await writer.commit(result)
+  return { ids, session, writer, result }
+}
+
 async function expectStoreError(
   operation: Promise<unknown>,
   code: RunStoreErrorCode,
@@ -102,6 +161,32 @@ async function updateJsonlFile(
     .map((line) => JSON.parse(line) as Record<string, unknown>)
   records.forEach(update)
   await writeFile(path, `${records.map((record) => JSON.stringify(record)).join('\n')}\n`, 'utf8')
+}
+
+async function updateFailedRun(
+  rootDir: string,
+  ids: { readonly runId: string },
+  update: (value: Record<string, unknown>) => void,
+) {
+  await updateJsonFile(join(rootDir, ids.runId, 'result.json'), update)
+  await updateJsonlFile(join(rootDir, ids.runId, 'session.jsonl'), (record) => {
+    if (record.kind === 'run') {
+      update(record.run as Record<string, unknown>)
+    }
+  })
+}
+
+async function updatePersistedRun(
+  rootDir: string,
+  ids: { readonly runId: string },
+  update: (value: Record<string, unknown>) => void,
+) {
+  await updateJsonFile(join(rootDir, ids.runId, 'result.json'), update)
+  await updateJsonlFile(join(rootDir, ids.runId, 'session.jsonl'), (record) => {
+    if (record.kind === 'run') {
+      update(record.run as Record<string, unknown>)
+    }
+  })
 }
 
 afterEach(async () => {
@@ -392,5 +477,189 @@ describe('jsonl run store errors', () => {
     })
 
     await expectStoreError(store.loadRun(stored.ids.runId), 'inconsistent-run')
+  })
+
+  it('rejects cancelled runs without a valid reason or with terminal payloads', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+
+    const missingReason = await persistCancelledRun(store)
+    await updateJsonFile(join(rootDir, missingReason.ids.runId, 'result.json'), (result) => {
+      delete result.cancelReason
+    })
+    await updateJsonlFile(join(rootDir, missingReason.ids.runId, 'session.jsonl'), (record) => {
+      if (record.kind === 'run') {
+        delete (record.run as Record<string, unknown>).cancelReason
+      }
+    })
+    await expectStoreError(store.loadRun(missingReason.ids.runId), 'invalid-record')
+
+    const withAnswer = await persistCancelledRun(store)
+    await updateJsonFile(join(rootDir, withAnswer.ids.runId, 'result.json'), (result) => {
+      result.answer = 'must not be present'
+    })
+    await updateJsonlFile(join(rootDir, withAnswer.ids.runId, 'session.jsonl'), (record) => {
+      if (record.kind === 'run') {
+        ;(record.run as Record<string, unknown>).answer = 'must not be present'
+      }
+    })
+    await expectStoreError(store.loadRun(withAnswer.ids.runId), 'invalid-record')
+
+    const withError = await persistCancelledRun(store)
+    await updateJsonFile(join(rootDir, withError.ids.runId, 'result.json'), (result) => {
+      result.error = 'must not be present'
+    })
+    await updateJsonlFile(join(rootDir, withError.ids.runId, 'session.jsonl'), (record) => {
+      if (record.kind === 'run') {
+        ;(record.run as Record<string, unknown>).error = 'must not be present'
+      }
+    })
+    await expectStoreError(store.loadRun(withError.ids.runId), 'invalid-record')
+  })
+
+  it('loads legacy failed runs without structured provider metadata', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const stored = await persistProviderFailure(store)
+    await updateFailedRun(rootDir, stored.ids, (result) => {
+      delete result.errorCode
+      delete result.retryable
+      delete result.attempts
+    })
+
+    const loaded = await store.loadRun(stored.ids.runId)
+
+    expect(loaded.result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        error: 'provider unavailable',
+      }),
+    )
+    expect(loaded.result).not.toHaveProperty('errorCode')
+    expect(loaded.result).not.toHaveProperty('retryable')
+    expect(loaded.result).not.toHaveProperty('attempts')
+  })
+
+  it.each([
+    ['errorCode', (result: Record<string, unknown>) => (result.errorCode = 'unsupported')],
+    ['retryable', (result: Record<string, unknown>) => (result.retryable = 'yes')],
+    ['attempts', (result: Record<string, unknown>) => (result.attempts = 0)],
+    ['attempts', (result: Record<string, unknown>) => (result.attempts = 1.5)],
+    ['partial metadata', (result: Record<string, unknown>) => delete result.retryable],
+  ])('rejects failed runs with invalid %s metadata', async (_field, mutate) => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const stored = await persistProviderFailure(store)
+    await updateFailedRun(rootDir, stored.ids, mutate)
+
+    await expectStoreError(store.loadRun(stored.ids.runId), 'invalid-record')
+  })
+
+  it('rejects unknown structured tool error codes', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const stored = await persistValidRun(store)
+    await updateJsonFile(join(rootDir, stored.ids.runId, 'result.json'), (result) => {
+      const toolCalls = result.toolCalls as Array<Record<string, unknown>>
+      const toolResult = toolCalls[0]?.result as Record<string, unknown> | undefined
+      if (toolResult) {
+        toolResult.errorCode = 'unsupported'
+      }
+    })
+
+    await expectStoreError(store.loadRun(stored.ids.runId), 'invalid-record')
+  })
+
+  it('loads legacy completed runs without usage or metrics', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const stored = await persistValidRun(store)
+    await updatePersistedRun(rootDir, stored.ids, (result) => {
+      delete result.usage
+      delete result.metrics
+    })
+
+    const loaded = await store.loadRun(stored.ids.runId)
+
+    expect(loaded.result).not.toHaveProperty('usage')
+    expect(loaded.result).not.toHaveProperty('metrics')
+  })
+
+  it('accepts resource-limit as a structured failed-run error code', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const stored = await persistProviderFailure(store)
+    await updatePersistedRun(rootDir, stored.ids, (result) => {
+      result.errorCode = 'resource-limit'
+      result.retryable = false
+    })
+
+    const loaded = await store.loadRun(stored.ids.runId)
+
+    expect(loaded.result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'resource-limit',
+        retryable: false,
+      }),
+    )
+  })
+
+  it.each([
+    [
+      'negative input tokens',
+      (result: Record<string, unknown>) => {
+        result.usage = { inputTokens: -1 }
+      },
+    ],
+    [
+      'fractional output tokens',
+      (result: Record<string, unknown>) => {
+        result.usage = { outputTokens: 1.5 }
+      },
+    ],
+    [
+      'non-numeric total tokens',
+      (result: Record<string, unknown>) => {
+        result.usage = { totalTokens: '12' }
+      },
+    ],
+    [
+      'negative estimated cost',
+      (result: Record<string, unknown>) => {
+        result.usage = { inputTokens: 1, estimatedCostUsd: -0.1 }
+      },
+    ],
+    [
+      'non-finite estimated cost',
+      (result: Record<string, unknown>) => {
+        result.usage = { inputTokens: 1, estimatedCostUsd: null }
+      },
+    ],
+    [
+      'missing metric',
+      (result: Record<string, unknown>) => {
+        delete (result.metrics as Record<string, unknown>).providerRetries
+      },
+    ],
+    [
+      'negative metric',
+      (result: Record<string, unknown>) => {
+        ;(result.metrics as Record<string, unknown>).toolDurationMs = -1
+      },
+    ],
+    [
+      'fractional metric count',
+      (result: Record<string, unknown>) => {
+        ;(result.metrics as Record<string, unknown>).providerAttempts = 1.5
+      },
+    ],
+  ])('rejects invalid persisted usage or metrics: %s', async (_label, mutate) => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const stored = await persistValidRun(store)
+    await updateJsonFile(join(rootDir, stored.ids.runId, 'result.json'), mutate)
+
+    await expectStoreError(store.loadRun(stored.ids.runId), 'invalid-record')
   })
 })

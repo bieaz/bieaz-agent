@@ -7,6 +7,7 @@ import {
   createSession,
   createToolRegistry,
   createToolRuntime,
+  ProviderRequestError,
 } from '@crawler-agent/core/index.js'
 import type {
   AgentEventMap,
@@ -153,6 +154,190 @@ describe('jsonl run store', () => {
 
     expect(loaded.result.status).toBe(status)
     expect(loaded.result).not.toHaveProperty('answer')
+    expect(loaded.result).toEqual(result)
+  })
+
+  it('persists structured provider failure metadata', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-provider-failure`, sessionId: `${sessionId}-provider-failure` }
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          throw new ProviderRequestError('provider unavailable', {
+            code: 'server-error',
+            retryable: true,
+            httpStatus: 503,
+          })
+        },
+      },
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    const result = await loop.run(session, 'persist a provider failure', {
+      runId: ids.runId,
+      providerRetry: {
+        maxAttempts: 2,
+        baseDelayMs: 0,
+        maxDelayMs: 0,
+        totalBudgetMs: 1_000,
+        jitter: 'none',
+      },
+    })
+    await writer.commit(result)
+    const loaded = await store.loadRun(ids.runId)
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'server-error',
+        retryable: true,
+        attempts: 2,
+      }),
+    )
+    expect(loaded.result).toEqual(result)
+    expect(loaded.events.map((event) => event.type)).toEqual([
+      'agent.started',
+      'agent.step',
+      'provider.attempt.started',
+      'provider.attempt.failed',
+      'provider.retry.scheduled',
+      'provider.attempt.started',
+      'provider.attempt.failed',
+      'agent.failed',
+    ])
+  })
+
+  it('persists usage, estimated cost, and run metrics', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-usage`, sessionId: `${sessionId}-usage` }
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          return {
+            type: 'final',
+            content: 'usage answer',
+            usage: { inputTokens: 8, outputTokens: 5, totalTokens: 13 },
+          }
+        },
+      },
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    const result = await loop.run(session, 'record usage', {
+      runId: ids.runId,
+      costEstimator: () => 0.0042,
+    })
+    await writer.commit(result)
+    const loaded = await store.loadRun(ids.runId)
+
+    expect(result.usage).toEqual({
+      inputTokens: 8,
+      outputTokens: 5,
+      totalTokens: 13,
+      estimatedCostUsd: 0.0042,
+    })
+    expect(result.metrics).toEqual(
+      expect.objectContaining({
+        providerAttempts: 1,
+        providerRetries: 0,
+        toolCalls: 0,
+      }),
+    )
+    expect(loaded.result).toEqual(result)
+  })
+
+  it('persists a cancelled run with its reason and without a fabricated result', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-cancelled`, sessionId: `${sessionId}-cancelled` }
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          throw new Error('cancelled provider must not be called')
+        },
+      },
+      runtime: createToolRuntime(createToolRegistry()),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const controller = new AbortController()
+    controller.abort('user')
+    expect(controller.signal.aborted).toBe(true)
+
+    const result = await loop.run(session, 'cancel this persisted run', {
+      runId: ids.runId,
+      signal: controller.signal,
+    })
+    await writer.commit(result)
+    const loaded = await store.loadRun(ids.runId)
+
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'cancelled',
+        cancelReason: 'user',
+        toolCalls: [],
+      }),
+    )
+    expect(result).not.toHaveProperty('answer')
+    expect(result).not.toHaveProperty('error')
+    expect(loaded.result).toEqual(result)
+    expect(loaded.events.map((event) => event.type)).toEqual(['agent.started', 'agent.cancelled'])
+  })
+
+  it('persists and loads a structured tool timeout result', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-tool-timeout`, sessionId: `${sessionId}-tool-timeout` }
+    const tool: ToolDefinition = {
+      name: 'slow-tool',
+      description: 'Never completes.',
+      parameters: { type: 'object' },
+      execute() {
+        return new Promise(() => undefined)
+      },
+    }
+    let step = 0
+    const provider: Provider = {
+      async request() {
+        step++
+        if (step === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'slow-call', name: 'slow-tool', arguments: {} }],
+          }
+        }
+        return { type: 'final', content: 'timeout observed' }
+      },
+    }
+    const registry = createToolRegistry()
+    registry.register(tool)
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry, 5),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    const result = await loop.run(session, 'observe a tool timeout', { runId: ids.runId })
+    await writer.commit(result)
+    const loaded = await store.loadRun(ids.runId)
+
+    expect(result.status).toBe('completed')
+    expect(result.toolCalls?.[0]?.result).toEqual({
+      content: 'tool timed out after 5ms',
+      isError: true,
+      errorCode: 'timeout',
+    })
     expect(loaded.result).toEqual(result)
   })
 })
