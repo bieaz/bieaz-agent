@@ -1,0 +1,12 @@
+#!/usr/bin/env sh
+set -eu
+
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT_DIR=$(CDPATH= cd -- "$SCRIPT_DIR/../../.." && pwd)
+
+if [ ! -x "$ROOT_DIR/node_modules/.bin/tsx" ]; then
+  printf '%s\n' 'runner: node_modules/.bin/tsx is missing; run npm ci first' >&2
+  exit 127
+fi
+
+exec "$ROOT_DIR/node_modules/.bin/tsx" "$ROOT_DIR/apps/runner/src/index.ts" "$@"
