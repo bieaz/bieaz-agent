@@ -25,6 +25,7 @@ export interface RecordedToolCall {
 export interface RunEventRecord {
   readonly seq: number
   readonly at: string
+  readonly taskId?: string
   readonly runId: string
   readonly type: string
   readonly payload: unknown
@@ -58,6 +59,7 @@ export interface RunMetrics {
 }
 
 interface RunRecordBase {
+  readonly taskId?: string
   readonly runId: string
   readonly sessionId: string
   readonly startedAt: string

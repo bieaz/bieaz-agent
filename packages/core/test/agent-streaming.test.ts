@@ -94,6 +94,7 @@ describe('agent streaming', () => {
       'provider.attempt.started',
       'agent.delta',
       'agent.delta',
+      'provider.attempt.usage',
       'provider.attempt.completed',
       'agent.completed',
     ])

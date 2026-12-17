@@ -131,7 +131,12 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
         ? createSession(sessionId)
         : restoreSession(sessionId, job.checkpoint.sessionRecords)
     const running = await manager.beginRun(job.taskId, runId)
-    const writer = await options.runStore.beginRun({ runId, sessionId, session })
+    const writer = await options.runStore.beginRun({
+      taskId: job.taskId,
+      runId,
+      sessionId,
+      session,
+    })
     const baseline = running.resourceUsage ?? emptyUsage
     const startedAt = now().getTime()
     const checkpoint: AgentRunOptions['checkpoint'] = async (value) => {
@@ -154,6 +159,7 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
 
     try {
       const result = await options.loop.run(session, job.input, {
+        taskId: job.taskId,
         runId,
         signal: controller.signal,
         inputMode: job.checkpoint === undefined ? 'append' : 'existing',

@@ -1,3 +1,4 @@
+import type { TimingBreakdown } from '@crawler-agent/core/index.js'
 import type { RequestInit as UndiciRequestInit, Response as UndiciResponse } from 'undici'
 
 export type WebFetchRequestInit = UndiciRequestInit
@@ -21,20 +22,59 @@ export interface WebFetchClientOptions extends WebFetchDependencies {
   readonly allowedContentTypes?: readonly string[]
 }
 
+export type WebFetchDiagnosticStatus =
+  | 'succeeded'
+  | 'invalid-url'
+  | 'unsafe-address'
+  | 'timeout'
+  | 'too-many-redirects'
+  | 'redirect-missing-location'
+  | 'unsupported-content-type'
+  | 'response-too-large'
+  | 'network-error'
+  | 'parse-error'
+  | 'http-error'
+  | 'empty-body'
+
+export interface WebFetchDiagnostics {
+  readonly status: WebFetchDiagnosticStatus
+  readonly errorCode?: WebFetchDiagnosticStatus
+  readonly statusCode?: number
+  readonly contentType?: string
+  readonly redirectCount: number
+  readonly rawBytes: number
+  readonly parseInputBytes: number
+  readonly parsedBytes: number
+  /**
+   * `connect` is retained in the stable schema. The current fetch adapter
+   * exposes connection establishment and TTFB as one response wait, so that
+   * combined duration is recorded under `ttfb` until a lower-level transport
+   * adapter can split it.
+   */
+  readonly timings: TimingBreakdown
+}
+
 export interface FetchedPage {
   readonly finalUrl: string
   readonly status: number
   readonly contentType?: string
   readonly contentLength?: number
   readonly body: string
+  readonly html?: string
+  readonly text?: string
+  readonly links?: readonly FetchedLink[]
+  readonly artifactRef?: string
   readonly title?: string
   readonly description?: string
   readonly ogTitle?: string
   readonly ogImage?: string
   readonly redirects: readonly string[]
+  readonly diagnostics?: WebFetchDiagnostics
 }
 
 export interface FetchedLink {
   readonly text: string
   readonly href: string
 }
+
+export type { PageQuality, PageQualityStatus } from './page-quality.js'

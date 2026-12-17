@@ -1,5 +1,11 @@
+import { randomUUID } from 'node:crypto'
+import { createRecallObservation } from '@crawler-agent/core/index.js'
+import type { RecallObservation } from '@crawler-agent/core/index.js'
 import type {
+  WebSearchBackendDiagnostic,
   WebSearchClient,
+  WebSearchDiagnostics,
+  WebSearchFallbackReason,
   WebSearchInput,
   WebSearchOutput,
   WebSearchResultItem,
@@ -29,7 +35,7 @@ interface BackendResult {
 }
 
 interface BackendOutcome {
-  readonly name: string
+  readonly diagnostic: WebSearchBackendDiagnostic
   readonly result?: BackendResult
   readonly error?: string
 }
@@ -69,23 +75,32 @@ export class MultiWebSearchClient implements WebSearchClient {
       .map((outcome) => outcome.result)
     const failures = outcomes
       .filter((outcome) => outcome.error !== undefined)
-      .map((outcome) => `${outcome.name}: ${outcome.error}`)
+      .map((outcome) => `${outcome.diagnostic.name}: ${outcome.error}`)
 
     if (failures.length > 0 && this.failurePolicy === 'fail') {
       throw new Error(failures[0])
     }
+    const results = successes.length === 0 ? [] : this.fuse(successes, maxResults)
+    const diagnostics = createDiagnostics(
+      outcomes.map((outcome) => outcome.diagnostic),
+      successes,
+      results,
+      failures.length,
+      this.canonicalizeUrl,
+    )
+
     if (successes.length === 0) {
       if (this.failurePolicy === 'ignore') {
-        return { provider: 'multi', query, results: [] }
+        return { provider: 'multi', query, results: [], diagnostics }
       }
       throw new Error(`all websearch backends failed: ${failures.join('; ')}`)
     }
 
-    const results = this.fuse(successes, maxResults)
     const output: WebSearchOutput = {
       provider: 'multi',
       query,
       results,
+      diagnostics,
       ...(this.failurePolicy === 'degrade' && failures.length > 0 ? { failures } : {}),
     }
     return output
@@ -95,26 +110,51 @@ export class MultiWebSearchClient implements WebSearchClient {
     backend: WebSearchBackend,
     input: WebSearchInput,
   ): Promise<BackendOutcome> {
+    const backendAttemptId = randomUUID()
+    const startedAt = performance.now()
     try {
       const output = await withTimeout(
         backend.client.search(input),
         backend.timeoutMs ?? 5000,
         `${backend.name} timed out`,
       )
+      const results = output.results.map((item) => ({
+        ...item,
+        provider: item.provider ?? backend.name,
+        sourceId: item.sourceId ?? this.canonicalizeUrl(item.url),
+      }))
+      const empty = results.length === 0
       return {
-        name: backend.name,
+        diagnostic: {
+          backendAttemptId,
+          name: backend.name,
+          status: empty ? 'empty' : 'succeeded',
+          durationMs: Math.max(0, performance.now() - startedAt),
+          resultCount: results.length,
+          sourceIds: results.map((item) => item.sourceId ?? item.url),
+          ...(empty ? { errorCode: 'empty-results', fallbackReason: 'empty-results' } : {}),
+        },
         result: {
           name: backend.name,
-          results: output.results.map((item) => ({
-            ...item,
-            provider: item.provider ?? backend.name,
-          })),
+          results,
         },
       }
     } catch (error) {
+      const timedOut = error instanceof BackendTimeoutError
+      const message = error instanceof Error ? error.message : String(error)
+      const errorCode = timedOut ? 'timeout' : 'backend-error'
       return {
-        name: backend.name,
-        error: error instanceof Error ? error.message : String(error),
+        diagnostic: {
+          backendAttemptId,
+          name: backend.name,
+          status: timedOut ? 'timeout' : 'failed',
+          durationMs: Math.max(0, performance.now() - startedAt),
+          resultCount: 0,
+          sourceIds: [],
+          errorCode,
+          fallbackReason: errorCode,
+        },
+        error: message,
       }
     }
   }
@@ -259,6 +299,50 @@ function fuseRrf(
   return ranked
 }
 
+function createDiagnostics(
+  backends: readonly WebSearchBackendDiagnostic[],
+  successes: readonly BackendResult[],
+  results: readonly WebSearchResultItem[],
+  failureCount: number,
+  canonicalizeUrl: (url: string) => string,
+): WebSearchDiagnostics {
+  const discoveredCount = successes.reduce((total, backend) => total + backend.results.length, 0)
+  const uniqueUrls = new Set(
+    successes.flatMap((backend) => backend.results.map((item) => canonicalizeUrl(item.url))),
+  )
+  const droppedReasons: Record<string, number> = {}
+  const duplicateCount = discoveredCount - uniqueUrls.size
+  const limitedCount = uniqueUrls.size - results.length
+  if (duplicateCount > 0) {
+    droppedReasons['duplicate-url'] = duplicateCount
+  }
+  if (limitedCount > 0) {
+    droppedReasons['max-results'] = limitedCount
+  }
+
+  let fallback: WebSearchFallbackReason | undefined
+  if (failureCount > 0 && successes.length > 0) {
+    fallback = 'partial-results'
+  } else if (successes.length === 0) {
+    fallback = 'all-backends-failed'
+  } else if (discoveredCount === 0) {
+    fallback = 'empty-results'
+  }
+
+  const recall: RecallObservation = createRecallObservation({
+    stage: 'search',
+    discoveredCount,
+    retainedCount: results.length,
+    droppedReasons,
+  })
+
+  return {
+    backends,
+    recall,
+    ...(fallback === undefined ? {} : { fallback }),
+  }
+}
+
 function defaultCanonicalizeUrl(url: string): string {
   const trimmed = url.trim()
   try {
@@ -286,10 +370,17 @@ async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: s
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), timeoutMs)
+        timer = setTimeout(() => reject(new BackendTimeoutError(message)), timeoutMs)
       }),
     ])
   } finally {
     clearTimeout(timer)
+  }
+}
+
+class BackendTimeoutError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'BackendTimeoutError'
   }
 }

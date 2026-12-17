@@ -36,7 +36,7 @@ WebSearch、WebFetch、Crawler Agent、Task Engine、JSONL Run Store 和基础 T
 - 阶段 A-F、G0-G5 已完成：工程基线、Core 可靠性、多后端搜索、WebFetch、Crawler Agent、Run 持久化、Task 状态/调度/重试、取消/超时、流式输出、usage 和运行指标均已落地。
 - 当前已具备页面级 Fetch / Parse / Extract，任务级 BFS、范围限制、页面 / 深度限制、去重、限速、有限重试和结构化报告，以及 Run / Task 的 JSON 持久化、调度、暂停后安全恢复和审计回放。
 - 阶段 G0 仍采用方案 A：一次用户输入对应一个 Run 和一个独立 Session，因此尚不支持跨输入上下文。G1-G5 已提供 Run 取消/超时、Provider 请求级重试、Task 状态与任务级 retry、单进程调度、安全检查点、流式输出、usage/cost/metrics；跨进程队列和自动崩溃恢复仍不在当前范围。
-- G 之后计划推进 H 可观测性与展示数据契约、I 端到端 Demo 与 TUI 交互、J 图像理解能力。阶段 I 将重新设计页面视觉、工具调用、推理摘要和来源链接展示；阶段 J 只做图片识别，不包含图片生成、视频、音频或文档解析。
+- G 之后计划先推进 H1 运行证据与 H2 执行/检索质量，再进入 I 端到端 Demo 与 TUI 交互、J 图像理解能力。阶段 I 将重新设计页面视觉、工具调用、推理摘要和来源链接展示；阶段 J 只做图片识别，不包含图片生成、视频、音频或文档解析。
 - 权威进度说明见 [`docs/current-status.md`](docs/current-status.md)。
 
 ## 项目定位
@@ -528,9 +528,10 @@ const myPreset = definePlugin('my-tool', (context) => {
 ## 技术方向
 
 按 [`docs/current-roadmap.md`](docs/current-roadmap.md) 与
-[`docs/development-guide.md`](docs/development-guide.md)，阶段 A-F、G0-G5 已完成，后续能力优先级如下：
+[`docs/development-guide.md`](docs/development-guide.md)，阶段 A-F、G0-G5 和 H1 产品主路径已完成，
+后续能力优先级如下：
 
-1. 阶段 H：工具调用、公开推理摘要、来源、运行指标和脱敏的稳定展示契约。
+1. 阶段 H2：页面快照/分段索引、结果与 artifact 预算、预算档位、去重、受限并行、多阶段检索和来源独立性。
 2. 阶段 I：端到端 Demo，以及 TUI 视觉、布局、工具卡片、状态交互、流式展示和来源链接。
 3. 阶段 J：Provider 中立的图片输入、视觉模型适配、图片识别结果持久化和 TUI 展示；不包含生成能力。
 4. 后续 Safety：`robots.txt`、更完整的域名策略、凭据脱敏和代理 / Cookie 等受控能力。

@@ -234,6 +234,80 @@ describe('multi websearch client', () => {
     expect(output.failures).toEqual(['slow: slow timed out'])
   })
 
+  it('records per-backend diagnostics and search recall without changing result order', async () => {
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'slow',
+          timeoutMs: 1,
+          client: backend('slow', [result('https://example.com/slow')], 20),
+        },
+        {
+          name: 'ok',
+          client: backend('ok', [
+            result('https://example.com/ok'),
+            result('https://example.com/ok#fragment'),
+          ]),
+        },
+      ],
+      strategy: 'order',
+      failurePolicy: 'partial',
+      maxResults: 5,
+    })
+
+    const output = await client.search({ query: 'example' })
+
+    expect(output.results.map((item) => item.url)).toEqual(['https://example.com/ok'])
+    expect(output.diagnostics?.backends).toEqual([
+      expect.objectContaining({
+        name: 'slow',
+        status: 'timeout',
+        backendAttemptId: expect.any(String),
+        durationMs: expect.any(Number),
+        resultCount: 0,
+        sourceIds: [],
+      }),
+      expect.objectContaining({
+        name: 'ok',
+        status: 'succeeded',
+        backendAttemptId: expect.any(String),
+        durationMs: expect.any(Number),
+        resultCount: 2,
+        sourceIds: [expect.any(String), expect.any(String)],
+      }),
+    ])
+    expect(output.diagnostics?.fallback).toBe('partial-results')
+    expect(output.diagnostics?.recall).toEqual(
+      expect.objectContaining({
+        stage: 'search',
+        discoveredCount: 2,
+        retainedCount: 1,
+        droppedReasons: { 'duplicate-url': 1 },
+      }),
+    )
+  })
+
+  it('marks an empty backend result explicitly', async () => {
+    const client = new MultiWebSearchClient({
+      backends: [{ name: 'empty', client: backend('empty', []) }],
+      strategy: 'order',
+      maxResults: 2,
+    })
+
+    const output = await client.search({ query: 'no matches' })
+
+    expect(output.diagnostics?.backends).toEqual([
+      expect.objectContaining({
+        name: 'empty',
+        status: 'empty',
+        errorCode: 'empty-results',
+        fallbackReason: 'empty-results',
+        resultCount: 0,
+      }),
+    ])
+    expect(output.diagnostics?.fallback).toBe('empty-results')
+  })
+
   it('returns an empty result under ignore policy when all backends fail', async () => {
     const client = new MultiWebSearchClient({
       backends: [

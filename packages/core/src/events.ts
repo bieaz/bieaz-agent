@@ -1,32 +1,55 @@
 import type { EventDispatcher } from '@crawler-agent/runtime/index.js'
 import type { AgentErrorCode } from './llm.js'
+import type {
+  ContextComposition,
+  TimingBreakdown,
+  UsageObservation,
+} from './observability/index.js'
 import type { RunCancelReason } from './session/index.js'
+import type { ToolResultObservation } from './tools/types.js'
+
+export interface ToolOutcomeEvent extends ToolResultObservation {
+  readonly taskId?: string
+  readonly runId: string
+  readonly sessionId: string
+  readonly step: number
+  readonly attemptId: string
+  readonly callId: string
+  readonly name: string
+  readonly durationMs: number
+}
 
 export interface AgentEventMap {
   readonly [type: string]: unknown
   readonly 'agent.started': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly input: string
   }
   readonly 'agent.step': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly step: number
   }
   readonly 'agent.delta': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly step: number
+    readonly attemptId: string
     readonly delta: string
   }
   readonly 'agent.completed': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly steps: number
     readonly answer: string
   }
   readonly 'agent.failed': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly error: string
@@ -35,71 +58,94 @@ export interface AgentEventMap {
     readonly attempts: number
   }
   readonly 'agent.cancelled': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly steps: number
     readonly cancelReason: RunCancelReason
   }
+  readonly 'agent.max-steps-reached': {
+    readonly taskId?: string
+    readonly runId: string
+    readonly sessionId: string
+    readonly steps: number
+  }
   readonly 'provider.attempt.started': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly step: number
     readonly attempt: number
+    readonly attemptId: string
     readonly maxAttempts: number
+    readonly contextComposition: ContextComposition
+  }
+  readonly 'provider.attempt.usage': {
+    readonly taskId?: string
+    readonly runId: string
+    readonly sessionId: string
+    readonly step: number
+    readonly attempt: number
+    readonly attemptId: string
+    readonly maxAttempts: number
+    readonly usage: UsageObservation
   }
   readonly 'provider.attempt.completed': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly step: number
     readonly attempt: number
+    readonly attemptId: string
     readonly maxAttempts: number
     readonly durationMs: number
+    readonly usage: UsageObservation
+    readonly timingBreakdown: TimingBreakdown
   }
   readonly 'provider.attempt.failed': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly step: number
     readonly attempt: number
+    readonly attemptId: string
     readonly maxAttempts: number
     readonly durationMs: number
+    readonly timingBreakdown: TimingBreakdown
     readonly errorCode: AgentErrorCode
     readonly retryable: boolean
     readonly httpStatus?: number
     readonly retryAfterMs?: number
   }
   readonly 'provider.retry.scheduled': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
     readonly step: number
     readonly attempt: number
+    readonly attemptId: string
     readonly nextAttempt: number
     readonly retryDelayMs: number
     readonly errorCode: AgentErrorCode
     readonly httpStatus?: number
   }
   readonly 'tool.called': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
+    readonly step: number
+    readonly attemptId: string
     readonly callId: string
     readonly name: string
   }
-  readonly 'tool.completed': {
-    readonly runId: string
-    readonly sessionId: string
-    readonly callId: string
-    readonly name: string
-    readonly durationMs: number
-  }
-  readonly 'tool.failed': {
-    readonly runId: string
-    readonly sessionId: string
-    readonly callId: string
-    readonly name: string
-    readonly durationMs: number
-  }
+  readonly 'tool.completed': ToolOutcomeEvent
+  readonly 'tool.failed': ToolOutcomeEvent
   readonly 'tool.cancelled': {
+    readonly taskId?: string
     readonly runId: string
     readonly sessionId: string
+    readonly step: number
+    readonly attemptId: string
     readonly callId: string
     readonly name: string
     readonly durationMs: number

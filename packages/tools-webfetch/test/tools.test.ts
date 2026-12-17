@@ -1,15 +1,94 @@
-import { describe, expect, it } from 'vitest'
-import { createToolExecutor, createToolRegistry } from '@crawler-agent/core/index.js'
+import { describe, expect, it, vi } from 'vitest'
+import {
+  createToolExecutor,
+  createToolRegistry,
+  toolRegistryToken,
+  type ToolArtifactStore,
+  type ToolExecutionOptions,
+} from '@crawler-agent/core/index.js'
+import { createContext, createEventDispatcher } from '@crawler-agent/runtime/index.js'
 import {
   createExtractContentTool,
+  createFetchPageTool,
   createParseLinksTool,
   extractContent,
   parseLinks,
   WebFetchClient,
   webFetchPreset,
 } from '../src/index.js'
+import { PageSnapshotCache } from '../src/page-snapshot.js'
 
 const publicDns = async () => [{ address: '93.184.216.34', family: 4 }]
+
+const RICH_HTML = `<!doctype html>
+<html lang="en">
+  <head>
+    <title>Deep research article</title>
+    <meta name="description" content="A detailed description" />
+    <script>const hidden = 'SHOULD_NOT_APPEAR'</script>
+  </head>
+  <body>
+    <nav aria-label="Main navigation">
+      <a href="/home">Home</a>
+    </nav>
+    <main>
+      <article>
+        <h1>Research title</h1>
+        <h2>Method</h2>
+        <p>中文正文 and English text with BODY-MARKER.</p>
+        <table><tr><th>Metric</th><th>Value</th></tr><tr><td>Recall</td><td>97%</td></tr></table>
+        <ul><li>List item alpha</li><li>List item beta</li></ul>
+        <section id="footnotes"><h2>Footnotes</h2><p>Footnote marker FN-1.</p></section>
+        <section id="appendix"><h2>Appendix</h2><p>Appendix marker APP-1.</p></section>
+      </article>
+    </main>
+    <nav aria-label="Pagination"><a rel="next" href="/article?page=2">Next page</a></nav>
+  </body>
+</html>`
+
+function htmlResponse(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: { 'content-type': 'text/html; charset=utf-8' },
+  })
+}
+
+class MemoryArtifactStore implements ToolArtifactStore {
+  readonly values = new Map<string, string>()
+
+  async put(content: string) {
+    const bytes = Buffer.byteLength(content, 'utf8')
+    const ref = `.artifacts/sha256/test/artifact-${this.values.size + 1}.txt`
+    this.values.set(ref, content)
+    return {
+      ref,
+      bytes,
+      estimatedTokens: Math.ceil(bytes / 4),
+      status: 'created' as const,
+      dedupeReason: 'new-content' as const,
+    }
+  }
+
+  async get(ref: string): Promise<string> {
+    const content = this.values.get(ref)
+    if (content === undefined) {
+      throw new Error(`missing artifact: ${ref}`)
+    }
+    return content
+  }
+}
+
+function createFetchToolExecutor(
+  client: WebFetchClient,
+  options: {
+    readonly snapshotCache?: PageSnapshotCache
+    readonly maxTextBytes?: number
+  } = {},
+) {
+  const registry = createToolRegistry()
+  registry.register(createFetchPageTool(client, options))
+  return createToolExecutor(registry)
+}
 
 describe('parseLinks', () => {
   it('parses links, resolves relative URLs, removes hash, and deduplicates', () => {
@@ -39,6 +118,13 @@ describe('extractContent', () => {
   it('extracts selector text', () => {
     const html = `<div><p>First</p><p>Second</p></div>`
     expect(extractContent({ html, selector: 'p' })).toBe('First Second')
+  })
+
+  it('excludes script and style content when extracting a selector', () => {
+    const html =
+      '<main><script>SHOULD_NOT_APPEAR</script><style>.hiddenStyle{}</style><p>Visible text</p></main>'
+
+    expect(extractContent({ html, selector: 'main' })).toBe('Visible text')
   })
 })
 
@@ -82,4 +168,269 @@ describe('webfetch tools', () => {
     })
     expect(result.result.content).toBe('Hello')
   })
+
+  it('returns a bounded default fetch_page payload with snapshot, segments, quality, and recall', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(htmlResponse(RICH_HTML))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache({ maxEntries: 4, maxBytes: 100_000 })
+    const executor = createFetchToolExecutor(client, {
+      snapshotCache: cache,
+      maxTextBytes: 2_000,
+    })
+
+    const execution = await executor.execute({
+      id: 'fetch-default',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/article' },
+    })
+    const payload = JSON.parse(execution.result.content) as Record<string, any>
+
+    expect(execution.result.isError).toBeUndefined()
+    expect(payload.snapshotId).toMatch(/^snap_/)
+    expect(payload.finalUrl).toBe('https://example.com/article')
+    expect(payload.title).toBe('Deep research article')
+    expect(payload.description).toBe('A detailed description')
+    expect(payload.text).toContain('BODY-MARKER')
+    expect(payload.text).toContain('中文正文')
+    expect(payload.navigation.links).toEqual(
+      expect.arrayContaining([
+        { text: 'Home', href: 'https://example.com/home' },
+        { text: 'Next page', href: 'https://example.com/article?page=2' },
+      ]),
+    )
+    expect(payload.segmentIndex.recoveryRef).toBe(`snapshot:${payload.snapshotId}#index`)
+    expect(payload.segmentIndex.byKind).toMatchObject({
+      body: expect.any(Number),
+      heading: expect.any(Number),
+      table: expect.any(Number),
+      list: expect.any(Number),
+      footnote: expect.any(Number),
+      appendix: expect.any(Number),
+      metadata: expect.any(Number),
+      navigation: expect.any(Number),
+      pagination: expect.any(Number),
+      link: expect.any(Number),
+    })
+    for (const kind of [
+      'body',
+      'heading',
+      'table',
+      'list',
+      'footnote',
+      'appendix',
+      'metadata',
+      'navigation',
+      'pagination',
+      'link',
+    ]) {
+      expect(payload.segmentIndex.byKind[kind]).toBeGreaterThan(0)
+    }
+    expect(payload.artifactRef).toMatch(/^webfetch:sha256:/)
+    expect(payload.pageQuality).toMatchObject({ status: 'ok' })
+    expect(payload.recall.fetch).toMatchObject({
+      stage: 'fetch',
+      discoveredCount: 1,
+      retainedCount: 1,
+    })
+    expect(payload.recall.extract).toMatchObject({ stage: 'extract' })
+    expect(payload.recall.context).toMatchObject({ stage: 'context' })
+    expect(payload.recall.fetch.droppedReasons).toEqual({})
+    expect(payload.truncated).toBe(false)
+    expect(payload).not.toHaveProperty('html')
+    expect(payload).not.toHaveProperty('body')
+    expect(execution.result.content).not.toContain('<table>')
+    expect(execution.result.content).not.toContain('<main>')
+    expect(execution.result.content).not.toContain('SHOULD_NOT_APPEAR')
+    expect(execution.result.artifactRefs).toContain(payload.artifactRef)
+    expect(execution.result.segmentRefs?.length).toBeGreaterThan(0)
+    expect(execution.result.diagnostics).toMatchObject({
+      snapshotId: payload.snapshotId,
+      recall: expect.objectContaining({ stage: 'fetch' }),
+    })
+    expect(execution.result.truncated).toBe(false)
+    expect(execution.result.terminationReason).toBe('completed')
+  })
+
+  it('shares one snapshot across preset fetch, link parsing, and content extraction', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(htmlResponse(RICH_HTML))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const context = createContext(createEventDispatcher())
+    await context.use(webFetchPreset({ client }))
+    const registry = context.require(toolRegistryToken)
+    const executor = createToolExecutor(registry)
+
+    const fetched = await executor.execute({
+      id: 'fetch-shared',
+      name: 'fetch_page',
+      arguments: { url: 'https://EXAMPLE.com:443/article#intro' },
+    })
+    const payload = JSON.parse(fetched.result.content) as Record<string, any>
+    const snapshotId = String(payload.snapshotId)
+
+    const parsed = await executor.execute({
+      id: 'links-shared',
+      name: 'parse_links',
+      arguments: { snapshotId },
+    })
+    const extracted = await executor.execute({
+      id: 'extract-shared',
+      name: 'extract_content',
+      arguments: { snapshotId, selector: '#footnotes' },
+    })
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(payload.finalUrl).toBe('https://example.com/article')
+    expect(parsed.result.content).toContain('https://example.com/home')
+    expect(parsed.result.diagnostics).toMatchObject({ snapshotId })
+    expect(extracted.result.content).toContain('Footnote marker FN-1')
+    expect(extracted.result.diagnostics).toMatchObject({ snapshotId })
+    await context.dispose()
+  })
+
+  it('keeps raw HTML out of default payloads and persists it only on explicit opt-in', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(htmlResponse(RICH_HTML))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache({ maxEntries: 4, maxBytes: 100_000 })
+    const executor = createFetchToolExecutor(client, { snapshotCache: cache })
+    const store = new MemoryArtifactStore()
+    const executionOptions: ToolExecutionOptions = { artifactStore: store }
+
+    const first = await executor.execute(
+      {
+        id: 'fetch-no-raw',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/article' },
+      },
+      executionOptions,
+    )
+    const firstPayload = JSON.parse(first.result.content) as Record<string, any>
+
+    expect(store.values.size).toBe(0)
+    expect(firstPayload.artifactRef).toMatch(/^webfetch:sha256:/)
+    expect(firstPayload).not.toHaveProperty('rawHtml')
+    expect(firstPayload).not.toHaveProperty('rawHtmlArtifactRef')
+
+    const second = await executor.execute(
+      {
+        id: 'fetch-raw',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/article', retainRawHtml: true },
+      },
+      executionOptions,
+    )
+    const secondPayload = JSON.parse(second.result.content) as Record<string, any>
+    const storedRef = String(secondPayload.rawHtmlArtifactRef)
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    expect(store.values.size).toBe(1)
+    expect(storedRef).toMatch(/^\.artifacts\/sha256\//)
+    expect(await store.get(storedRef)).toBe(RICH_HTML)
+    expect(second.result.artifactRefs).toContain(storedRef)
+    expect(second.result.content).not.toContain('<main>')
+  })
+
+  it('records the complete extracted text before fetch_page applies its context budget', async () => {
+    const bodyText = '0123456789'.repeat(1_100)
+    const html = `<html><body><main><p>${bodyText}</p></main></body></html>`
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(htmlResponse(html)),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache({ maxEntries: 2, maxBytes: 200_000 })
+    const executor = createFetchToolExecutor(client, {
+      snapshotCache: cache,
+      maxTextBytes: 80,
+    })
+
+    const execution = await executor.execute({
+      id: 'fetch-full-text',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/full-text' },
+    })
+    const payload = JSON.parse(execution.result.content) as Record<string, any>
+
+    expect(payload.recall.context.discoveredCount).toBe(Buffer.byteLength(bodyText, 'utf8'))
+    expect(payload.recall.context.retainedCount).toBeLessThan(
+      payload.recall.context.discoveredCount,
+    )
+    expect(payload.textTruncated).toBe(true)
+  })
+
+  it('bounds extracted text and records context-budget omissions in recall', async () => {
+    const bodyText = 'a'.repeat(500)
+    const largeHtml = `<html><head><title>Large hidden source</title><script>${'secret'.repeat(10_000)}</script></head><body><main><p>${bodyText}</p></main></body></html>`
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(htmlResponse(largeHtml)),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache({ maxEntries: 2, maxBytes: 200_000 })
+    const executor = createFetchToolExecutor(client, {
+      snapshotCache: cache,
+      maxTextBytes: 80,
+    })
+
+    const execution = await executor.execute({
+      id: 'fetch-large',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/large' },
+    })
+    const payload = JSON.parse(execution.result.content) as Record<string, any>
+
+    expect(Buffer.byteLength(payload.text, 'utf8')).toBeLessThanOrEqual(80)
+    expect(payload.textTruncated).toBe(true)
+    expect(payload.truncated).toBe(true)
+    expect(payload.recall.context.discoveredCount).toBeGreaterThan(
+      payload.recall.context.retainedCount,
+    )
+    expect(payload.recall.context.droppedReasons).toHaveProperty('content-budget')
+    expect(execution.result.content).not.toContain('secretsecret')
+    expect(Buffer.byteLength(execution.result.content, 'utf8')).toBeLessThan(5_000)
+    expect(execution.result.truncated).toBe(true)
+    expect(execution.result.terminationReason).toBe('size-limit')
+  })
+
+  it.each([
+    [
+      'captcha',
+      '<html><head><title>Security check</title></head><body><form action="/challenge"><input name="captcha" placeholder="Enter captcha" /><button>Continue</button></form></body></html>',
+      200,
+    ],
+    [
+      'anti-bot',
+      '<html><head><title>Access denied</title></head><body><h1>Access denied</h1><p>Verify you are human to continue.</p></body></html>',
+      200,
+    ],
+    [
+      'login-required',
+      '<html><head><title>Sign in</title></head><body><form action="/login"><input name="email" type="email" /><input name="password" type="password" /><button>Log in</button></form><p>Sign in to continue.</p></body></html>',
+      200,
+    ],
+    ['empty', '', 200],
+    ['http-error', '<article><h1>Missing</h1><p>Not found.</p></article>', 404],
+  ] as const)(
+    'surfaces %s page quality and records the fetch loss in recall',
+    async (expectedStatus, body, status) => {
+      const client = new WebFetchClient({
+        fetchImpl: vi.fn().mockResolvedValue(htmlResponse(body, status)),
+        resolveHostname: publicDns,
+      })
+      const executor = createFetchToolExecutor(client, {
+        snapshotCache: new PageSnapshotCache({ maxEntries: 2, maxBytes: 20_000 }),
+      })
+
+      const execution = await executor.execute({
+        id: `fetch-${expectedStatus}`,
+        name: 'fetch_page',
+        arguments: { url: `https://example.com/${expectedStatus}` },
+      })
+      const payload = JSON.parse(execution.result.content) as Record<string, any>
+
+      expect(payload.pageQuality).toMatchObject({
+        status: expectedStatus,
+        reason: expect.any(String),
+      })
+      expect(payload.recall.fetch.retainedCount).toBe(0)
+      expect(Object.keys(payload.recall.fetch.droppedReasons).length).toBeGreaterThan(0)
+    },
+  )
 })

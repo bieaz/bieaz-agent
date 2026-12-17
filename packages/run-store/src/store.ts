@@ -1,16 +1,24 @@
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import { restoreSession } from '@crawler-agent/core/index.js'
+import { redactValue, restoreSession } from '@crawler-agent/core/index.js'
 import type {
   AgentRunResult,
   RunEventRecord,
   RunRecord,
   SessionRecord,
 } from '@crawler-agent/core/index.js'
+import { getArtifact, listArtifactRefs, putArtifact, removeArtifact } from './artifacts.js'
 import { RunStoreError } from './errors.js'
-import type { JsonlRunStore, RunWriter, StoredRun } from './types.js'
+import { createRunTrace, isRunTrace, serializeRunTrace } from './trace.js'
+import type {
+  ArtifactCleanupResult,
+  JsonlRunStore,
+  RunTrace,
+  RunWriter,
+  StoredRun,
+} from './types.js'
 
 export interface JsonlRunStoreOptions {
   readonly rootDir: string
@@ -19,6 +27,7 @@ export interface JsonlRunStoreOptions {
 const sessionFileName = 'session.jsonl'
 const eventsFileName = 'events.jsonl'
 const resultFileName = 'result.json'
+const traceFileName = 'trace.json'
 
 export function createJsonlRunStore(options: JsonlRunStoreOptions): JsonlRunStore {
   const runsRoot = options.rootDir
@@ -39,6 +48,7 @@ export function createJsonlRunStore(options: JsonlRunStoreOptions): JsonlRunStor
         async commit(result) {
           await commitRun(
             runsRoot,
+            input.taskId,
             input.runId,
             input.sessionId,
             input.runId,
@@ -54,6 +64,11 @@ export function createJsonlRunStore(options: JsonlRunStoreOptions): JsonlRunStor
       return loadRun(runsRoot, runId)
     },
 
+    async loadTrace(runId): Promise<RunTrace> {
+      assertValidRunId(runId)
+      return (await loadRun(runsRoot, runId)).trace
+    },
+
     async replayRun(runId, replayOptions = {}): Promise<StoredRun> {
       assertValidRunId(runId)
       const storedRun = await loadRun(runsRoot, runId)
@@ -62,11 +77,99 @@ export function createJsonlRunStore(options: JsonlRunStoreOptions): JsonlRunStor
       }
       return storedRun
     },
+
+    async put(content) {
+      return putArtifact(runsRoot, content)
+    },
+
+    async get(ref): Promise<string> {
+      return getArtifact(runsRoot, ref)
+    },
+
+    async cleanupOrphanedArtifacts(): Promise<ArtifactCleanupResult> {
+      return cleanupOrphanedArtifacts(runsRoot)
+    },
   }
+}
+
+async function cleanupOrphanedArtifacts(runsRoot: string): Promise<ArtifactCleanupResult> {
+  const artifactRefs = await listArtifactRefs(runsRoot)
+  let entries
+  try {
+    entries = await readdir(runsRoot, { withFileTypes: true })
+  } catch (cause) {
+    if (isFileNotFound(cause)) {
+      return { scanned: 0, removed: [], retained: [] }
+    }
+    throw new RunStoreError('invalid-record', 'failed to inspect run store root', { cause })
+  }
+
+  const referenced = new Set<string>()
+  for (const entry of entries) {
+    if (entry.name === '.artifacts') {
+      continue
+    }
+    if (!entry.isDirectory() || !isValidRunId(entry.name)) {
+      throw new RunStoreError(
+        'invalid-record',
+        `cannot clean artifacts because ${JSON.stringify(entry.name)} is not a valid run directory`,
+      )
+    }
+
+    let storedRun: StoredRun
+    try {
+      storedRun = await loadRun(runsRoot, entry.name)
+    } catch (cause) {
+      throw new RunStoreError(
+        'invalid-record',
+        `cannot clean artifacts because run ${entry.name} could not be loaded`,
+        { cause },
+      )
+    }
+    for (const ref of collectReferencedArtifacts(storedRun)) {
+      referenced.add(ref)
+    }
+  }
+
+  const removed: string[] = []
+  const retained: string[] = []
+  for (const ref of artifactRefs) {
+    if (referenced.has(ref)) {
+      retained.push(ref)
+      continue
+    }
+    await removeArtifact(runsRoot, ref)
+    removed.push(ref)
+  }
+  return { scanned: artifactRefs.length, removed, retained }
+}
+
+function collectReferencedArtifacts(storedRun: StoredRun): readonly string[] {
+  const refs = new Set<string>()
+  for (const tool of storedRun.trace.toolCalls) {
+    for (const ref of tool.artifactRefs) {
+      refs.add(ref)
+    }
+  }
+  for (const recorded of storedRun.result.toolCalls ?? []) {
+    for (const ref of recorded.result.artifactRefs ?? []) {
+      refs.add(ref)
+    }
+  }
+  for (const record of storedRun.session.records()) {
+    if (record.kind !== 'message' || record.message.role !== 'tool') {
+      continue
+    }
+    for (const ref of record.message.artifactRefs ?? []) {
+      refs.add(ref)
+    }
+  }
+  return [...refs]
 }
 
 async function commitRun(
   runsRoot: string,
+  taskId: string | undefined,
   runId: string,
   sessionId: string,
   writerRunId: string,
@@ -74,6 +177,16 @@ async function commitRun(
   result: AgentRunResult,
 ): Promise<void> {
   assertCommittableResult(result, runId, sessionId, writerRunId, sessionRecords)
+  assertTaskAssociation(taskId, result)
+
+  const sanitizedSessionRecords = sanitizeForPersistence(sessionRecords)
+  const sanitizedResult = sanitizeForPersistence(result)
+  assertCommittableResult(sanitizedResult, runId, sessionId, writerRunId, sanitizedSessionRecords)
+  const trace = createRunTrace({
+    runId,
+    sessionRecords: sanitizedSessionRecords,
+    result: sanitizedResult,
+  })
 
   const runDirectory = join(runsRoot, runId)
   const finalPaths = finalFilePaths(runDirectory)
@@ -82,6 +195,7 @@ async function commitRun(
     session: `${finalPaths.session}${temporarySuffix}`,
     events: `${finalPaths.events}${temporarySuffix}`,
     result: `${finalPaths.result}${temporarySuffix}`,
+    trace: `${finalPaths.trace}${temporarySuffix}`,
   }
   let createdRunDirectory = false
 
@@ -90,13 +204,15 @@ async function commitRun(
     await mkdir(runDirectory)
     createdRunDirectory = true
     await Promise.all([
-      writeFile(temporaryPaths.session, serializeJsonl(sessionRecords), 'utf8'),
-      writeFile(temporaryPaths.events, serializeJsonl(result.events ?? []), 'utf8'),
-      writeFile(temporaryPaths.result, `${JSON.stringify(result, null, 2)}\n`, 'utf8'),
+      writeFile(temporaryPaths.session, serializeJsonl(sanitizedSessionRecords), 'utf8'),
+      writeFile(temporaryPaths.events, serializeJsonl(sanitizedResult.events ?? []), 'utf8'),
+      writeFile(temporaryPaths.result, `${JSON.stringify(sanitizedResult, null, 2)}\n`, 'utf8'),
+      writeFile(temporaryPaths.trace, serializeRunTrace(trace), 'utf8'),
     ])
     await rename(temporaryPaths.session, finalPaths.session)
     await rename(temporaryPaths.events, finalPaths.events)
     await rename(temporaryPaths.result, finalPaths.result)
+    await rename(temporaryPaths.trace, finalPaths.trace)
   } catch (cause) {
     if (cause instanceof RunStoreError) {
       throw cause
@@ -106,9 +222,11 @@ async function commitRun(
         temporaryPaths.session,
         temporaryPaths.events,
         temporaryPaths.result,
+        temporaryPaths.trace,
         finalPaths.session,
         finalPaths.events,
         finalPaths.result,
+        finalPaths.trace,
       ])
     }
     throw new RunStoreError('write-failed', `failed to write run ${runId}`, { cause })
@@ -168,13 +286,63 @@ async function loadRun(runsRoot: string, runId: string): Promise<StoredRun> {
 
   assertConsistentRun(runId, session.id, sessionRecords, events, result)
 
+  const expectedTrace = createRunTrace({ runId, sessionRecords, result })
+  const trace = await loadTraceFile(paths.trace, runId, result.sessionId, expectedTrace)
+
   return {
     runId,
     sessionId: result.sessionId,
     session,
     events,
     result,
+    trace,
   }
+}
+
+async function loadTraceFile(
+  tracePath: string,
+  runId: string,
+  sessionId: string,
+  expectedTrace: RunTrace,
+): Promise<RunTrace> {
+  let traceText: string
+  try {
+    traceText = await readFile(tracePath, 'utf8')
+  } catch (cause) {
+    if (isFileNotFound(cause)) {
+      return expectedTrace
+    }
+    throw new RunStoreError('invalid-record', `failed to read trace for run ${runId}`, { cause })
+  }
+
+  let trace: unknown
+  try {
+    trace = JSON.parse(traceText)
+  } catch (cause) {
+    throw new RunStoreError('invalid-record', `trace.json for run ${runId} is malformed`, { cause })
+  }
+
+  if (!isRunTrace(trace, runId, sessionId) || !isDeepStrictEqual(trace, expectedTrace)) {
+    throw new RunStoreError(
+      'invalid-record',
+      `trace.json for run ${runId} is not a faithful derivation of authoritative files`,
+    )
+  }
+
+  return trace
+}
+
+function assertTaskAssociation(taskId: string | undefined, result: AgentRunResult): void {
+  if (taskId !== undefined && result.taskId !== taskId) {
+    throw new RunStoreError(
+      'inconsistent-run',
+      `result task id ${JSON.stringify(result.taskId)} does not match writer task id ${JSON.stringify(taskId)}`,
+    )
+  }
+}
+
+function sanitizeForPersistence<T>(value: T): T {
+  return redactValue(value) as T
 }
 
 function assertCommittableResult(
@@ -343,7 +511,8 @@ function isMessage(value: unknown): boolean {
       typeof value.toolCallId === 'string' &&
       typeof value.name === 'string' &&
       typeof value.content === 'string' &&
-      (value.isError === undefined || typeof value.isError === 'boolean')
+      (value.isError === undefined || typeof value.isError === 'boolean') &&
+      isToolResultMetadata(value)
     )
   }
   return false
@@ -365,14 +534,42 @@ function isToolResult(value: unknown): boolean {
   if (
     !isObject(value) ||
     typeof value.content !== 'string' ||
-    (value.isError !== undefined && typeof value.isError !== 'boolean')
+    (value.isError !== undefined && typeof value.isError !== 'boolean') ||
+    !isToolResultMetadata(value)
   ) {
     return false
   }
-  if (value.errorCode === undefined) {
-    return true
+  return (
+    value.sources === undefined ||
+    (Array.isArray(value.sources) && value.sources.every(isToolResultSource))
+  )
+}
+
+function isToolResultMetadata(value: Record<string, unknown>): boolean {
+  if (
+    value.errorCode !== undefined &&
+    (!isToolErrorCode(value.errorCode) || value.isError !== true)
+  ) {
+    return false
   }
-  return isToolErrorCode(value.errorCode) && value.isError === true
+  if (
+    (value.rawResultBytes !== undefined && !isNonNegativeInteger(value.rawResultBytes)) ||
+    (value.providerContextBytes !== undefined &&
+      !isNonNegativeInteger(value.providerContextBytes)) ||
+    (value.estimatedTokens !== undefined && !isNonNegativeInteger(value.estimatedTokens)) ||
+    (value.truncated !== undefined && typeof value.truncated !== 'boolean') ||
+    (value.terminationReason !== undefined && !isToolTerminationReason(value.terminationReason)) ||
+    (value.artifactRefs !== undefined && !isStringArray(value.artifactRefs)) ||
+    (value.segmentRefs !== undefined && !isStringArray(value.segmentRefs)) ||
+    (value.contentDigest !== undefined && !isContentDigest(value.contentDigest)) ||
+    (value.contentSummary !== undefined && !isBoundedContentSummary(value.contentSummary)) ||
+    (value.duplicate !== undefined && value.duplicate !== 'exact' && value.duplicate !== 'near') ||
+    (value.duplicateOf !== undefined && typeof value.duplicateOf !== 'string') ||
+    (value.duplicateSimilarity !== undefined && !isUnitIntervalNumber(value.duplicateSimilarity))
+  ) {
+    return false
+  }
+  return true
 }
 
 function isToolErrorCode(value: unknown): boolean {
@@ -380,8 +577,57 @@ function isToolErrorCode(value: unknown): boolean {
     value === 'timeout' ||
     value === 'invalid-input' ||
     value === 'not-found' ||
-    value === 'execution-error'
+    value === 'execution-error' ||
+    value === 'artifact-error'
   )
+}
+
+function isToolTerminationReason(value: unknown): boolean {
+  return (
+    value === 'completed' ||
+    value === 'error' ||
+    value === 'timeout' ||
+    value === 'cancelled' ||
+    value === 'truncated' ||
+    value === 'size-limit' ||
+    value === 'time-limit'
+  )
+}
+
+function isToolResultSource(value: unknown): boolean {
+  if (!isObject(value) || typeof value.sourceId !== 'string' || value.sourceId.length === 0) {
+    return false
+  }
+  const stringFields = ['title', 'url', 'finalUrl', 'domain', 'publishedAt', 'snippet', 'provider']
+  if (
+    stringFields.some((field) => value[field] !== undefined && typeof value[field] !== 'string')
+  ) {
+    return false
+  }
+  return (
+    (value.score === undefined || isFiniteNumber(value.score)) &&
+    (value.rank === undefined || isNonNegativeInteger(value.rank))
+  )
+}
+
+function isStringArray(value: unknown): value is readonly string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === 'string')
+}
+
+function isContentDigest(value: unknown): value is string {
+  return typeof value === 'string' && /^sha256:[0-9a-f]{64}$/.test(value)
+}
+
+function isBoundedContentSummary(value: unknown): value is string {
+  return typeof value === 'string' && Buffer.byteLength(value, 'utf8') <= 512
+}
+
+function isUnitIntervalNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value)
 }
 
 function isRecordedToolCall(value: unknown): boolean {
@@ -544,20 +790,26 @@ function isTimestamp(value: unknown): value is string {
 }
 
 function assertValidRunId(runId: string): void {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)) {
+  if (!isValidRunId(runId)) {
     throw new RunStoreError('invalid-run-id', `invalid run id: ${JSON.stringify(runId)}`)
   }
+}
+
+function isValidRunId(runId: string): boolean {
+  return /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(runId)
 }
 
 function finalFilePaths(runDirectory: string): {
   readonly session: string
   readonly events: string
   readonly result: string
+  readonly trace: string
 } {
   return {
     session: join(runDirectory, sessionFileName),
     events: join(runDirectory, eventsFileName),
     result: join(runDirectory, resultFileName),
+    trace: join(runDirectory, traceFileName),
   }
 }
 

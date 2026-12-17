@@ -1,4 +1,5 @@
 import type {
+  ProcessToolResultOptions,
   ToolCall,
   ToolExecutionContext,
   ToolExecutionOptions,
@@ -6,6 +7,7 @@ import type {
   ToolResult,
 } from './types.js'
 import type { ToolRegistry } from './registry.js'
+import { processToolResult } from './results.js'
 
 export interface ToolExecution {
   readonly call: ToolCall
@@ -26,6 +28,7 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
     async execute(call, options = {}) {
       const started = performance.now()
       const effectiveTimeoutMs = Math.max(0, options.timeoutMs ?? timeoutMs)
+      const resultOptions = resolveResultOptions(options)
       const executionController = new AbortController()
       const externalSignal = options.signal
       const onExternalAbort = () => executionController.abort(externalSignal?.reason)
@@ -39,12 +42,12 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
         throwIfExecutionCancelled(executionController.signal, externalSignal)
         const tool = registry.get(call.name)
         if (!tool) {
-          return failure(call, `tool not found: ${call.name}`, started)
+          return finalizeFailure(call, `tool not found: ${call.name}`, started, resultOptions)
         }
         assertObject(call.arguments)
         const validationError = validateArguments(call.arguments, tool.parameters)
         if (validationError) {
-          return failure(call, validationError, started)
+          return finalizeFailure(call, validationError, started, resultOptions)
         }
         throwIfExecutionCancelled(executionController.signal, externalSignal)
         let timedOut = false
@@ -55,8 +58,9 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
         const context: ToolExecutionContext = {
           signal: executionController.signal,
           timeoutMs: effectiveTimeoutMs,
+          ...(options.artifactStore === undefined ? {} : { artifactStore: options.artifactStore }),
         }
-        const result = await waitForTool(
+        const rawResult = await waitForTool(
           Promise.resolve().then(() => tool.execute(call.arguments, context)),
           executionController.signal,
           () =>
@@ -64,15 +68,24 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
               ? new ToolTimeoutError(effectiveTimeoutMs)
               : new ToolExecutionCancelledError(externalSignal?.reason),
         )
+        const result =
+          resultOptions === undefined
+            ? rawResult
+            : await processToolResult(rawResult, resultOptions)
         return { call, result, durationMs: performance.now() - started }
       } catch (error) {
         if (error instanceof ToolExecutionCancelledError) {
           throw error
         }
         if (error instanceof ToolTimeoutError) {
-          return failure(call, error.message, started, 'timeout')
+          return finalizeFailure(call, error.message, started, resultOptions, 'timeout')
         }
-        return failure(call, error instanceof Error ? error.message : String(error), started)
+        return finalizeFailure(
+          call,
+          error instanceof Error ? error.message : String(error),
+          started,
+          resultOptions,
+        )
       } finally {
         clearTimeout(timer)
         externalSignal?.removeEventListener('abort', onExternalAbort)
@@ -93,16 +106,39 @@ export function createToolRuntime(registry: ToolRegistry, timeoutMs = 5000): Too
   }
 }
 
-function failure(
+async function finalizeFailure(
   call: ToolCall,
   message: string,
   started: number,
+  resultOptions: ProcessToolResultOptions | undefined,
   errorCode?: ToolResult['errorCode'],
-): ToolExecution {
+): Promise<ToolExecution> {
+  const rawResult: ToolResult = {
+    content: message,
+    isError: true,
+    ...(errorCode === undefined ? {} : { errorCode }),
+  }
+  const result =
+    resultOptions === undefined ? rawResult : await processToolResult(rawResult, resultOptions)
   return {
     call,
-    result: { content: message, isError: true, ...(errorCode === undefined ? {} : { errorCode }) },
+    result,
     durationMs: performance.now() - started,
+  }
+}
+
+function resolveResultOptions(options: ToolExecutionOptions): ProcessToolResultOptions | undefined {
+  if (
+    options.resultBudget === undefined &&
+    options.artifactStore === undefined &&
+    options.deduplicator === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(options.resultBudget ?? {}),
+    ...(options.artifactStore === undefined ? {} : { artifactStore: options.artifactStore }),
+    ...(options.deduplicator === undefined ? {} : { deduplicator: options.deduplicator }),
   }
 }
 

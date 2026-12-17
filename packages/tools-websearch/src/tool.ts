@@ -24,8 +24,15 @@ export function createWebSearchTool(client: WebSearchClient): ToolDefinition {
           ? input.maxResults
           : 5
       const output = await client.search({ query, maxResults })
+      const content = JSON.stringify(output, null, 2)
       return {
-        content: JSON.stringify(output, null, 2),
+        content,
+        rawResultBytes: Buffer.byteLength(content, 'utf8'),
+        providerContextBytes: Buffer.byteLength(content, 'utf8'),
+        truncated: false,
+        terminationReason: 'completed',
+        artifactRefs: [],
+        ...(output.diagnostics === undefined ? {} : { diagnostics: output.diagnostics }),
       }
     },
   }

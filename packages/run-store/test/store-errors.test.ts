@@ -467,6 +467,36 @@ describe('jsonl run store errors', () => {
     await expectStoreError(store.loadRun(snapshotRun.ids.runId), 'inconsistent-run')
   })
 
+  it('rejects invalid, inconsistent, and unredacted persisted traces', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+
+    const wrongVersion = await persistValidRun(store)
+    await updateJsonFile(join(rootDir, wrongVersion.ids.runId, 'trace.json'), (trace) => {
+      trace.schemaVersion = 2
+    })
+    await expectStoreError(store.loadTrace(wrongVersion.ids.runId), 'invalid-record')
+
+    const wrongSequence = await persistValidRun(store)
+    await updateJsonFile(join(rootDir, wrongSequence.ids.runId, 'trace.json'), (trace) => {
+      const events = trace.events as Record<string, unknown>[]
+      if (events[1] !== undefined) {
+        events[1].seq = 99
+      }
+    })
+    await expectStoreError(store.loadRun(wrongSequence.ids.runId), 'invalid-record')
+
+    const unredacted = await persistValidRun(store)
+    await updateJsonFile(join(rootDir, unredacted.ids.runId, 'trace.json'), (trace) => {
+      const events = trace.events as Record<string, unknown>[]
+      const payload = events[0]?.payload as Record<string, unknown> | undefined
+      if (payload !== undefined) {
+        payload.input = 'Bearer raw-trace-secret'
+      }
+    })
+    await expectStoreError(store.loadTrace(unredacted.ids.runId), 'invalid-record')
+  })
+
   it('rejects a final answer inconsistent with the Session', async () => {
     const rootDir = await createTemporaryDirectory()
     const store = createJsonlRunStore({ rootDir })

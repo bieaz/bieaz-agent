@@ -3,24 +3,31 @@ import { createToolRegistry, toolRegistryToken } from '@crawler-agent/core/index
 import type { Plugin, ServiceToken } from '@crawler-agent/runtime/index.js'
 import type { ToolRegistry } from '@crawler-agent/core/index.js'
 import type { WebFetchClient } from './client.js'
+import { PageSnapshotCache } from './page-snapshot.js'
 import { createExtractContentTool, createFetchPageTool, createParseLinksTool } from './tools.js'
 
 export interface WebFetchPresetOptions {
   readonly client: WebFetchClient
   readonly registryToken?: ServiceToken<ToolRegistry>
+  readonly snapshotCache?: PageSnapshotCache
 }
 
 export function webFetchPreset(options: WebFetchPresetOptions): Plugin {
   const registryToken = options.registryToken ?? toolRegistryToken
-  return definePlugin('webfetch', (context) => {
-    const registry = context.get(registryToken) ?? createToolRegistry()
-    if (!context.has(registryToken)) {
-      context.set(registryToken, registry)
-    }
-    registry.register(createFetchPageTool(options.client))
-    registry.register(createParseLinksTool())
-    registry.register(createExtractContentTool())
-  })
+  const snapshotCache = options.snapshotCache ?? new PageSnapshotCache()
+  return definePlugin(
+    'webfetch',
+    (context) => {
+      const registry = context.get(registryToken) ?? createToolRegistry()
+      if (!context.has(registryToken)) {
+        context.set(registryToken, registry)
+      }
+      registry.register(createFetchPageTool(options.client, { snapshotCache }))
+      registry.register(createParseLinksTool(snapshotCache))
+      registry.register(createExtractContentTool(snapshotCache))
+    },
+    { dispose: () => snapshotCache.clear() },
+  )
 }
 
 export function createWebFetchPresetDescriptor(): {

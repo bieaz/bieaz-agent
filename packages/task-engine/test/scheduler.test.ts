@@ -394,6 +394,30 @@ describe('task scheduler', () => {
         toolCalls: 1,
       }),
     )
+    expect(completed.runIds).toHaveLength(2)
+    const [failedTrace, completedTrace] = await Promise.all(
+      completed.runIds.map((runId) => environment.runStore.loadTrace(runId)),
+    )
+    expect(failedTrace).toEqual(
+      expect.objectContaining({
+        taskId: 'usage-task',
+        runId: completed.runIds[0],
+        status: 'failed',
+      }),
+    )
+    expect(completedTrace).toEqual(
+      expect.objectContaining({
+        taskId: 'usage-task',
+        runId: completed.runIds[1],
+        status: 'completed',
+      }),
+    )
+    for (const trace of [failedTrace, completedTrace]) {
+      expect(trace.events.every((event) => event.taskId === 'usage-task')).toBe(true)
+      for (const event of trace.events) {
+        expect(event.payload).toEqual(expect.objectContaining({ taskId: 'usage-task' }))
+      }
+    }
     await scheduler.dispose()
   })
 

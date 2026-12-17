@@ -1,0 +1,846 @@
+# 阶段 H：可观测性与执行质量实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 先建立带版本、可关联、可脱敏的运行证据，量化“原始结果 → 抽取 → 上下文 → Provider → 最终答案”的证据召回和资源损耗；再在保留页面快照、导航和可恢复 artifact 的前提下，降低无效 Token、重复调用、超时和低质量页面消耗，同时不降低答案正确率。
+
+**Architecture:** H1 把 Session/Events/Result 作为权威事实，在 Core 固化 Provider/UI 中立的事件、usage 状态、attempt 关联、上下文组成、分段时间、来源、召回观测和脱敏契约，由 RunStore 持久化带 schema version 的派生 trace；Runner 适配器只转换协议和结果。H2 在工具结果信封、页面快照与分段索引、Run 级预算、上下文投影、受限多阶段检索和有界只读并行上优化执行，不把 Bench 或 Research Agent 的语义判断写入产品代码。
+
+**Tech Stack:** TypeScript 7、Node.js 22+、ESM、Vitest、npm workspaces、JSONL、现有 Core/Runtime/Task Engine/RunStore/WebSearch/WebFetch。
+
+**Spec:** [`docs/development-guide.md`](../../development-guide.md) 的「阶段 H：可观测性与执行质量」
+
+**Progress:** [`docs/progress/0017-phase-h-observability-efficiency.md`](../../progress/0017-phase-h-observability-efficiency.md)
+
+## Global Constraints
+
+- H1 必须先验收，再开始 H2；不能同时改变观测口径和优化目标。
+- Runner 是外部调用方。产品代码不得出现 Bench ID、题目 ID、评分脚本或测试数据特判。
+- `apps/tui` 在 H1/H2 中保持冻结，不修改页面、布局或交互。
+- Core 不依赖 Runner、TUI、具体日志系统、具体存储或具体搜索服务。
+- 不保存、请求或暴露模型隐藏思维链；只允许公开的步骤、状态、进度摘要和来源。
+- Provider 未报告 usage 时保持“未知”，不得写为真实 `0`。
+- Runner `output_error`、产品执行失败和答案语义错误必须分别分类。
+- 临时凭据、Bearer token、带签名 URL 和敏感 header 必须在持久化/输出前脱敏。
+- 旧 Run/Task 记录缺少新增字段时仍可加载；新记录的新增结构化字段必须严格校验。
+- `session.jsonl`、`events.jsonl`、`result.json` 是权威事实；trace 是带 `schemaVersion` 的派生、可重建视图，不能让 trace 成为唯一事实来源。
+- Task → Run → Step → Provider attempt → Tool call → Source 必须使用稳定 ID 关联；Provider attempt 使用 `attemptId`，流式 delta 必须携带 `attemptId` 以抑制重试造成的重复显示。
+- 每次 Provider 请求必须记录系统提示、消息、工具 schema、工具结果和投影后内容的字节/Token 估算；同时记录原始结果大小、进入 Provider 的大小和最终答案可用证据数量。
+- H1 只观测检索、抽取、上下文和来源召回，不能把“最终答案正确”写成产品自证字段；答案正确性仍由 Bench 评分或人工标注决定。
+- H2 第一版使用确定性截断、摘要和引用，不额外调用模型做全量上下文摘要。
+- 原始 HTML、页面快照、分段正文和大结果可以存 artifact，但不能默认、反复进入 Provider 上下文；默认上下文必须保留指向完整页面和导航的恢复路径。
+- 页面质量是排序和诊断信号，不是无条件删除规则；表格、列表、脚注、附录、分页和导航链接不能被默认提取策略静默丢弃。
+- H2 至少提供 `balanced` 和 `high-recall` 两个通用预算档位；档位是产品配置，不是 Bench 分支。预算同时覆盖次数、字节、估算 Token 和时间。
+- 多阶段检索最多进行一次显式、增量的后续发现轮次；只读工具并行必须仅限相互独立的调用，使用有界并发和确定性合并顺序，同 host 抓取、限流和依赖调用保持串行。
+- 精确重复和近似重复必须分别识别；重复结果应可解释地复用、跳过或降权，不能静默伪装成新证据。
+- H 不实现 Research Agent 的 claim ledger、来源冲突判定、引用验证、跨 Run 研究记忆或最终答案可信度认证；这些属于独立 Research 方案，不能借 H2 优化之名混入。
+- 不新增 workspace，除非实现时出现独立依赖、配置、发布或生命周期；优先演进现有 Core、RunStore、搜索和抓取包。
+- 没有用户明确批准，不执行 `git commit`、`git push`、分支合并或历史修改。
+
+## Review Focus
+
+- **未知 usage：** Provider 缺失 usage、Provider 明确返回零 usage、部分 attempt 成功但最终失败，三种情况必须能从 trace 区分。
+- **证据召回断层：** 搜索召回、抓取成功率、抽取召回、上下文投影召回和最终答案可用证据必须分别可观测；不能只用“Token 降低”证明优化有效。
+- **重试与流式重复：** Provider attempt 失败后重试时，delta、usage、耗时和错误必须绑定同一 `attemptId`，消费者不能把旧 attempt 的增量拼入新 attempt。
+- **敏感数据泄漏：** 错误消息、工具参数、搜索结果 URL、附件签名链接和 Runner stderr 都可能携带凭据，脱敏不能只覆盖 `authorization` header。
+- **跨层归因：** 同一 Run 可能经历 Task retry、Provider retry 和多次 Tool call；不能把不同层级的 attempt 计数混在一起，也不能丢失父级关联。
+- **大页面与重复动作：** 页面正文、导航、链接、原始 HTML、分段索引和 artifact 引用是不同数据；同一 URL/query 的精确或近似重复必须在进入 Provider 前被识别。
+- **隐藏证据损失：** 只按正文相似度或固定长度截断会丢掉表格、脚注、附录、分页入口和导航链接；H2 验收必须验证这些区域仍可发现和恢复。
+- **提前结束的正确性：** H2 触发最终收束时必须保留来源和不确定性，不能把“预算耗尽”伪装成“任务成功且答案完整”。
+- **并行副作用：** 只读并行结果合并后必须保持稳定顺序；失败、超时、限流和同 host 调用不能被并行化改变语义或绕过 Crawler 限速。
+
+---
+
+## File Structure
+
+### H1
+
+- Create: `packages/core/src/observability/contracts.ts` — usage 状态、公开来源、进度、错误和 trace 视图的规划边界；最终名称在 Task 1 的契约测试中确定。
+- Create: `packages/core/src/observability/redaction.ts` — 字符串、对象、URL 和错误信息的统一脱敏。
+- Create: `packages/core/src/observability/metrics.ts` — 上下文组成、分段耗时、原始/投影大小和证据召回观测的纯函数与类型。
+- Create: `packages/core/test/observability-contract.test.ts` — 契约序列化、usage 状态、trace schema version、attemptId 和脱敏测试。
+- Modify: `packages/core/src/events.ts` — 补齐关联字段、attemptId、公开进度、来源、上下文组成、分段耗时和 `max-steps-reached` 事件。
+- Modify: `packages/core/src/agent/agent.ts`、`packages/core/src/agent/types.ts` — 传播 Task/Step/attempt/调用关联、上下文组成、终止事件和 agent 侧耗时。
+- Modify: `packages/core/src/session/session.ts` — RunRecord 的 usage 状态、trace 摘要兼容字段和旧记录兼容。
+- Modify: `packages/core/src/tools/types.ts`、`packages/core/src/tools/executor.ts` — 工具结果状态、原始/投影大小、截断、终止原因、artifact 引用和诊断元数据。
+- Modify: `packages/tools-websearch/src/types.ts`、`multi.ts`、`tool.ts` — 后端 attempt、timeout/fallback/空结果、搜索召回和来源标识。
+- Modify: `packages/tools-webfetch/src/types.ts`、`client.ts`、`tools.ts` — HTTP/空内容/重定向/内容类型诊断和 DNS/连接/TTFB/下载/解析分段时间；页面反爬分类留到 H2。
+- Modify: `packages/run-store/src/types.ts`、`store.ts`、`test/store.test.ts` — 持久派生 trace、schema version、加载视图、大小统计和严格校验。
+- Modify: `packages/task-engine/src/scheduler.ts`、`manager.ts`、`types.ts` — 把 taskId 与 Run 证据稳定关联。
+- Modify: `apps/runner/src/index.ts`、`apps/runner/test/*.test.ts` — Runner 协议转换、trace 输出和 `output_error` 防护；该目录要求 Runner 分支已合入。
+- Modify: `packages/core/src/index.ts`、`packages/tools-websearch/src/index.ts`、`packages/tools-webfetch/src/index.ts`、`packages/run-store/src/index.ts` — 公开导出。
+
+### H2
+
+- Create: `packages/core/src/tools/results.ts` — 工具结果信封、预算、截断和 artifact 引用。
+- Create: `packages/core/src/context/projector.ts` — Provider 请求前的上下文压缩/投影。
+- Create: `packages/core/test/tool-results.test.ts`、`context-projector.test.ts` — 结果预算、截断、旧结果压缩测试。
+- Create: `packages/tools-webfetch/src/page-quality.ts` — 页面可用性分类、提取结果构造和页面质量信号。
+- Create: `packages/tools-webfetch/src/page-snapshot.ts` — Run 内页面快照缓存、原始 HTML artifact 引用和复用键。
+- Create: `packages/tools-webfetch/src/segment-index.ts` — 正文、标题层级、表格/列表、脚注/附录、元数据、导航和链接的分段索引。
+- Create: `packages/tools-webfetch/test/page-quality.test.ts`、`page-snapshot.test.ts`、`segment-index.test.ts` — 可用性、缓存复用、分段、导航保留和召回测试。
+- Modify: `packages/core/src/agent/agent.ts`、`types.ts` — Run 级搜索/抓取/上下文/时间预算、预算档位、多阶段检索和有界只读并行。
+- Modify: `packages/core/src/tools/types.ts`、`executor.ts` — 跨调用 Run 状态、去重 key 和预算上下文。
+- Modify: `packages/tools-websearch/src/tool.ts`、`packages/tools-webfetch/src/tools.ts`、`extract.ts`、`parse.ts` — 搜索/抓取去重、快照复用、分段结果和有界提取。
+- Modify: `packages/tools-websearch/src/multi.ts`、`types.ts` — 来源排序、后端 fallback 信号、来源独立性和结果去重。
+- Modify: `packages/crawler-agent/src/agent.ts`、`types.ts`、`packages/crawler-agent/test/agent.test.ts` — 将重定向 hop 纳入预算视角，并保持同 host 请求串行。
+- Modify: `packages/run-store/src/store.ts`、`types.ts` — artifact 写入、读取、引用校验、去重和清理边界。
+- Modify: `packages/tui-core/src/harness.ts` — 只透传 H2 配置，不增加 UI 行为。
+- Modify: `packages/core/test/agent-*.test.ts`、`packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/*.test.ts` — 行为与集成测试，覆盖预算档位、多阶段、并行和召回。
+
+---
+
+## H1：可观测性与运行证据
+
+### Task 1: 固化观测/脱敏契约与兼容边界
+
+**Files:**
+
+- Create: `packages/core/src/observability/contracts.ts`
+- Create: `packages/core/src/observability/redaction.ts`
+- Create: `packages/core/src/observability/metrics.ts`
+- Create: `packages/core/test/observability-contract.test.ts`
+- Modify: `packages/core/src/index.ts`
+
+**Interfaces:**
+
+- Produces: 一个 usage 状态判别联合，明确区分 `reported`、`not-reported` 和真实零值；一个递归脱敏入口，接受未知值并返回可安全序列化的同构值。
+- Produces: 公开 trace 视图只依赖 Run/Task 的稳定 ID、事件序号、时间、类型和脱敏 payload；trace 带 `schemaVersion`，并明确声明其由 Session/Events/Result 派生。
+- Produces: 事件和 trace 可表达 `taskId → runId → step → attemptId → callId → sourceId` 的父子关系；具体类型名在这些测试中确定后再从 Core 导出。
+- Produces: 可复用的上下文组成、分段时间和证据召回观测结构：至少包含系统提示、消息历史、tool schema、tool result 的字节/Token 估算，以及 search/fetch/extract/context 各阶段发现数、保留数、丢弃数和原因。
+- Constraint: 该任务不决定 Runner 文件格式，也不决定 UI 类型名。
+
+- [ ] **Step 1: 写失败的契约和脱敏测试**
+
+在 `packages/core/test/observability-contract.test.ts` 覆盖以下精确行为：
+
+```ts
+expect(classifyUsage(undefined)).toEqual({ status: 'not-reported', reason: 'provider-omitted' })
+expect(classifyUsage({ inputTokens: 0, outputTokens: 0 })).toEqual({
+  status: 'reported',
+  usage: { inputTokens: 0, outputTokens: 0 },
+})
+expect(
+  redactValue({
+    authorization: 'Bearer secret-token',
+    url: 'https://example.com/file?X-Amz-Signature=abc&name=ok',
+    nested: ['api_key=sk-live-123'],
+  }),
+).toEqual({
+  authorization: '[REDACTED]',
+  url: 'https://example.com/file?X-Amz-Signature=[REDACTED]&name=ok',
+  nested: ['api_key=[REDACTED]'],
+})
+expect(TRACE_SCHEMA_VERSION).toBe(1)
+expect(createTraceHeader({ runId: 'run-1', sessionId: 'session-1' })).toMatchObject({
+  schemaVersion: 1,
+  source: 'session-events-result',
+})
+expect(
+  createRecallObservation({
+    stage: 'extract',
+    discoveredCount: 10,
+    retainedCount: 4,
+    droppedReasons: { 'outside-main-text': 6 },
+  }),
+).toMatchObject({ stage: 'extract', recall: 0.4, discoveredCount: 10, retainedCount: 4 })
+```
+
+同时断言：脱敏结果可被 `JSON.stringify`；未知对象不会保留循环引用；错误消息中的 `Bearer ...` 被移除；签名参数名大小写不敏感；attempt 关联结构在 Provider retry 后仍保持唯一；上下文组成中的各分项可相加，原始大小不小于进入 Provider 的大小。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/core/test/observability-contract.test.ts`
+Expected: FAIL，因为契约和脱敏入口尚不存在。
+
+- [ ] **Step 3: 实现最小契约和脱敏入口**
+
+实现递归对象处理、敏感 key 匹配、Bearer/API key 文本匹配和 URL 查询参数脱敏。usage 判别必须使用显式状态字段，不能通过 `undefined` 隐式推导出所有场景。trace header 必须带版本和派生来源；召回结构只描述“发现了什么、保留了什么、为何丢弃”，不判断最终答案真假。只导出测试需要的公开类型与函数。
+
+- [ ] **Step 4: 运行测试确认通过**
+
+Run: `npx vitest run packages/core/test/observability-contract.test.ts`
+Expected: PASS。
+
+- [ ] **Step 5: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/core`
+Expected: PASS。向用户报告契约名称和兼容策略；获得明确批准后才提交。
+
+### Task 2: 补齐关联标识、终止事件和 tool 结果元数据
+
+**Files:**
+
+- Modify: `packages/core/src/events.ts`
+- Modify: `packages/core/src/agent/agent.ts:120-390`
+- Modify: `packages/core/src/agent/types.ts:1-55`
+- Modify: `packages/core/src/tools/types.ts`
+- Modify: `packages/core/src/tools/executor.ts`
+- Modify: `packages/core/src/session/session.ts`
+- Test: `packages/core/test/agent-loop.test.ts`
+- Test: `packages/core/test/agent-control.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 1 的 usage/脱敏契约。
+- Produces: `AgentRunOptions` 可选 `taskId`；事件和 RunRecord 可关联 `taskId`、`runId`、`sessionId`、`step`、`attemptId` 和 `callId`。
+- Produces: Provider attempt 事件和 `agent.delta` 携带同一 `attemptId`；重试不会把前一个 attempt 的流式增量混入当前 attempt。
+- Produces: 每次 Provider 请求记录上下文组成（系统提示、消息历史、tool schema、tool result、投影总量）和分段耗时（排队、Provider 请求、流式、工具、解析、artifact I/O、重试等待）。
+- Produces: 工具完成/失败事件包含原始结果字节数、进入后续上下文的字节数、是否截断、终止原因、artifact 引用和结构化诊断；工具被取消仍不伪造结果。
+- Produces: 达到最大步数时发出明确事件，且最终 Run 状态仍为 `max-steps-reached`。
+
+- [ ] **Step 1: 扩展现有事件顺序测试**
+
+在 `packages/core/test/agent-loop.test.ts` 断言一个两步成功 Run 的事件顺序包含完整结束事件，并在 `maxSteps: 1` 场景断言：
+
+```ts
+expect(result.events?.map((event) => event.type)).toContain('agent.max-steps-reached')
+expect(result.status).toBe('max-steps-reached')
+expect(result.events?.at(-1)?.type).toBe('agent.max-steps-reached')
+```
+
+工具成功事件至少断言 `step`、`callId`、`rawResultBytes`、`providerContextBytes`、`truncated: false` 和 `terminationReason`；取消场景继续断言没有 `tool.completed` 或伪造 Tool Result。再让 Provider 在第一次 attempt 产生 delta 后超时并在第二次 attempt 成功，断言所有 delta 和 usage 都带有正确的 `attemptId`，而 trace 中的 `provider.attempt.failed`、`provider.retry.scheduled` 和 `provider.attempt.completed` 可按同一关系链排序。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/core/test/agent-loop.test.ts packages/core/test/agent-control.test.ts`
+Expected: FAIL，新增字段和事件尚未实现。
+
+- [ ] **Step 3: 实现事件和 RunRecord 关联**
+
+只在 AgentLoop 已知边界填充字段，不从时间戳反推 step/attempt。`attemptId` 在每次真正调用 Provider 时生成并贯穿 started/delta/usage/completed/failed；TaskScheduler 后续传入 `taskId`，直接调用 AgentLoop 时 `taskId` 可为空。Provider 请求前由上下文边界计算组成和投影大小；工具执行边界记录原始结果、进入 Provider 的大小和 artifact 引用。RunRecord 增加向后兼容字段，旧记录不要求补齐。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run packages/core/test/agent-loop.test.ts packages/core/test/agent-control.test.ts`
+Expected: PASS。
+
+- [ ] **Step 5: 运行 Core 回归**
+
+Run: `npx vitest run packages/core/test`
+Expected: PASS。
+
+- [ ] **Step 6: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/core`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 3: 结构化 WebSearch 和 WebFetch 诊断
+
+**Files:**
+
+- Modify: `packages/tools-websearch/src/types.ts`
+- Modify: `packages/tools-websearch/src/multi.ts`
+- Modify: `packages/tools-websearch/src/tool.ts`
+- Test: `packages/tools-websearch/test/multi.test.ts`
+- Test: `packages/tools-websearch/test/websearch.test.ts`
+- Modify: `packages/tools-webfetch/src/types.ts`
+- Modify: `packages/tools-webfetch/src/client.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Test: `packages/tools-webfetch/test/client.test.ts`
+- Test: `packages/tools-webfetch/test/tools.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 2 的 ToolResult 诊断元数据。
+- Produces: 每个 WebSearch 后端 attempt 包含稳定 `backendAttemptId`、name、status、duration、errorCode、fallbackReason、resultCount 和来源 ID；空搜索结果有显式 empty 原因。
+- Produces: WebSearch 可记录搜索阶段召回观测：后端返回数、去重后保留数、被过滤数和原因；该观测不判断来源真假。
+- Produces: WebFetch 结果区分 timeout、HTTP error、unsupported content type、empty body 和成功，并记录 redirect 次数、原始字节、进入解析的字节及 DNS/connect/TTFB/download/parse 分段时间。
+- Produces: WebFetch 的原始 HTML、解析文本、导航链接和后续可恢复 artifact 引用是不同字段；页面反爬/登录分类留到 H2。
+- Constraint: 旧 `WebSearchOutput.failures` 继续兼容；新增诊断不改变原有搜索结果排序。
+
+- [ ] **Step 1: 写失败的后端诊断测试**
+
+在 `packages/tools-websearch/test/multi.test.ts` 增加一个成功后端和一个超时后端，断言：
+
+```ts
+expect(output.diagnostics?.backends).toEqual([
+  expect.objectContaining({
+    name: 'slow',
+    status: 'timeout',
+    backendAttemptId: expect.any(String),
+  }),
+  expect.objectContaining({
+    name: 'ok',
+    status: 'succeeded',
+    resultCount: 1,
+    backendAttemptId: expect.any(String),
+  }),
+])
+expect(output.diagnostics?.fallback).toBe('partial-results')
+expect(output.diagnostics?.recall).toEqual(
+  expect.objectContaining({
+    stage: 'search',
+    discoveredCount: expect.any(Number),
+    retainedCount: expect.any(Number),
+  }),
+)
+```
+
+在 `packages/tools-webfetch/test/client.test.ts` 增加 timeout、HTTP 404、重定向和空 body 场景，断言错误类型或返回结果包含稳定的诊断原因、`redirects`、原始字节数和分段时间，且不包含响应 header 或原始凭据。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/tools-websearch/test packages/tools-webfetch/test`
+Expected: FAIL，因为结构化 diagnostics 尚不存在。
+
+- [ ] **Step 3: 实现诊断元数据**
+
+捕获每个后端自己的错误和耗时，不用一个字符串覆盖全部失败。WebFetch 只记录安全的 URL、状态码、内容类型、重定向数量、字节数、分段时间和类别，不持久化 header。搜索/抓取召回只记录数量与过滤原因，不把“来源看起来可信”写成事实。保证异常仍按现有 failure policy 抛出或降级。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run packages/tools-websearch/test packages/tools-webfetch/test`
+Expected: PASS。
+
+- [ ] **Step 5: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/tools-websearch -w @crawler-agent/tools-webfetch`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 4: 持久 Run trace、usage 状态和 Task 关联
+
+**Files:**
+
+- Modify: `packages/run-store/src/types.ts`
+- Modify: `packages/run-store/src/store.ts`
+- Modify: `packages/run-store/src/index.ts`
+- Test: `packages/run-store/test/store.test.ts`
+- Test: `packages/run-store/test/store-errors.test.ts`
+- Modify: `packages/task-engine/src/types.ts`
+- Modify: `packages/task-engine/src/scheduler.ts`
+- Modify: `packages/task-engine/src/manager.ts`
+- Test: `packages/task-engine/test/scheduler.test.ts`
+- Test: `packages/task-engine/test/store.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 1 的 usage 状态和 trace 契约、Task 2 的事件关联、Task 3 的工具诊断。
+- Produces: RunStore 在每次 Run 提交后写入带 `schemaVersion` 的派生 trace，终态包括 `completed`、`failed`、`cancelled` 和 `max-steps-reached`；`loadRun()` 返回统一的 trace 视图，不需要消费方手工拼接 Session/Events/Result，原始三文件仍是权威来源。
+- Produces: TaskScheduler 启动 Run 时传入 `taskId`；Task trace 可反查到全部 runIds，Run trace 可反查唯一 taskId。
+- Produces: 新 Run 缺少 usage 时带 `not-reported` 状态；旧 Run 缺少该字段仍可加载。
+- Produces: trace 可按 Task/Run/Step/Provider attempt/Tool call/Source 关联，并包含上下文组成、分段时间、原始/投影大小、证据召回观测、trace 文件大小和 artifact 占用比。
+
+- [ ] **Step 1: 写失败的持久化和兼容测试**
+
+扩展 `packages/run-store/test/store.test.ts`：
+
+```ts
+const loaded = await store.loadRun(runId)
+expect(loaded.trace.runId).toBe(runId)
+expect(loaded.trace.sessionId).toBe(sessionId)
+expect(loaded.trace.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5])
+expect(loaded.trace.usage.status).toBe('not-reported')
+expect(loaded.trace.schemaVersion).toBe(1)
+expect(loaded.trace.authoritativeSources).toEqual(['session.jsonl', 'events.jsonl', 'result.json'])
+expect(loaded.trace.size.traceBytes).toBeGreaterThan(0)
+expect(loaded.trace.size.artifactBytes).toBeGreaterThanOrEqual(0)
+await expect(store.loadTrace(runId)).resolves.toEqual(loaded.trace)
+```
+
+增加一个无新增 trace 字段的旧记录 fixture，断言仍可加载；增加一个非法 trace 序号、错误 schemaVersion 或未脱敏字段 fixture，断言返回 `RunStoreError`。加入两个 Provider attempt 和两个 Tool call，断言 trace 可按稳定 ID 从 Task 定位到 Run、Step、attempt、Tool call 和 Source，且 context composition/timing/recall/size 均有来源记录。Task Engine 测试断言每个 Run 事件带正确 `taskId`，且 retry 产生的新 Run 不覆盖旧 trace。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/run-store/test packages/task-engine/test`
+Expected: FAIL，因为 trace 加载和 taskId 传播尚不存在。
+
+- [ ] **Step 3: 实现 trace 持久化**
+
+保持现有 `session.jsonl`、`events.jsonl`、`result.json` 兼容，新增持久 trace 文件和加载方法。trace 必须由已脱敏事件和 RunRecord 派生，带版本和权威来源声明，不在每个消费方重复拼接；实现必须提供从权威文件重建同一个 trace 的测试。文件写入继续使用临时文件加 rename，失败时清理，避免半写状态。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run packages/run-store/test packages/task-engine/test`
+Expected: PASS。
+
+- [ ] **Step 5: 验证拒绝敏感数据**
+
+在测试 fixture 中注入 Bearer token、签名 URL 和 `authorization` 字段，断言 Session、Events、Result、trace、artifact 索引、Runner 输出和 `loadTrace()` 结果均不包含原始 secret。不要只断言内存对象；同一 secret 必须在所有边界有相同的脱敏结果。
+
+- [ ] **Step 6: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/run-store -w @crawler-agent/task-engine`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 5: Runner 适配器消费公开 trace 并消除 `output_error`
+
+**Precondition:** `feat/runner-bench-adapter` 已合入当前开发分支，且 `apps/runner` 的产品适配器可用；不得在本任务把 Runner 代码复制进 Core。
+
+**Files:**
+
+- Modify: `apps/runner/src/index.ts`
+- Modify/Create: `apps/runner/test/protocol.test.ts`
+- Modify/Create: `apps/runner/test/trace.test.ts`
+- Modify: `apps/runner/package.json`
+
+**Interfaces:**
+
+- Consumes: Task 1 的脱敏、Task 2 的事件、Task 3 的诊断、Task 4 的 trace。
+- Produces: Runner 适配器把产品 Run 结果映射为 `<hb_result>` JSON 和带 schema version 的 Harness `trace.jsonl`；对格式错误在适配器内分类为 `output_error`，产品执行失败不误标为协议错误。
+- Produces: 答案语义正确性不写入产品 trace；由 Bench 评分或人工标注决定。
+- Produces: Runner stdout/stderr、结果文件和 trace 使用与 RunStore 相同的脱敏与关联字段；Runner 不重新计算 Core 的 attempt、上下文、召回或来源语义。
+
+- [ ] **Step 1: 写失败的协议测试**
+
+覆盖以下精确行为：
+
+```ts
+expect(
+  formatRunnerResult({
+    answer: '42',
+    outputs: [{ path: 'answer.txt', content: '求和结果' }],
+    trace: '/tmp/run/trace.jsonl',
+  }),
+).toContain('<hb_result>')
+expect(parseRunnerResult('log only')).toMatchObject({ errorCategory: 'output_error' })
+expect(parseRunnerResult('<hb_result>{"answer":"42"}</hb_result>')).toMatchObject({
+  answer: '42',
+})
+```
+
+再增加 secrets fixture，断言 stdout、stderr、产物列表和 trace 文件中均无 Bearer token/签名 URL。增加一个产品 trace 含 `attemptId`、上下文组成和召回观测的 fixture，断言 Runner 原样保留字段类型，并把 `output_error` 与产品 `failed`/`cancelled` 分开。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run apps/runner/test`
+Expected: FAIL，因为协议转换和分类尚未实现。
+
+- [ ] **Step 3: 实现薄适配器**
+
+适配器只负责参数解析、调用产品入口、收集答案/产物/轨迹、脱敏、格式化标准输出和退出码。不得读取 Bench 数据集、不得识别具体题型、不得修改 Core 的答案、不得为了跑分添加预算或召回策略。无法解析的 Runner 输出归入 `output_error`；产品 Run `failed`/`cancelled` 保留原分类。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run apps/runner/test`
+Expected: PASS。
+
+- [ ] **Step 5: 本地协议自测**
+
+在空临时工作目录中，用一个 Mock 产品响应运行适配器，检查标记唯一、JSON 字段完整、每个 output 路径可读、trace 文件为绝对路径且逐行合法。记录实际命令、退出码和输出。
+
+- [ ] **Step 6: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/runner`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 6: H1 集成验收
+
+**Files:**
+
+- Modify: `docs/progress/0017-phase-h-observability-efficiency.md`
+- Modify: `docs/current-status.md`（仅在 H1 验收完成后）
+- Test: 现有全部测试；不新增 Bench 专用测试
+
+**Interfaces:**
+
+- Consumes: Task 1-5 的全部产出。
+- Produces: 一个可审阅的 H1 验收记录：Task→Run→Step→Provider attempt→Tool call→Source 可追溯，unknown usage 可列明，上下文组成/分段时间/证据召回可列举，Runner 无 `output_error`，无敏感信息泄漏。
+
+- [ ] **Step 1: 运行全量检查**
+
+Run: `npm run check`
+Expected: PASS，格式、类型、测试和所有 workspace 构建通过。
+
+- [ ] **Step 2: 运行一次 Runner 协议验证**
+
+使用测试模型地址、临时凭据和空工作目录执行 Runner 入口。保存 HARNESS_BENCH_HOME、run_id、每题 trace、Token/耗时和错误分类。凭据只通过临时环境传递，不写入文档。
+
+- [ ] **Step 3: 审核 trace 与脱敏**
+
+逐项检查：trace 可加载且 schemaVersion 正确；可从 Session/Events/Result 重建 trace；事件 seq 连续；Task/Run/Session/Step/attempt/tool/source 关联正确；usage 未知/已报告可区分；每次 Provider 请求的上下文组成和分段时间完整；原始结果大小、进入 Provider 的大小和 search/fetch/extract/context 召回观测可列出；工具和搜索诊断完整；trace 文件大小与 artifact 比例可解释；所有输出无 secret、Bearer 或签名 URL。
+
+- [ ] **Step 4: 更新阶段记录**
+
+在 H1 完成记录中写入实际文件、trace schema version、权威来源与派生的关系、契约名称、兼容策略、测试数量、验证命令、Runner 证据、召回观测样例和遗留风险。H1 未全部满足时不得把状态改为完成，也不得开始 H2。
+
+- [ ] **Step 5: H1 决策门**
+
+向用户提交 H1 验收摘要，确认是否进入 H2。获得明确批准后才提交并开始 H2。
+
+---
+
+## H2：执行效率与检索质量
+
+### Task 7: 工具结果信封、预算和 artifact 边界
+
+**Files:**
+
+- Create: `packages/core/src/tools/results.ts`
+- Modify: `packages/core/src/tools/types.ts`
+- Modify: `packages/core/src/tools/executor.ts`
+- Modify: `packages/core/src/agent/agent.ts`
+- Test: `packages/core/test/tool-results.test.ts`
+- Modify: `packages/run-store/src/types.ts`
+- Modify: `packages/run-store/src/store.ts`
+- Test: `packages/run-store/test/store.test.ts`
+
+**Interfaces:**
+
+- Consumes: H1 的 ToolResult 元数据和 trace。
+- Produces: 工具结果信封包含 `content`、`rawResultBytes`、`providerContextBytes`、`estimatedTokens`、`truncated`、`terminationReason`、内容摘要、可选 artifact/segment 引用、重复分类和结构化来源/诊断。
+- Produces: Run 级结果预算同时约束字节、估算 Token 和时间；超限结果被截断或写入 artifact，Session 只保存引用、摘要和恢复路径。
+- Produces: artifact 使用内容寻址或稳定 dedupe key，能区分相同内容的复用与真正新增文件；清理只删除未被任何 Run trace 引用的临时/孤立 artifact。
+- Constraint: artifact 必须是普通文件、相对引用安全、不可读/空内容时明确报错；不把大正文或原始页面快照写入 Session JSONL。
+
+- [ ] **Step 1: 写失败的结果预算测试**
+
+```ts
+const result = createToolResult({ content: 'x'.repeat(1000) }, { maxBytes: 100 })
+expect(result.truncated).toBe(true)
+expect(result.rawResultBytes).toBe(1000)
+expect(result.providerContextBytes).toBeLessThanOrEqual(100)
+expect(result.estimatedTokens).toBeGreaterThan(0)
+expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThanOrEqual(100)
+expect(result.terminationReason).toBe('size-limit')
+```
+
+增加 UTF-8 中文边界、空结果、artifact 写入失败、大结果恢复、相同内容 dedupe、近似重复和孤立 artifact 清理测试；断言 Run trace 记录 artifact 引用、字节/Token 用量和去重原因，而不是正文全文。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/core/test/tool-results.test.ts packages/run-store/test/store.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 3: 实现结果信封和 artifact**
+
+按 UTF-8 字节和估算 Token 双上限计算，避免切断多字节字符。artifact 名称去重并防止路径穿越；精确重复按规范化内容 hash 复用，近似重复只标记和降权，不能自动当作同一事实。无法保存 artifact 时返回结构化错误，不静默丢失事实。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run packages/core/test/tool-results.test.ts packages/run-store/test/store.test.ts`
+Expected: PASS。
+
+- [ ] **Step 5: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/run-store`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 8: 页面快照、分段索引、默认提取与页面可用性
+
+**Files:**
+
+- Create: `packages/tools-webfetch/src/page-quality.ts`
+- Create: `packages/tools-webfetch/src/page-snapshot.ts`
+- Create: `packages/tools-webfetch/src/segment-index.ts`
+- Create: `packages/tools-webfetch/test/page-quality.test.ts`
+- Create: `packages/tools-webfetch/test/page-snapshot.test.ts`
+- Create: `packages/tools-webfetch/test/segment-index.test.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/tools-webfetch/src/extract.ts`
+- Modify: `packages/tools-webfetch/src/parse.ts`
+- Modify: `packages/tools-webfetch/src/types.ts`
+- Modify: `packages/tools-webfetch/test/tools.test.ts`
+
+**Interfaces:**
+
+- Consumes: H1 WebFetch 诊断和 Task 7 的结果信封。
+- Produces: 每个 Run 维护一个有界页面快照缓存：同一规范化 URL 和同一抓取策略复用 `snapshotId`，`fetch_page`、`parse_links`、`extract_content` 不重复下载；原始 HTML 只通过 artifact 引用按需恢复。
+- Produces: `fetch_page` 默认返回 `snapshotId`、`finalUrl`、title、description、有界正文、导航/链接摘要、分段索引引用、artifact 引用、recall、truncated 和 pageQuality；原始 HTML 不作为默认字段进入模型。
+- Produces: 分段索引至少区分正文、标题层级、表格/列表、脚注/附录、元数据、导航和链接；分段保留稳定 ID、字节范围、抽取置信度和恢复引用，供后续按需读取，而不是一次性全部塞入 Provider。
+- Produces: `pageQuality` 至少区分 `ok`、`empty`、`captcha`、`anti-bot`、`login-required`、`http-error`；分类只依据可验证页面信号，不做答案判断。
+- Constraint: 页面质量只用于排序、重试和诊断，不能因为分类为低质量或正文预算较小就未经记录地丢弃表格、脚注、附录、分页链接或导航。
+
+- [ ] **Step 1: 写失败页面质量测试**
+
+测试 HTML fixture：
+
+- 正常文章 → `ok`，正文包含文章文本，不返回 script/style；
+- 含表格、列表、脚注、附录和导航链接的文章 → 正文默认输出有界，但分段索引和 artifact 仍能找到这些区域；
+- 同一 URL 连续调用 `fetch_page`、`parse_links`、`extract_content` → 只发生一次页面下载，三次调用共享 `snapshotId`；
+- 仅 captcha 表单 → `captcha`；
+- “Access denied / verify you are human” 页面 → `anti-bot`；
+- 登录表单且正文很少 → `login-required`；
+- HTTP 错误或空 body → 对应状态；
+- 原始 HTML 很大但正文很短 → 默认结果不超过正文预算，原始 HTML 只在显式 opt-in 时保留/落 artifact。
+
+增加断言 `recall` 至少记录 `fetch`、`extract` 和 `context` 的发现数、保留数、丢弃原因；默认 Provider 结果不得包含完整原始 HTML，但 `artifactRef` 可恢复。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/tools-webfetch/test/page-quality.test.ts packages/tools-webfetch/test/page-snapshot.test.ts packages/tools-webfetch/test/segment-index.test.ts packages/tools-webfetch/test/tools.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 3: 实现默认提取和分类**
+
+保持 WebFetch 的 DNS、SSRF、类型、大小和超时安全边界。分类使用标题、正文、表单和短文本等组合信号，并保留 `reason`；避免通过单一关键词误判普通包含 “captcha” 的教程页面。快照缓存必须在 Run 或显式注入的 scope 内释放；分段索引先保存结构再按预算投影，不能先截断全文再假装没有丢内容。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run packages/tools-webfetch/test`
+Expected: PASS。
+
+- [ ] **Step 5: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/tools-webfetch`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 9: 跨调用去重、预算档位与有界只读并行
+
+**Files:**
+
+- Modify: `packages/core/src/tools/types.ts`
+- Modify: `packages/core/src/tools/executor.ts`
+- Modify: `packages/core/src/agent/types.ts`
+- Modify: `packages/core/src/agent/agent.ts`
+- Modify: `packages/tools-websearch/src/multi.ts`
+- Modify: `packages/tools-websearch/src/types.ts`
+- Modify: `packages/tools-websearch/src/tool.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Test: `packages/core/test/agent-control.test.ts`
+- Test: `packages/core/test/tools.test.ts`
+- Test: `packages/tools-websearch/test/multi.test.ts`
+- Test: `packages/tools-websearch/test/websearch.test.ts`
+- Test: `packages/tools-webfetch/test/tools.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 7 的 Run 级结果预算、Task 8 的页面快照/分类。
+- Produces: `RunBudgetProfile` 支持 `balanced` 和 `high-recall` 两个通用档位，并允许应用显式覆盖 `maxSearches`、`maxFetches`、`maxRedirects`、`maxContextBytes`、`maxContextTokens`、`maxRetrievalRounds`、`maxWallTimeMs`、`maxParallelReadOnlyCalls`；`balanced` 是默认档位。
+- Produces: ToolExecutionContext 在单个 Run 内共享有界状态：已见 query、规范化 URL、精确/近似重复、搜索计数、抓取计数、重定向 hops、上下文字节/Token 和时间预算。
+- Produces: 重复 query/URL 返回带 `duplicate`/`near-duplicate` 原因的轻量结果，不再次调用外部服务；预算耗尽返回结构化 `budget-exhausted`，不伪造成功。
+- Produces: 只有标记为 `parallel-safe` 的只读工具可在独立调用之间使用有界并发；同 host 抓取、限流、依赖调用和写操作保持串行，结果按原始 Tool call 顺序确定性合并。
+- Produces: WebSearch 可根据最近后端健康和延迟限制 fan-out；该策略只影响调度，不能删除合法来源或把健康状态写成来源可信度。
+
+- [ ] **Step 1: 写失败的去重和预算测试**
+
+在 AgentLoop 工具夹具中让 Provider 连续请求同 query 两次，断言第二次 WebSearch client 调用次数仍为 1；连续抓取规范化后相同 URL 两次，断言 client 只调用一次。增加近似 query、规范化后相同 URL、不同 fragment/tracking 参数和重定向 hop 的测试；断言 `balanced` 与 `high-recall` 的计数、字节、Token 和时间上限不同，且 trace 记录实际档位。增加：
+
+```ts
+expect(result.events).toEqual(
+  expect.arrayContaining([
+    expect.objectContaining({
+      type: 'tool.skipped',
+      payload: expect.objectContaining({ reason: 'duplicate' }),
+    }),
+  ]),
+)
+```
+
+超过 `maxSearches`/`maxFetches`/`maxRedirects`/`maxContextBytes`/`maxWallTimeMs` 时断言独立终止原因，且 Run 不进入无限循环。构造两个 `parallel-safe` 只读工具和一个串行工具，断言并行调用有上限、串行工具不重叠、完成顺序打乱时最终结果仍按原始 call 顺序写入 Session；不同 Run 的同一个 tool 实例不能共享去重或预算状态。增加两个搜索后端一快一慢的测试，断言后端健康策略会限制 fan-out，但不会删除合法来源或将延迟等同于来源可信度。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/core/test/agent-control.test.ts packages/core/test/tools.test.ts packages/tools-websearch/test/multi.test.ts packages/tools-websearch/test/websearch.test.ts packages/tools-webfetch/test/tools.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 3: 实现 Run 级状态和规范化 key**
+
+query 规范化只做 trim、连续空白折叠和大小写归一；URL 复用现有 canonicalize 规则，并移除 fragment、追踪参数和安全的默认端口。不要把带签名 URL 的查询参数误删或写入 trace。近似重复只生成 `near-duplicate` 诊断并进行有理由的降权/跳过，不能把一个近似结果冒充为精确复用。重定向预算同时约束单次抓取的跳转和 Crawler 的任务级累计 hop。ToolDefinition 默认 `serial`，只有明确声明 `parallel-safe` 的只读工具进入有界并发；结果必须按输入 call 顺序提交。状态在 Run 结束时释放。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run packages/core/test/agent-control.test.ts packages/core/test/tools.test.ts packages/tools-websearch/test/multi.test.ts packages/tools-websearch/test/websearch.test.ts packages/tools-webfetch/test/tools.test.ts`
+Expected: PASS。
+
+- [ ] **Step 5: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-websearch -w @crawler-agent/tools-webfetch`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 10: 上下文投影与历史工具结果压缩
+
+**Files:**
+
+- Create: `packages/core/src/context/projector.ts`
+- Create: `packages/core/test/context-projector.test.ts`
+- Modify: `packages/core/src/agent/agent.ts`
+- Modify: `packages/core/src/agent/types.ts`
+- Modify: `packages/core/src/index.ts`
+
+**Interfaces:**
+
+- Consumes: Task 7 的结果信封和 artifact 引用、Task 9 的上下文预算。
+- Produces: AgentLoop 在每次 Provider 请求前用上下文投影生成消息列表；Session 保留完整记录，Provider 只收到预算内的最近消息、确定性摘要、分段引用、导航摘要和旧工具结果引用。
+- Produces: 投影按 `balanced` 或 `high-recall` 使用不同分段配额；`high-recall` 提升表格、脚注、附录和导航摘要的可见性，但仍保持字节/Token 上限。
+- Produces: 投影不新增 Provider 调用，不丢失最近错误、用户输入、来源 URL、未完成动作和可恢复 artifact/segment 路径；输出顺序与原始消息顺序一致。
+
+- [ ] **Step 1: 写失败的投影测试**
+
+构造一个包含大正文、5 个旧工具结果和 1 个最近工具结果的消息序列，断言：
+
+```ts
+const projection = projectContext(messages, { maxBytes: 2000 })
+expect(Buffer.byteLength(JSON.stringify(projection.messages), 'utf8')).toBeLessThanOrEqual(2000)
+expect(projection.messages.at(-1)).toEqual(messages.at(-1))
+expect(projection.omittedToolCalls).toBeGreaterThan(0)
+expect(projection.contextComposition.estimatedTokens).toBeGreaterThan(0)
+expect(projection.artifacts).toEqual(
+  expect.arrayContaining([
+    expect.objectContaining({ toolCallId: expect.any(String), artifactId: expect.any(String) }),
+  ]),
+)
+expect(projection.segments).toEqual(
+  expect.arrayContaining([
+    expect.objectContaining({ kind: 'navigation', ref: expect.any(String) }),
+  ]),
+)
+```
+
+同时断言原始 `session.messages()` 未被修改，系统提示和最近用户输入始终保留，URL/来源和导航不会因压缩被删除；同一输入在相同预算下重复投影结果完全一致；`high-recall` 档位保留更多表格/脚注/附录引用，但不能突破总预算。
+
+- [ ] **Step 2: 运行测试确认失败**
+
+Run: `npx vitest run packages/core/test/context-projector.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 3: 实现确定性投影**
+
+优先级固定为：系统提示和当前用户意图 > 最近错误/未完成工具调用 > 来源与引用 > 导航/分页/可恢复 segment 引用 > 最近工具结果摘要 > 更早的正文。超预算时按优先级裁剪，不使用模型摘要；`high-recall` 只改变分段配额，不绕过安全边界或总预算。trace 记录投影前后字节数、估算 Token、省略的 segment、artifact 引用和档位。
+
+- [ ] **Step 4: 运行目标测试**
+
+Run: `npx vitest run packages/core/test/context-projector.test.ts`
+Expected: PASS。
+
+- [ ] **Step 5: 运行 Agent 回归**
+
+Run: `npx vitest run packages/core/test/agent-loop.test.ts packages/core/test/agent-streaming.test.ts`
+Expected: PASS，正常答案、流式输出、取消和重试行为不变。
+
+- [ ] **Step 6: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/core`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 11: 来源独立性、有界多阶段检索与提前收束
+
+**Files:**
+
+- Modify: `packages/tools-websearch/src/multi.ts`
+- Modify: `packages/tools-websearch/src/types.ts`
+- Modify: `packages/core/src/agent/agent.ts`
+- Modify: `packages/core/src/agent/types.ts`
+- Modify: `packages/core/src/events.ts`
+- Test: `packages/tools-websearch/test/multi.test.ts`
+- Test: `packages/core/test/agent-control.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 8 的页面质量、Task 9 的预算、Task 10 的投影。
+- Produces: 来源排序输入来自搜索结果 rank、页面质量、query 相关性、来源独立性、精确/近似重复惩罚和可选应用注入白名单；来源独立性至少考虑规范化 URL、重定向链、canonical URL、内容 hash、发布域和明显转载关系，不把不同域名当作天然独立来源。
+- Produces: 有界多阶段检索：第一轮搜索/抓取产生的新 query、链接或术语可以在显式 `maxRetrievalRounds` 内触发一次后续发现轮次；每轮都受搜索、抓取、时间、字节和 Token 预算约束，不进行无限 reflection 或自动重排整个计划。
+- Produces: 达到搜索/抓取/上下文/时间预算或检测到足够可回答证据时，Agent 最多发起一次无工具最终综合请求；Run 记录 `completionReason`/`partial`、实际证据来源、被省略证据和不确定性。
+
+- [ ] **Step 1: 写失败的来源排序测试**
+
+构造重复 URL、同一域名多结果、不同域名高质量结果和反爬页面，断言排序稳定、去重、白名单只作为应用配置、无硬编码权威域名。输出必须保留 provider、rank、domain、quality、sourceIndependence 和排序 reason。再构造两个不同域名但 canonical URL/内容 hash/转载链相同的页面，断言独立性分数下降；构造 canonical URL 不同且内容独立的页面，断言不会被误合并。
+
+- [ ] **Step 2: 写失败的提前收束测试**
+
+让 Provider 在第一次工具结果后返回“可回答”，断言 Agent 不再发起第二次搜索；让页面发现一个新链接后，断言只有在 `maxRetrievalRounds` 允许时发起一次后续轮次，且第二轮耗尽后不会继续搜索；让 budget 在工具结果后耗尽，断言只发起一次无工具最终请求，并返回带 `partial`/预算原因的完成结果，而不是 `max-steps-reached`。最终请求失败时保留原错误、已有来源和省略证据，不伪造答案或声称研究已完成。
+
+- [ ] **Step 3: 运行测试确认失败**
+
+Run: `npx vitest run packages/tools-websearch/test/multi.test.ts packages/core/test/agent-control.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 4: 实现排序和收束**
+
+排序函数必须是纯函数、可测试、可解释；不得因为域名未在白名单就丢弃合法来源。多阶段只允许由已验证的发现结果触发一次受预算约束的后续轮次，不能把“模型想继续查”变成无限循环。提前收束只在有可用证据和明确 agent/finish 信号时发生。预算触发的最终请求数量上限为 1，且不能启用工具。H2 不判断 claim 真伪、冲突归属或引用完整性；只确保证据路径可恢复、来源排序可解释和预算语义诚实。
+
+- [ ] **Step 5: 运行目标测试**
+
+Run: `npx vitest run packages/tools-websearch/test/multi.test.ts packages/core/test/agent-control.test.ts`
+Expected: PASS。
+
+- [ ] **Step 6: 阶段检查点**
+
+Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-websearch`
+Expected: PASS。获得明确批准后才提交。
+
+### Task 12: H2 前后对照与阶段验收
+
+**Files:**
+
+- Modify: `docs/progress/0017-phase-h-observability-efficiency.md`
+- Modify: `docs/current-status.md`（仅在 H2 验收完成后）
+- Modify: `docs/architecture.md`（记录最终落地边界）
+- Modify: `docs/development-guide.md`、`docs/current-roadmap.md`（记录实际完成范围和剩余边界）
+- Modify: `README.md`（仅当用户可见行为/配置发生变化）
+
+**Interfaces:**
+
+- Consumes: H1 的 trace 验收、Task 7-11 的产品优化。
+- Produces: 同一 Bench、同一模型、同一网络环境下的 baseline 与 optimized 原始数据、失败样本和结论。
+- Produces: 提取/上下文召回、导航发现、artifact 可恢复性、并行确定性和预算档位行为的独立验收记录；不使用最终答案自证召回。
+
+- [ ] **Step 1: 建立优化前基线**
+
+在 H2 代码合入前，用 H1 的 Runner 适配器执行同一 Bench。记录 run_id、每题的 Token、总耗时、搜索/抓取次数、Provider attempts、页面分类、错误分类、原始结果大小、进入 Provider 大小、上下文组成、分段时间、来源独立性和答案评分。保存原始 trace 和 artifact 索引，不只保存汇总。
+
+- [ ] **Step 2: 执行优化后对照**
+
+H2 实现完成后使用相同命令和数据 ID 再跑，并分别记录 `balanced` 与 `high-recall`；凭据只通过临时环境传递；HARNESS_BENCH_HOME 使用明确目录并记录。不得修改 Bench 数据、评分标准或题目顺序来制造提升。
+
+- [ ] **Step 3: 审核硬门槛**
+
+逐项确认：
+
+- `output_error === 0`；
+- 答案正确率不低于 baseline；
+- Token 和总耗时中位数相对 baseline 降低至少 `30%`；
+- `balanced` 下重复 query/fetch、anti-bot/空页面、timeout、重定向 hop、预算耗尽和 artifact 使用均有 trace 证据；
+- `high-recall` 下表格、列表、脚注、附录、分页入口和导航链接的发现/保留/恢复独立测试通过，不能仅因正文抽取或上下文压缩而静默丢失；
+- search/fetch/extract/context 各阶段有发现数、保留数、丢弃原因和可恢复路径；证据召回不因 Token 降低而明显下降；
+- 只读并行结果顺序稳定，同 host 抓取保持串行，没有因并行导致限速绕过或副作用；
+- Task→Run→Step→Provider attempt→Tool call→Source 关联和 trace 重建测试通过；
+- 产品代码无 Bench/题目特判；
+- H2 未实现 claim ledger、冲突判定、引用验证或 Research Agent 的最终可信答案语义；
+- 大结果未进入 Session 全量正文。
+
+网络噪声导致指标不稳定时，重复有效样本并记录方差；不能在没有证据时宣称 `30%` 达成。
+
+- [ ] **Step 4: 运行全量检查**
+
+Run: `npm run check`
+Expected: PASS。
+
+- [ ] **Step 5: 更新文档和阶段日志**
+
+写入 H2 实际完成内容、未包含内容、测试数量、前后对照数据、遗留风险、最终公共配置和兼容性变化。只更新当前文档，不修改 `docs/archive/**`。
+
+- [ ] **Step 6: H2 决策门**
+
+向用户提交 H1/H2 完整验收摘要。获得明确批准后才更新阶段状态、提交或进入阶段 I。
+
+---
+
+## Verification Matrix
+
+| 能力                | 主要测试                                                                                 | 验收证据                                                |
+| ------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| usage 未知/零值     | `packages/core/test/observability-contract.test.ts`                                      | trace 中按 Run/attempt 列出状态                         |
+| trace 版本/权威来源 | `packages/core/test/observability-contract.test.ts`、`packages/run-store/test/*.test.ts` | schemaVersion、派生来源和旧记录兼容                     |
+| 关联标识            | `packages/core/test/agent-loop.test.ts`、`packages/task-engine/test/scheduler.test.ts`   | Task→Run→Step→attempt→Tool→Source 可追溯                |
+| Provider 重试/delta | `packages/core/test/agent-retry.test.ts`、`packages/core/test/agent-streaming.test.ts`   | attemptId 贯穿 started/delta/usage/failed/completed     |
+| 上下文组成/分段时间 | `packages/core/test/observability-contract.test.ts`、`packages/tools-webfetch/test/*`    | 提示、消息、schema、结果、投影和网络/解析耗时均有记录   |
+| max steps           | `packages/core/test/agent-loop.test.ts`                                                  | 事件与 Run 终态一致                                     |
+| 脱敏                | Core、RunStore、Runner 测试                                                              | 持久文件、trace、artifact 索引和 stdout 无 secret       |
+| 搜索/抓取召回       | `packages/tools-websearch/test/*.test.ts`、`packages/tools-webfetch/test/*.test.ts`      | timeout、fallback、空结果、发现数、保留数和丢弃原因     |
+| 页面诊断            | `packages/tools-webfetch/test/page-quality.test.ts`                                      | HTTP/empty/captcha/login/anti-bot 分类                  |
+| 页面快照/分段/导航  | `packages/tools-webfetch/test/page-snapshot.test.ts`、`segment-index.test.ts`            | 共享快照、表格/脚注/附录/分页/导航可恢复                |
+| 工具结果预算        | `packages/core/test/tool-results.test.ts`                                                | 字节、Token、截断、artifact 和 dedupe                   |
+| 跨调用去重          | `packages/core/test/agent-control.test.ts`                                               | 同 Run 不重复 query/URL，精确/近似重复可区分            |
+| 预算档位/时间预算   | `packages/core/test/agent-control.test.ts`、`tools.test.ts`                              | balanced/high-recall 配置生效，时间与次数均有上限       |
+| 上下文投影          | `packages/core/test/context-projector.test.ts`                                           | Provider 上下文有界、导航/artifact 可恢复、Session 不变 |
+| 来源排序/独立性     | `packages/tools-websearch/test/multi.test.ts`                                            | 去重、相关性、独立性、重复惩罚，无硬编码权威域名        |
+| 多阶段检索          | `packages/core/test/agent-control.test.ts`                                               | 最多一次显式后续轮次，预算耗尽不无限循环                |
+| 只读并行            | `packages/core/test/tools.test.ts`                                                       | 有界并发、串行隔离、确定性合并                          |
+| 提前收束            | `packages/core/test/agent-control.test.ts`                                               | 一次无工具最终请求，partial 和证据省略语义明确          |
+| Runner 输出         | `apps/runner/test/*.test.ts`                                                             | 标记/JSON/trace 合法，`output_error` 可归因             |
+| 全量回归            | `npm run check`                                                                          | 格式、类型、测试、构建全部通过                          |
+
+## Execution Notes
+
+- H1 Task 1 的公共类型名称是规划名称；实现者应先让契约测试通过，再统一从 `packages/core/src/index.ts` 导出，禁止在多个包复制类型。
+- 任何新增事件都必须同时更新事件类型、AgentLoop 发射点、RunStore 严格校验、Task 汇总和测试；不得只改消费者。
+- 任何新增持久字段都必须提供旧记录加载测试。
+- trace 始终是 Session/Events/Result 的派生、可重建视图；任何只能从 trace 读取、无法从权威文件重建的事实都视为设计缺陷。
+- `attemptId` 必须在真正发起 Provider 请求时生成并贯穿流式 delta；不得从时间戳、消息顺序或重试次数反推。
+- 页面质量和上下文预算只能影响排序、投影和诊断；表格、列表、脚注、附录、分页入口和导航必须保留可恢复引用，不能静默删除。
+- `balanced` 与 `high-recall` 是通用产品配置，不是 Bench 模式；任何 Budget 或 profile 都不得按题目、数据集或评分器分支。
+- 只有显式声明为 `parallel-safe` 的独立只读调用可以有界并发；同 host 抓取、限流、依赖调用、写操作和 Crawler 状态更新保持串行。
+- H2 可以为最终综合准备更好的证据和召回，但不得实现 claim ledger、来源冲突判定、引用验证、跨 Run 研究记忆或最终答案可信度认证；这些只属于独立 Research 方案。
+- H2 的性能收益必须先由 H1 trace 证明来源，再进入实现；不能只看总 Token 猜测。
+- 每完成一个 Task，先运行目标测试和类型检查，再请求用户批准 Git 操作；不要自行提交。

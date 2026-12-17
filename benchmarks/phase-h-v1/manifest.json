@@ -1,0 +1,104 @@
+{
+  "name": "phase-h-observability-efficiency-v1",
+  "version": "1.0.0",
+  "generated_at": "2026-12-17",
+  "snapshot_date": "2026-12-17",
+  "description": "Phase H 爬取/搜索 Harness 速度与准确率测试集：覆盖结构化数据端点、IANA/Unicode/RFC/WHATWG 规范角落、冷门网络梗、网络恐怖/ARG 传说与中文互联网史。",
+  "question_count": 20,
+  "category_counts": {
+    "chinese-internet": 5,
+    "internet-folklore": 6,
+    "registry": 3,
+    "structured-data": 3,
+    "web-spec": 3
+  },
+  "difficulty_counts": {
+    "hard": 9,
+    "medium": 11
+  },
+  "probe_tag_counts": {
+    "analog-horror": 1,
+    "arg": 1,
+    "change-detection": 1,
+    "chinese-web": 5,
+    "creepypasta": 1,
+    "critical-thinking": 2,
+    "csv": 1,
+    "date": 3,
+    "exact-clause": 1,
+    "exact-extraction": 2,
+    "hoax": 1,
+    "html-spec": 1,
+    "iana": 3,
+    "internet-horror": 1,
+    "json-api": 2,
+    "large-document": 2,
+    "multi-hop": 4,
+    "obscure-meme": 1,
+    "official-source": 3,
+    "parser": 1,
+    "plain-text": 3,
+    "recency": 3,
+    "rfc": 2,
+    "robots": 1,
+    "search": 9,
+    "sign-convention": 1,
+    "source-conflict": 1,
+    "source-fidelity": 1,
+    "tie-break": 1,
+    "trap": 4,
+    "unicode": 1
+  },
+  "files": {
+    "cases": "cases.jsonl",
+    "gold": "gold.jsonl",
+    "readme": "README.md"
+  },
+  "schemas": {
+    "cases_jsonl": {
+      "id": "string，唯一题目 ID",
+      "category": "structured-data | registry | web-spec | internet-folklore | chinese-internet",
+      "difficulty": "medium | hard",
+      "language": "题目语言，本版本全部为 zh-CN",
+      "as_of": "YYYY-MM-DD 表示按该日期快照评分；null 表示非时间敏感题",
+      "probe_tags": "用于分析 Harness 缺陷的标签数组",
+      "question": "发送给被测 Harness 的完整题目；不含答案与参考来源"
+    },
+    "gold_jsonl": {
+      "id": "与 cases.jsonl 一一对应",
+      "answer": "规范答案",
+      "must_include_groups": "二维数组；每一组至少命中一个字符串（不区分大小写）才算满足；全部组满足才算完整命中",
+      "acceptable_variants": "可接受的等价表达示例，不构成穷尽列表",
+      "must_not_include": "出现明确对应错误主张时该题失败",
+      "sources": "供评阅者核对的事实来源；运行被测 Harness 前不得提供",
+      "rubric": "人工或 LLM 评阅标准",
+      "notes": "边界说明或易错点"
+    }
+  },
+  "scoring": {
+    "primary": "llm_or_human_rubric",
+    "mechanical_hint": "must_include_groups",
+    "all_must_include_groups_required_for_full_pass": true,
+    "any_clear_must_not_include_violation_fails_item": true,
+    "partial_credit": "per satisfied must_include_group, reported alongside item pass/fail; exact phrase matching must not override semantic rubric for qualitative answers",
+    "suggested_metrics": [
+      "item_pass_rate",
+      "full_pass_count",
+      "latency_ms_per_item",
+      "tool_calls_per_item",
+      "search_error_rate_by_backend",
+      "unsupported_content_type_count",
+      "source_diversity",
+      "recency_accuracy",
+      "source_conflict_handling",
+      "must_not_include_violation_count"
+    ]
+  },
+  "notes": [
+    "被测 Harness 只应看到 cases.jsonl 中的 question 字段；gold.jsonl 与 sources 仅供评阅者使用。",
+    "时间敏感题的答案按 snapshot_date=2026-12-17 评分；上游数据变化后需更新快照与 gold。",
+    "DuckDuckGo 由于当前网络问题可以忽略，不应把 DuckDuckGo 的 backend-error 计作 Harness 缺陷。",
+    "本目录不包含任何 API Key，也未修改产品代码。",
+    "题面中的 418/425/426、Etc/GMT-14、U+FEFF、&notin 等字符串是待查询对象，不是答案泄漏。"
+  ]
+}

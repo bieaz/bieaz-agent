@@ -3,7 +3,11 @@ export { DuckDuckGoClient } from './duckduckgo.js'
 export type { TavilyClientOptions } from './tavily.js'
 export { TavilyClient } from './tavily.js'
 export type {
+  WebSearchBackendDiagnostic,
+  WebSearchBackendStatus,
   WebSearchClient,
+  WebSearchDiagnostics,
+  WebSearchFallbackReason,
   WebSearchInput,
   WebSearchOutput,
   WebSearchResultItem,

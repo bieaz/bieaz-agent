@@ -3,7 +3,13 @@ import { createAgentLoop } from '../src/index.js'
 import { createSession, createToolRegistry, createToolRuntime } from '../src/index.js'
 import type { AgentEventMap } from '../src/index.js'
 import { createEventDispatcher } from '@crawler-agent/runtime/index.js'
-import type { Provider, Session, ToolDefinition, ToolExecutionContext } from '../src/index.js'
+import type {
+  Provider,
+  Session,
+  ToolArtifactStore,
+  ToolDefinition,
+  ToolExecutionContext,
+} from '../src/index.js'
 
 const defaultRunOptions = { runId: 'run-test' } as const
 
@@ -189,6 +195,63 @@ describe('agent loop', () => {
 
     expect(secondResult.runId).toBe('run-core-2')
     expect(secondResult.runId).not.toBe(result.runId)
+  })
+
+  it('records task, attempt, context, timing, and tool result relationships', async () => {
+    const registry = createToolRegistry()
+    registry.register(echoTool)
+    const events = createEventDispatcher<AgentEventMap>()
+    const loop = createAgentLoop({
+      provider: providerScript(),
+      runtime: createToolRuntime(registry),
+      events,
+    })
+
+    const result = await loop.run(createSession('session-related'), 'call echo', {
+      runId: 'run-related',
+      taskId: 'task-related',
+    })
+
+    expect(result.taskId).toBe('task-related')
+    expect(result.events?.every((event) => event.taskId === 'task-related')).toBe(true)
+
+    const attemptEvents = result.events?.filter((event) => event.type.startsWith('provider.')) ?? []
+    expect(attemptEvents).toHaveLength(4)
+    const startingAttempt = attemptEvents[0]?.payload as {
+      attemptId?: string
+      contextComposition?: Record<string, unknown>
+    }
+    const completingAttempt = attemptEvents[1]?.payload as {
+      attemptId?: string
+      timingBreakdown?: { stages?: readonly { stage?: string }[]; totalMs?: number }
+    }
+    expect(startingAttempt.attemptId).toEqual(expect.any(String))
+    expect(startingAttempt.attemptId).toBe(completingAttempt.attemptId)
+    expect(startingAttempt.contextComposition).toMatchObject({
+      systemPrompt: { bytes: expect.any(Number), estimatedTokens: expect.any(Number) },
+      messages: { bytes: expect.any(Number), estimatedTokens: expect.any(Number) },
+      toolSchema: { bytes: expect.any(Number), estimatedTokens: expect.any(Number) },
+      toolResults: { bytes: 0, estimatedTokens: 0 },
+      raw: { bytes: expect.any(Number), estimatedTokens: expect.any(Number) },
+      projected: { bytes: expect.any(Number), estimatedTokens: expect.any(Number) },
+    })
+    expect(completingAttempt.timingBreakdown?.stages?.map((stage) => stage.stage)).toContain(
+      'provider-request',
+    )
+
+    const toolCompleted = result.events?.find((event) => event.type === 'tool.completed')
+    expect(toolCompleted?.payload).toEqual(
+      expect.objectContaining({
+        step: 1,
+        callId: '1',
+        attemptId: startingAttempt.attemptId,
+        rawResultBytes: Buffer.byteLength('echo:hello'),
+        providerContextBytes: Buffer.byteLength('echo:hello'),
+        truncated: false,
+        terminationReason: 'completed',
+        artifactRefs: [],
+      }),
+    )
   })
 
   it('records tool failures in the run record', async () => {
@@ -474,6 +537,8 @@ describe('agent loop', () => {
     })
     expect(result.status).toBe('max-steps-reached')
     expect(result.steps).toBe(2)
+    expect(result.events?.map((event) => event.type)).toContain('agent.max-steps-reached')
+    expect(result.events?.at(-1)?.type).toBe('agent.max-steps-reached')
     expect(result).not.toHaveProperty('answer')
     expect(result).not.toHaveProperty('error')
   })
@@ -667,11 +732,65 @@ describe('agent loop', () => {
     expect(result.events?.find((event) => event.type === 'tool.cancelled')?.payload).toEqual({
       runId: 'cancelled-tool-run',
       sessionId: 'cancelled-tool',
+      step: 1,
+      attemptId: expect.any(String),
       callId: 'tool-call-1',
       name: 'cancellable-tool',
       durationMs: expect.any(Number),
       cancelReason: 'user',
     })
+  })
+
+  it('passes the artifact store to tools in the real runtime execution path', async () => {
+    let receivedContext: ToolExecutionContext | undefined
+    const registry = createToolRegistry()
+    registry.register({
+      name: 'artifact-aware',
+      description: 'Capture tool execution context.',
+      parameters: { type: 'object' },
+      execute(_input, context) {
+        receivedContext = context
+        return { content: 'ok' }
+      },
+    })
+    const artifactStore: ToolArtifactStore = {
+      async put() {
+        return {
+          ref: '.artifacts/test.txt',
+          bytes: 1,
+          estimatedTokens: 1,
+          status: 'created',
+          dedupeReason: 'new-content',
+        }
+      },
+      async get() {
+        return ''
+      },
+    }
+    let step = 0
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          step++
+          if (step === 1) {
+            return {
+              type: 'tool-calls',
+              toolCalls: [{ id: 'artifact-call', name: 'artifact-aware', arguments: {} }],
+            }
+          }
+          return { type: 'final', content: 'done' }
+        },
+      },
+      runtime: createToolRuntime(registry),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    await loop.run(createSession('artifact-context'), 'run', {
+      runId: 'artifact-context-run',
+      artifactStore,
+    })
+
+    expect(receivedContext?.artifactStore).toBe(artifactStore)
   })
 
   it('passes the run cancellation signal to provider requests', async () => {

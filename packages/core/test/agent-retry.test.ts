@@ -6,7 +6,12 @@ import {
   createToolRegistry,
   createToolRuntime,
 } from '../src/index.js'
-import type { AgentEventMap, Provider } from '../src/index.js'
+import type {
+  AgentEventMap,
+  Provider,
+  ProviderStreamEvent,
+  StreamingProvider,
+} from '../src/index.js'
 import { createEventDispatcher } from '@crawler-agent/runtime/index.js'
 
 const retryPolicy = {
@@ -196,6 +201,70 @@ describe('agent provider retries', () => {
         retryDelayMs: 1,
       }),
     )
+  })
+
+  it('keeps provider deltas and usage isolated by attempt id across retries', async () => {
+    let streamCall = 0
+    const provider: StreamingProvider = {
+      async request() {
+        throw new Error('request should not be used by a streaming provider')
+      },
+      async *stream(): AsyncIterable<ProviderStreamEvent> {
+        streamCall++
+        if (streamCall === 1) {
+          yield { type: 'text-delta', delta: 'discarded' }
+          throw new ProviderRequestError('stream timed out', {
+            code: 'timeout',
+            retryable: true,
+          })
+        }
+        yield { type: 'text-delta', delta: 'recovered' }
+        yield {
+          type: 'usage',
+          usage: { inputTokens: 4, outputTokens: 2, totalTokens: 6 },
+        }
+      },
+    }
+
+    const result = await createLoop(provider).run(createSession('retry-attempt-id'), 'run', {
+      runId: 'retry-attempt-id-run',
+      taskId: 'retry-attempt-task',
+      providerRetry: retryPolicy,
+    })
+
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('recovered')
+    const providerEvents =
+      result.events?.filter((event) => event.type.startsWith('provider.')) ?? []
+    expect(providerEvents.map((event) => event.type)).toEqual([
+      'provider.attempt.started',
+      'provider.attempt.failed',
+      'provider.retry.scheduled',
+      'provider.attempt.started',
+      'provider.attempt.usage',
+      'provider.attempt.completed',
+    ])
+    const firstAttemptId = (providerEvents[0]?.payload as { attemptId?: string }).attemptId
+    const failedAttemptId = (providerEvents[1]?.payload as { attemptId?: string }).attemptId
+    const retryAttemptId = (providerEvents[2]?.payload as { attemptId?: string }).attemptId
+    const secondAttemptId = (providerEvents[3]?.payload as { attemptId?: string }).attemptId
+    const usageAttemptId = (providerEvents[4]?.payload as { attemptId?: string }).attemptId
+    const completedAttemptId = (providerEvents[5]?.payload as { attemptId?: string }).attemptId
+
+    expect(firstAttemptId).toEqual(expect.any(String))
+    expect(failedAttemptId).toBe(firstAttemptId)
+    expect(retryAttemptId).toBe(firstAttemptId)
+    expect(secondAttemptId).toEqual(expect.any(String))
+    expect(secondAttemptId).not.toBe(firstAttemptId)
+    expect(usageAttemptId).toBe(secondAttemptId)
+    expect(completedAttemptId).toBe(secondAttemptId)
+
+    const deltas = result.events?.filter((event) => event.type === 'agent.delta') ?? []
+    expect(deltas.map((event) => (event.payload as { attemptId?: string }).attemptId)).toEqual([
+      firstAttemptId,
+      secondAttemptId,
+    ])
+    expect(providerEvents.every((event) => event.taskId === 'retry-attempt-task')).toBe(true)
   })
 
   it('does not retry an authentication failure and exposes structured terminal error metadata', async () => {

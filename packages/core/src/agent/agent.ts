@@ -1,4 +1,5 @@
-import type { AssistantMessage } from '../session/index.js'
+import { randomUUID } from 'node:crypto'
+import type { AssistantMessage, ToolMessage } from '../session/index.js'
 import { DEFAULT_PROVIDER_RETRY_POLICY, ProviderRequestError } from '../llm.js'
 import type {
   AgentErrorCode,
@@ -11,9 +12,22 @@ import type {
   ProviderStreamEvent,
   StreamingProvider,
 } from '../llm.js'
-import { ToolExecutionCancelledError } from '../tools/index.js'
-import type { ToolRuntime } from '../tools/index.js'
+import { processToolResult, ToolExecutionCancelledError } from '../tools/index.js'
+import type {
+  ProcessToolResultOptions,
+  ToolCall,
+  ToolResult,
+  ToolResultMessageMetadata,
+  ToolResultObservation,
+  ToolRuntime,
+} from '../tools/index.js'
 import type { AgentEventDispatcher, AgentEventMap } from '../events.js'
+import {
+  classifyUsage,
+  createContextComposition,
+  createTimingBreakdown,
+} from '../observability/index.js'
+import type { ContextComposition, SizeEstimate, TimingSegment } from '../observability/index.js'
 import type {
   RecordedToolCall,
   RunCancelReason,
@@ -30,6 +44,7 @@ export const DEFAULT_SYSTEM_PROMPT = 'You are a helpful agent.'
 export type AgentCheckpointReason = 'initial-input' | 'tool-batch' | 'before-provider-request'
 
 export interface AgentCheckpoint {
+  readonly taskId?: string
   readonly runId: string
   readonly sessionId: string
   readonly reason: AgentCheckpointReason
@@ -47,9 +62,13 @@ export interface AgentRunOptions {
   readonly inputMode?: 'append' | 'existing'
   readonly providerRetry?: Partial<ProviderRetryPolicy>
   readonly costEstimator?: CostEstimator
+  readonly taskId?: string
   readonly runId: string
   readonly signal?: AbortSignal
   readonly timeoutMs?: number
+  readonly resultBudget?: import('../tools/index.js').ToolResultBudget
+  readonly artifactStore?: import('../tools/index.js').ToolArtifactStore
+  readonly deduplicator?: import('../tools/index.js').ToolResultDeduplicator
   readonly checkpoint?: (checkpoint: AgentCheckpoint) => void | Promise<void>
 }
 
@@ -74,7 +93,9 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
     async run(session, input, options) {
       const maxSteps = options.maxSteps ?? 8
       const providerRetry = resolveProviderRetryPolicy(options.providerRetry)
-      const { runId } = options
+      const resultOptions = resolveToolResultOptions(options)
+      const { runId, taskId } = options
+      const taskFields = taskId === undefined ? {} : { taskId }
       const startedAt = new Date().toISOString()
       const runStartedAt = performance.now()
       let steps = 0
@@ -113,6 +134,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         recordedEvents.push({
           seq: ++eventSeq,
           at: new Date().toISOString(),
+          ...taskFields,
           runId,
           type,
           payload: event,
@@ -125,6 +147,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           return
         }
         await options.checkpoint({
+          ...taskFields,
           runId,
           sessionId: session.id,
           reason,
@@ -138,7 +161,12 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
 
       let outcome: AgentOutcome
       try {
-        await emitAndRecord('agent.started', { runId, sessionId: session.id, input })
+        await emitAndRecord('agent.started', {
+          ...taskFields,
+          runId,
+          sessionId: session.id,
+          input,
+        })
         throwIfCancelled(runController.signal)
         if (options.inputMode !== 'existing') {
           const systemPrompt = dependencies.systemPrompt ?? DEFAULT_SYSTEM_PROMPT
@@ -156,26 +184,36 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             await emitCheckpoint('before-provider-request')
           }
           steps++
-          await emitAndRecord('agent.step', { runId, sessionId: session.id, step: steps })
-          throwIfCancelled(runController.signal)
-          currentProviderAttempts = 0
-          const response = await requestProviderWithRetry({
-            provider: dependencies.provider,
-            request: {
-              messages: session.messages(),
-              tools: dependencies.runtime.list(),
-            },
-            signal: runController.signal,
+          await emitAndRecord('agent.step', {
+            ...taskFields,
             runId,
             sessionId: session.id,
             step: steps,
+          })
+          throwIfCancelled(runController.signal)
+          currentProviderAttempts = 0
+          const request: LlmRequest = {
+            messages: session.messages(),
+            tools: dependencies.runtime.list(),
+          }
+          const attemptResult = await requestProviderWithRetry({
+            provider: dependencies.provider,
+            request,
+            signal: runController.signal,
+            ...taskFields,
+            runId,
+            sessionId: session.id,
+            step: steps,
+            contextComposition: createContextComposition(estimateRequestContext(request)),
             policy: providerRetry,
             emitAndRecord,
-            onDelta: async (delta) => {
+            onDelta: async (delta, attemptId) => {
               await emitAndRecord('agent.delta', {
+                ...taskFields,
                 runId,
                 sessionId: session.id,
                 step: steps,
+                attemptId,
                 delta,
               })
             },
@@ -199,6 +237,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
               currentProviderAttempts++
             },
           })
+          const { response, attemptId } = attemptResult
           if (response.type === 'final') {
             const answer = response.content
             const message: AssistantMessage = { role: 'assistant', content: answer }
@@ -220,35 +259,43 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             toolCalls++
             const toolStartedAt = performance.now()
             await emitAndRecord('tool.called', {
+              ...taskFields,
               runId,
               sessionId: session.id,
+              step: steps,
+              attemptId,
               callId: call.id,
               name: call.name,
             })
             try {
               const execution = await dependencies.runtime.execute(call, {
                 signal: runController.signal,
+                ...(options.artifactStore === undefined
+                  ? {}
+                  : { artifactStore: options.artifactStore }),
               })
+              const result =
+                resultOptions === undefined
+                  ? execution.result
+                  : await processToolResult(execution.result, resultOptions)
               throwIfCancelled(runController.signal)
               toolDurationMs += execution.durationMs
               recordedToolCalls.push({
                 call,
-                result: execution.result,
+                result,
                 durationMs: execution.durationMs,
               })
-              session.appendMessage({
-                role: 'tool',
-                toolCallId: call.id,
-                name: call.name,
-                content: execution.result.content,
-                isError: execution.result.isError === true,
-              })
-              await emitAndRecord(execution.result.isError ? 'tool.failed' : 'tool.completed', {
+              session.appendMessage(toolMessage(call, result))
+              await emitAndRecord(result.isError === true ? 'tool.failed' : 'tool.completed', {
+                ...taskFields,
                 runId,
                 sessionId: session.id,
+                step: steps,
+                attemptId,
                 callId: call.id,
                 name: call.name,
                 durationMs: execution.durationMs,
+                ...toolResultObservation(result),
               })
             } catch (error) {
               if (error instanceof ToolExecutionCancelledError || runController.signal.aborted) {
@@ -259,8 +306,11 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
                 const durationMs = performance.now() - toolStartedAt
                 toolDurationMs += durationMs
                 await emitAndRecord('tool.cancelled', {
+                  ...taskFields,
                   runId,
                   sessionId: session.id,
+                  step: steps,
+                  attemptId,
                   callId: call.id,
                   name: call.name,
                   durationMs,
@@ -315,12 +365,14 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       let result: AgentRunResult
       if (outcome.status === 'completed') {
         await emitAndRecord('agent.completed', {
+          ...taskFields,
           runId,
           sessionId: session.id,
           steps,
           answer: outcome.answer,
         })
         result = {
+          ...taskFields,
           runId,
           sessionId: session.id,
           startedAt,
@@ -335,6 +387,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         }
       } else if (outcome.status === 'failed') {
         await emitAndRecord('agent.failed', {
+          ...taskFields,
           runId,
           sessionId: session.id,
           error: outcome.error,
@@ -343,6 +396,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           attempts: outcome.attempts,
         })
         result = {
+          ...taskFields,
           runId,
           sessionId: session.id,
           startedAt,
@@ -359,7 +413,14 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           events: [...recordedEvents],
         }
       } else if (outcome.status === 'max-steps-reached') {
+        await emitAndRecord('agent.max-steps-reached', {
+          ...taskFields,
+          runId,
+          sessionId: session.id,
+          steps,
+        })
         result = {
+          ...taskFields,
           runId,
           sessionId: session.id,
           startedAt,
@@ -373,12 +434,14 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         }
       } else {
         await emitAndRecord('agent.cancelled', {
+          ...taskFields,
           runId,
           sessionId: session.id,
           steps,
           cancelReason: outcome.cancelReason,
         })
         result = {
+          ...taskFields,
           runId,
           sessionId: session.id,
           startedAt,
@@ -422,12 +485,14 @@ interface RequestProviderWithRetryOptions {
   readonly provider: Provider
   readonly request: LlmRequest
   readonly signal: AbortSignal
+  readonly taskId?: string
   readonly runId: string
   readonly sessionId: string
   readonly step: number
+  readonly contextComposition: ContextComposition
   readonly policy: ProviderRetryPolicy
   readonly emitAndRecord: EmitAndRecord
-  readonly onDelta: (delta: string) => Promise<void>
+  readonly onDelta: (delta: string, attemptId: string) => Promise<void>
   readonly onAttempt: () => void
   readonly onAttemptDuration: (durationMs: number) => void
   readonly onRetry: () => void
@@ -435,13 +500,31 @@ interface RequestProviderWithRetryOptions {
   readonly beforeAttempt: () => void
 }
 
+interface ProviderAttemptResult {
+  readonly response: LlmResponse
+  readonly attemptId: string
+}
+
 async function requestProviderWithRetry(
   options: RequestProviderWithRetryOptions,
-): Promise<LlmResponse> {
-  const { provider, request, signal, runId, sessionId, step, policy, emitAndRecord } = options
+): Promise<ProviderAttemptResult> {
+  const {
+    provider,
+    request,
+    signal,
+    taskId,
+    runId,
+    sessionId,
+    step,
+    contextComposition,
+    policy,
+    emitAndRecord,
+  } = options
+  const taskFields = taskId === undefined ? {} : { taskId }
   const budgetStartedAt = performance.now()
   const streamingProvider = asStreamingProvider(provider)
   let attempt = 0
+  let pendingRetryWaitMs = 0
   let lastError: ProviderRequestError | undefined
 
   while (attempt < policy.maxAttempts) {
@@ -453,13 +536,17 @@ async function requestProviderWithRetry(
     attempt++
     options.beforeAttempt()
     options.onAttempt()
+    const attemptId = randomUUID()
     const attemptStartedAt = performance.now()
     await emitAndRecord('provider.attempt.started', {
+      ...taskFields,
       runId,
       sessionId,
       step,
       attempt,
+      attemptId,
       maxAttempts: policy.maxAttempts,
+      contextComposition,
     })
     throwIfCancelled(signal)
 
@@ -468,46 +555,87 @@ async function requestProviderWithRetry(
         signal,
         timeoutMs: policy.requestTimeoutMs,
       }
-      const response =
-        streamingProvider === undefined
-          ? await awaitWithCancellation(provider.request(request, requestOptions), signal)
-          : await collectStreamingResponse(streamingProvider, request, requestOptions, {
-              signal,
-              onDelta: options.onDelta,
-            }).then((result) => {
-              if (result.usage !== undefined) {
-                options.onUsage(result.usage)
-              }
-              return result.response
-            })
+      let response: LlmResponse
+      let usage: LlmUsage | undefined
+      let attemptSegments: readonly TimingSegment[] = [
+        { stage: 'provider-request', durationMs: performance.now() - attemptStartedAt },
+      ]
+      if (streamingProvider === undefined) {
+        response = await awaitWithCancellation(provider.request(request, requestOptions), signal)
+        assertLlmResponse(response)
+        usage = response.usage
+      } else {
+        const collected = await collectStreamingResponse(
+          streamingProvider,
+          request,
+          requestOptions,
+          {
+            signal,
+            onDelta: (delta) => options.onDelta(delta, attemptId),
+          },
+        )
+        response = collected.response
+        usage = collected.usage
+        attemptSegments = collected.timing
+      }
       throwIfCancelled(signal)
       assertLlmResponse(response)
-      if (!streamingProvider && response.usage !== undefined) {
-        options.onUsage(response.usage)
+      const usageObservation = classifyUsage(usage)
+      if (usage !== undefined) {
+        options.onUsage(usage)
+        await emitAndRecord('provider.attempt.usage', {
+          ...taskFields,
+          runId,
+          sessionId,
+          step,
+          attempt,
+          attemptId,
+          maxAttempts: policy.maxAttempts,
+          usage: usageObservation,
+        })
       }
+      const timingSegments: TimingSegment[] = [
+        ...(pendingRetryWaitMs > 0
+          ? [{ stage: 'retry-wait' as const, durationMs: pendingRetryWaitMs }]
+          : []),
+        ...attemptSegments,
+      ]
       await emitAndRecord('provider.attempt.completed', {
+        ...taskFields,
         runId,
         sessionId,
         step,
         attempt,
+        attemptId,
         maxAttempts: policy.maxAttempts,
         durationMs: performance.now() - attemptStartedAt,
+        usage: usageObservation,
+        timingBreakdown: createTimingBreakdown(timingSegments),
       })
       throwIfCancelled(signal)
-      return response
+      return { response, attemptId }
     } catch (error) {
       if (signal.aborted) {
         throw new RunCancelledError(normalizeCancelReason(signal.reason))
       }
       const providerError = toProviderRequestError(error)
       lastError = providerError
+      const failedTiming = createTimingBreakdown([
+        ...(pendingRetryWaitMs > 0
+          ? [{ stage: 'retry-wait' as const, durationMs: pendingRetryWaitMs }]
+          : []),
+        { stage: 'provider-request', durationMs: performance.now() - attemptStartedAt },
+      ])
       await emitAndRecord('provider.attempt.failed', {
+        ...taskFields,
         runId,
         sessionId,
         step,
         attempt,
+        attemptId,
         maxAttempts: policy.maxAttempts,
         durationMs: performance.now() - attemptStartedAt,
+        timingBreakdown: failedTiming,
         errorCode: providerError.code,
         retryable: providerError.retryable,
         ...(providerError.httpStatus === undefined ? {} : { httpStatus: providerError.httpStatus }),
@@ -527,10 +655,12 @@ async function requestProviderWithRetry(
         throw providerError
       }
       await emitAndRecord('provider.retry.scheduled', {
+        ...taskFields,
         runId,
         sessionId,
         step,
         attempt,
+        attemptId,
         nextAttempt: attempt + 1,
         retryDelayMs,
         errorCode: providerError.code,
@@ -538,7 +668,9 @@ async function requestProviderWithRetry(
       })
       options.onRetry()
       throwIfCancelled(signal)
+      const retryWaitStartedAt = performance.now()
       await delay(retryDelayMs, signal)
+      pendingRetryWaitMs = performance.now() - retryWaitStartedAt
     } finally {
       options.onAttemptDuration(Math.max(0, performance.now() - attemptStartedAt))
     }
@@ -556,6 +688,7 @@ async function requestProviderWithRetry(
 interface CollectedStreamingResponse {
   readonly response: LlmResponse
   readonly usage?: LlmUsage
+  readonly timing: readonly TimingSegment[]
 }
 
 async function collectStreamingResponse(
@@ -567,6 +700,9 @@ async function collectStreamingResponse(
     readonly onDelta: (delta: string) => Promise<void>
   },
 ): Promise<CollectedStreamingResponse> {
+  const startedAt = performance.now()
+  let firstEventAt: number | undefined
+  let streamCompletedAt: number | undefined
   const fragments = new Map<number, { id: string; name: string; arguments: string }>()
   const text: string[] = []
   let usage: LlmUsage | undefined
@@ -578,8 +714,10 @@ async function collectStreamingResponse(
       const next = await awaitWithCancellation(iterator.next(), options.signal)
       if (next.done) {
         completed = true
+        streamCompletedAt = performance.now()
         break
       }
+      firstEventAt ??= performance.now()
       const event = next.value
       assertProviderStreamEvent(event)
       if (event.type === 'text-delta') {
@@ -610,6 +748,9 @@ async function collectStreamingResponse(
     closeAsyncIterator(iterator)
   }
 
+  const completedAt = streamCompletedAt ?? performance.now()
+  const firstResponseAt = firstEventAt ?? completedAt
+
   const content = text.join('')
   const toolCalls = [...fragments.entries()]
     .sort(([left], [right]) => left - right)
@@ -628,11 +769,19 @@ async function collectStreamingResponse(
     return {
       response: { type: 'tool-calls', content, toolCalls },
       ...(usage === undefined ? {} : { usage }),
+      timing: [
+        { stage: 'provider-request', durationMs: Math.max(0, firstResponseAt - startedAt) },
+        { stage: 'streaming', durationMs: Math.max(0, completedAt - firstResponseAt) },
+      ],
     }
   }
   return {
     response: { type: 'final', content },
     ...(usage === undefined ? {} : { usage }),
+    timing: [
+      { stage: 'provider-request', durationMs: Math.max(0, firstResponseAt - startedAt) },
+      { stage: 'streaming', durationMs: Math.max(0, completedAt - firstResponseAt) },
+    ],
   }
 }
 
@@ -998,6 +1147,117 @@ function isToolCall(value: unknown): boolean {
     candidate.arguments !== null &&
     !Array.isArray(candidate.arguments)
   )
+}
+
+function estimateRequestContext(request: LlmRequest): {
+  readonly systemPrompt: SizeEstimate
+  readonly messages: SizeEstimate
+  readonly toolSchema: SizeEstimate
+  readonly toolResults: SizeEstimate
+  readonly projected: SizeEstimate
+} {
+  const systemPrompt = request.messages
+    .filter((message) => message.role === 'system')
+    .map((message) => message.content)
+    .join('\n')
+  const messages = request.messages.filter(
+    (message) => message.role !== 'system' && message.role !== 'tool',
+  )
+  const toolResults = request.messages.filter((message) => message.role === 'tool')
+  const raw = {
+    bytes:
+      estimateSize(systemPrompt).bytes +
+      estimateSize(messages).bytes +
+      estimateSize(request.tools).bytes +
+      estimateSize(toolResults).bytes,
+    estimatedTokens:
+      estimateSize(systemPrompt).estimatedTokens +
+      estimateSize(messages).estimatedTokens +
+      estimateSize(request.tools).estimatedTokens +
+      estimateSize(toolResults).estimatedTokens,
+  }
+
+  return {
+    systemPrompt: estimateSize(systemPrompt),
+    messages: estimateSize(messages),
+    toolSchema: estimateSize(request.tools),
+    toolResults: estimateSize(toolResults),
+    projected: raw,
+  }
+}
+
+function estimateSize(value: unknown): SizeEstimate {
+  if (Array.isArray(value) && value.length === 0) {
+    return { bytes: 0, estimatedTokens: 0 }
+  }
+  const serialized = JSON.stringify(value) ?? ''
+  const bytes = Buffer.byteLength(serialized, 'utf8')
+  return { bytes, estimatedTokens: Math.ceil(bytes / 4) }
+}
+
+function toolMessage(call: ToolCall, result: ToolResult): ToolMessage {
+  return {
+    role: 'tool',
+    toolCallId: call.id,
+    name: call.name,
+    content: result.content,
+    isError: result.isError === true,
+    ...toolResultMetadata(result),
+  }
+}
+
+function toolResultObservation(result: ToolResult): ToolResultObservation {
+  const providerContextBytes =
+    result.providerContextBytes ?? Buffer.byteLength(result.content, 'utf8')
+  return {
+    ...toolResultMetadata(result),
+    rawResultBytes: result.rawResultBytes ?? providerContextBytes,
+    providerContextBytes,
+    truncated: result.truncated ?? false,
+    terminationReason:
+      result.terminationReason ?? (result.isError === true ? 'error' : 'completed'),
+    artifactRefs: result.artifactRefs ?? [],
+    ...(result.diagnostics === undefined ? {} : { diagnostics: result.diagnostics }),
+  }
+}
+
+function toolResultMetadata(result: ToolResult): ToolResultMessageMetadata {
+  return {
+    ...(result.errorCode === undefined ? {} : { errorCode: result.errorCode }),
+    ...(result.rawResultBytes === undefined ? {} : { rawResultBytes: result.rawResultBytes }),
+    ...(result.providerContextBytes === undefined
+      ? {}
+      : { providerContextBytes: result.providerContextBytes }),
+    ...(result.estimatedTokens === undefined ? {} : { estimatedTokens: result.estimatedTokens }),
+    ...(result.truncated === undefined ? {} : { truncated: result.truncated }),
+    ...(result.terminationReason === undefined
+      ? {}
+      : { terminationReason: result.terminationReason }),
+    ...(result.artifactRefs === undefined ? {} : { artifactRefs: result.artifactRefs }),
+    ...(result.segmentRefs === undefined ? {} : { segmentRefs: result.segmentRefs }),
+    ...(result.contentDigest === undefined ? {} : { contentDigest: result.contentDigest }),
+    ...(result.contentSummary === undefined ? {} : { contentSummary: result.contentSummary }),
+    ...(result.duplicate === undefined ? {} : { duplicate: result.duplicate }),
+    ...(result.duplicateOf === undefined ? {} : { duplicateOf: result.duplicateOf }),
+    ...(result.duplicateSimilarity === undefined
+      ? {}
+      : { duplicateSimilarity: result.duplicateSimilarity }),
+  }
+}
+
+function resolveToolResultOptions(options: AgentRunOptions): ProcessToolResultOptions | undefined {
+  if (
+    options.resultBudget === undefined &&
+    options.artifactStore === undefined &&
+    options.deduplicator === undefined
+  ) {
+    return undefined
+  }
+  return {
+    ...(options.resultBudget ?? {}),
+    ...(options.artifactStore === undefined ? {} : { artifactStore: options.artifactStore }),
+    ...(options.deduplicator === undefined ? {} : { deduplicator: options.deduplicator }),
+  }
 }
 
 function optionalLimit(value: number | undefined): number | undefined {

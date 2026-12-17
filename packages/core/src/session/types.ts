@@ -1,4 +1,4 @@
-import type { ToolCall } from '../tools/types.js'
+import type { ToolCall, ToolResultMessageMetadata } from '../tools/types.js'
 
 export type Message = SystemMessage | UserMessage | AssistantMessage | ToolMessage
 
@@ -18,7 +18,7 @@ export interface AssistantMessage {
   readonly toolCalls?: readonly ToolCall[]
 }
 
-export interface ToolMessage {
+export interface ToolMessage extends ToolResultMessageMetadata {
   readonly role: 'tool'
   readonly toolCallId: string
   readonly name: string

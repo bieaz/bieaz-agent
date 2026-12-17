@@ -40,6 +40,42 @@ describe('web search clients', () => {
 })
 
 describe('websearch tool', () => {
+  it('propagates structured search diagnostics into the tool result', async () => {
+    const output = {
+      provider: 'multi',
+      query: 'example',
+      results: [{ title: 'Example', url: 'https://example.com/' }],
+      diagnostics: {
+        backends: [
+          {
+            backendAttemptId: 'attempt-1',
+            name: 'example',
+            status: 'succeeded' as const,
+            durationMs: 3,
+            resultCount: 1,
+            sourceIds: ['source-1'],
+          },
+        ],
+        recall: {
+          stage: 'search' as const,
+          discoveredCount: 1,
+          retainedCount: 1,
+          droppedReasons: {},
+          recall: 1,
+        },
+      },
+    }
+    const tool = createWebSearchTool({ search: async () => output })
+
+    const result = await tool.execute({ query: 'example' })
+
+    expect(result).toMatchObject({
+      content: expect.stringContaining('"diagnostics"'),
+      diagnostics: output.diagnostics,
+      terminationReason: 'completed',
+    })
+  })
+
   it('rejects blank query without calling the client', async () => {
     const client = { search: vi.fn() }
     const tool = createWebSearchTool(client)

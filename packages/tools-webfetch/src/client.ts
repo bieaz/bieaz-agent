@@ -1,12 +1,19 @@
+import { createHash } from 'node:crypto'
 import type { LookupFunction } from 'node:net'
+import { createTimingBreakdown } from '@crawler-agent/core/index.js'
+import type { TimingStage } from '@crawler-agent/core/index.js'
 import { parse } from 'node-html-parser'
 import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from 'undici'
 import { WebFetchError } from './errors.js'
+import { extractContent } from './extract.js'
+import { parseLinks } from './parse.js'
 import { defaultResolveHostname, resolveSafeAddress, type ResolvedAddress } from './security.js'
 import type {
   FetchedPage,
   WebFetchClientOptions,
   WebFetchDependencies,
+  WebFetchDiagnosticStatus,
+  WebFetchDiagnostics,
   WebFetchFunction,
   WebFetchRequestGuard,
 } from './types.js'
@@ -46,12 +53,19 @@ export class WebFetchClient {
   async fetchPage(input: WebFetchInput): Promise<FetchedPage> {
     const maxBytes = input.maxBytes ?? this.maxBytes
     const timeoutMs = input.timeoutMs ?? this.timeoutMs
-    let current = normalizeUrl(input.url)
     const visited: string[] = []
+    const durations = emptyTimingDurations()
+    let latestStatusCode: number | undefined
+    let latestContentType: string | undefined
+    let rawBytes = 0
+    let parseInputBytes = 0
+    let parsedBytes = 0
+    let current = ''
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
 
     try {
+      current = normalizeUrl(input.url)
       for (let redirectCount = 0; ; redirectCount++) {
         throwIfTimedOut(controller.signal, timeoutMs)
         if (redirectCount > this.maxRedirects) {
@@ -66,6 +80,7 @@ export class WebFetchClient {
         await input.requestGuard?.(url)
         throwIfTimedOut(controller.signal, timeoutMs)
         let address: ResolvedAddress
+        const dnsStartedAt = performance.now()
         try {
           address = await abortable(
             resolveSafeAddress(url, this.resolveHostname),
@@ -80,21 +95,30 @@ export class WebFetchClient {
             throw error
           }
           throw new WebFetchError('network-error', errorMessage(error), { cause: error })
+        } finally {
+          durations.dns += Math.max(0, performance.now() - dnsStartedAt)
         }
         visited.push(url.toString())
         const dispatcher = createPinnedDispatcher(address)
 
         try {
-          const response = await this.fetchImpl(url, {
-            method: 'GET',
-            redirect: 'manual',
-            headers: {
-              'user-agent': this.userAgent,
-              accept: this.allowedContentTypes.join(', '),
-            },
-            signal: controller.signal,
-            dispatcher,
-          })
+          const requestStartedAt = performance.now()
+          let response: UndiciResponse
+          try {
+            response = await this.fetchImpl(url, {
+              method: 'GET',
+              redirect: 'manual',
+              headers: {
+                'user-agent': this.userAgent,
+                accept: this.allowedContentTypes.join(', '),
+              },
+              signal: controller.signal,
+              dispatcher,
+            })
+          } finally {
+            durations.ttfb += Math.max(0, performance.now() - requestStartedAt)
+          }
+          latestStatusCode = response.status
           if (controller.signal.aborted) {
             await cancelBody(response)
             throw createTimeoutError(timeoutMs, controller.signal.reason)
@@ -121,6 +145,7 @@ export class WebFetchClient {
           }
 
           const contentType = response.headers.get('content-type') ?? undefined
+          latestContentType = contentType
           const isSuccessful = response.status >= 200 && response.status < 300
           if (isSuccessful && contentType && !this.isAllowedContentType(contentType)) {
             await cancelBody(response)
@@ -138,17 +163,48 @@ export class WebFetchClient {
             )
           }
 
+          const downloadStartedAt = performance.now()
           const bodyBytes = await readBodyWithLimit(response, maxBytes, controller.signal)
+          durations.download += Math.max(0, performance.now() - downloadStartedAt)
+          rawBytes = bodyBytes.byteLength
+          parseInputBytes = bodyBytes.byteLength
+
+          const parseStartedAt = performance.now()
           const body = decodeBody(bodyBytes, contentType)
           const metadata = extractMetadata(body)
+          const text = extractContent({ html: body })
+          const links = parseLinks({ html: body, baseUrl: url.toString() })
+          durations.parse += Math.max(0, performance.now() - parseStartedAt)
+          parsedBytes = Buffer.byteLength(text, 'utf8')
+
+          const status: WebFetchDiagnosticStatus = !isSuccessful
+            ? 'http-error'
+            : bodyBytes.byteLength === 0
+              ? 'empty-body'
+              : 'succeeded'
           const page: FetchedPage = {
             finalUrl: url.toString(),
             status: response.status,
             ...(contentType !== undefined ? { contentType } : {}),
             contentLength: bodyBytes.byteLength,
             body,
+            html: body,
+            text,
+            links,
+            artifactRef: createArtifactRef(bodyBytes),
             ...metadata,
             redirects: visited.slice(0, -1),
+            diagnostics: createWebFetchDiagnostics({
+              status,
+              ...(status === 'succeeded' ? {} : { errorCode: status }),
+              statusCode: response.status,
+              ...(contentType === undefined ? {} : { contentType }),
+              redirectCount: Math.max(0, visited.length - 1),
+              rawBytes,
+              parseInputBytes,
+              parsedBytes,
+              durations,
+            }),
           }
           return page
         } catch (error) {
@@ -164,10 +220,38 @@ export class WebFetchClient {
         }
       }
     } catch (error) {
-      if (controller.signal.aborted && !isTimeoutError(error)) {
-        throw createTimeoutError(timeoutMs, error)
+      const normalized =
+        controller.signal.aborted && !isTimeoutError(error)
+          ? createTimeoutError(timeoutMs, error)
+          : error
+      if (normalized instanceof WebFetchError) {
+        throw withDiagnostics(
+          normalized,
+          createWebFetchDiagnostics({
+            status: normalized.code,
+            errorCode: normalized.code,
+            ...(latestStatusCode === undefined ? {} : { statusCode: latestStatusCode }),
+            ...(latestContentType === undefined ? {} : { contentType: latestContentType }),
+            redirectCount: Math.max(0, visited.length - 1),
+            rawBytes,
+            parseInputBytes,
+            parsedBytes,
+            durations,
+          }),
+        )
       }
-      throw error
+      throw withDiagnostics(
+        new WebFetchError('network-error', errorMessage(normalized), { cause: normalized }),
+        createWebFetchDiagnostics({
+          status: 'network-error',
+          errorCode: 'network-error',
+          redirectCount: Math.max(0, visited.length - 1),
+          rawBytes,
+          parseInputBytes,
+          parsedBytes,
+          durations,
+        }),
+      )
     } finally {
       clearTimeout(timer)
     }
@@ -293,6 +377,63 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 function createTimeoutError(timeoutMs: number, cause: unknown): WebFetchError {
   return new WebFetchError('timeout', `request timed out after ${timeoutMs}ms`, { cause })
+}
+
+interface TimingDurations {
+  dns: number
+  connect: number
+  ttfb: number
+  download: number
+  parse: number
+}
+
+function emptyTimingDurations(): TimingDurations {
+  return { dns: 0, connect: 0, ttfb: 0, download: 0, parse: 0 }
+}
+
+function createWebFetchDiagnostics(input: {
+  readonly status: WebFetchDiagnosticStatus
+  readonly errorCode?: WebFetchDiagnosticStatus
+  readonly statusCode?: number
+  readonly contentType?: string
+  readonly redirectCount: number
+  readonly rawBytes: number
+  readonly parseInputBytes: number
+  readonly parsedBytes: number
+  readonly durations: TimingDurations
+}): WebFetchDiagnostics {
+  const stages: readonly { stage: TimingStage; durationMs: number }[] = [
+    { stage: 'dns', durationMs: input.durations.dns },
+    { stage: 'connect', durationMs: input.durations.connect },
+    { stage: 'ttfb', durationMs: input.durations.ttfb },
+    { stage: 'download', durationMs: input.durations.download },
+    { stage: 'parse', durationMs: input.durations.parse },
+  ]
+  return {
+    status: input.status,
+    ...(input.errorCode === undefined ? {} : { errorCode: input.errorCode }),
+    ...(input.statusCode === undefined ? {} : { statusCode: input.statusCode }),
+    ...(input.contentType === undefined ? {} : { contentType: input.contentType }),
+    redirectCount: input.redirectCount,
+    rawBytes: input.rawBytes,
+    parseInputBytes: input.parseInputBytes,
+    parsedBytes: input.parsedBytes,
+    timings: createTimingBreakdown(stages),
+  }
+}
+
+function withDiagnostics(error: WebFetchError, diagnostics: WebFetchDiagnostics): WebFetchError {
+  if (error.diagnostics !== undefined) {
+    return error
+  }
+  return new WebFetchError(error.code, error.message, {
+    cause: error.cause,
+    diagnostics,
+  })
+}
+
+function createArtifactRef(bytes: Uint8Array): string {
+  return `webfetch:sha256:${createHash('sha256').update(bytes).digest('hex')}`
 }
 
 function throwIfTimedOut(signal: AbortSignal, timeoutMs: number): void {

@@ -1,7 +1,6 @@
 import { parse } from 'node-html-parser'
 
 const MAX_HTML_LENGTH = 1_000_000
-const MAX_EXTRACTED_LENGTH = 10_000
 
 export interface ExtractContentInput {
   readonly html: string
@@ -18,6 +17,9 @@ export function extractContent(input: ExtractContentInput): string {
   }
 
   const root = parse(html)
+  for (const node of root.querySelectorAll('script, style, noscript')) {
+    node.remove()
+  }
   if (input.selector) {
     const text = root
       .querySelectorAll(input.selector)
@@ -26,12 +28,9 @@ export function extractContent(input: ExtractContentInput): string {
     return trimText(text)
   }
 
-  for (const node of root.querySelectorAll('script, style, noscript')) {
-    node.remove()
-  }
   return trimText(root.text)
 }
 
 function trimText(text: string): string {
-  return text.replace(/\s+/g, ' ').trim().slice(0, MAX_EXTRACTED_LENGTH)
+  return text.replace(/\s+/g, ' ').trim()
 }

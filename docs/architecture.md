@@ -152,8 +152,48 @@ HTTP、网络和无效响应错误。RunStore 严格校验并持久化可选 `us
 Run、任务级 retry 和 safe resume 后汇总量。Run 明细是权威来源，Task 汇总是展示和预算视图。
 
 流式 delta 目前在 Provider attempt 完成前发出。若流中途失败并触发同 Run 的请求级重试，事件
-消费者可能收到重复增量；最终 Run answer/usage 不重复。展示层应在阶段 H/I 通过 attempt 级流标识
-或缓冲提交策略处理该风险。
+消费者可能收到重复增量；最终 Run answer/usage 不重复。H1 已为每次 Provider attempt 和流式 delta
+增加稳定 `attemptId`，展示层应据此隔离或在阶段 I 采用缓冲提交策略。
+
+## 2e. H1/H2 边界（H1 产品主路径已实现，H2 尚未实现）
+
+H1 和 H2 共用阶段 H 的进度日志与实施计划，但改变对象不同：
+
+```text
+H1 可观测性与运行证据
+  Core 公开事件 / DTO / 脱敏边界
+    -> AgentLoop、TaskEngine、WebSearch/WebFetch 关联、上下文和召回诊断
+    -> RunStore 可加载、可重建的派生 trace 与大小摘要
+    -> apps/runner 只做协议转换、标准输出和结果提交
+
+H2 执行效率与检索质量
+  Tool result envelope / artifact / 字节、Token、次数、时间和重定向预算
+    -> Run 内页面快照缓存与正文/标题/表格/脚注/元数据/导航分段索引
+    -> balanced / high-recall 通用档位与确定性上下文投影
+    -> 精确/近似去重、有界只读并行、后端健康 fan-out
+    -> 来源独立性、有界多阶段检索和最多一次无工具最终收束
+```
+
+H1 的核心职责是让事实可被审计：Task、Run、Session、Step、Provider attempt 和 Tool call 的关系
+必须能从持久记录中恢复；usage 必须区分“未报告”和真实零值；Provider 失败、Tool 失败、Runner
+协议错误和答案语义错误必须由各自负责的层分类。Runner 的 `output_error` 属于外部协议适配结果，
+不写入 Core 错误枚举，也不触发产品代码中的 Bench 特判。trace 必须带 schema version，并可由
+Session/Events/Result 重建；Provider attempt、流式 delta、上下文组成、分段时间、原始/投影大小和
+search/fetch/extract/context 召回是同一证据链的组成部分。
+
+H1 产品主路径已在 `packages/core/src/observability`、AgentLoop 事件和 `packages/run-store/src/trace.ts`
+落地。Runner 只参与外部 Harness Bench 协议转换，当前未合入也未成为产品依赖；需要实际运行 Bench
+时再恢复其输出标记、trace 转换和 `output_error` 分类验证。
+
+H2 的核心职责是约束进入模型的数据和无效动作。`fetch_page` 的原始 HTML、解析文本、链接、页面
+状态、分段索引和 artifact 引用是不同数据；默认模型上下文只应接收有预算的提取结果、导航摘要和
+来源引用。分段索引必须保留表格、列表、脚注、附录、分页和导航的恢复入口。精确重复与近似重复要
+分别识别；只有显式 `parallel-safe` 的独立只读工具可以有界并发，同 host 抓取、限流和写操作保持
+串行，结果按原调用顺序合并。去重、预算、压缩和页面分类应位于可复用的执行/工具边界，而不是
+TUI、Runner 或单个 Bench 适配器中。大内容 artifact 进入存储层，Session/Run JSONL 只保存引用和摘要。
+
+本阶段不提前锁定具体公共类型名和字段名；实现时必须先通过契约测试确定向后兼容、序列化和脱敏
+行为，再进入 H2。现有 Core 对 UI、Runner、日志系统和存储实现的依赖方向不变。
 
 ## 3. 插件机制
 
@@ -246,9 +286,10 @@ Crawler Agent 不绕过页面安全边界。每次 `WebFetchClient` 请求和重
 真实模型才会根据任务选择已加载的页面级或任务级工具。
 
 `apps/tui` 在阶段 G、H 保持最小交互形态；`packages/tui-core` 只负责 Harness 组装和公开接口
-适配。阶段 H 先把工具调用、公开推理摘要、来源和运行指标稳定为结构化事件 / DTO；阶段 I 再把
-布局、主题、卡片、状态交互和链接展示放到 `apps/tui` 或独立 presentation 包。这样 UI 不需要
-读取 Core 私有对象、解析非结构化日志或依赖模型隐藏的原始思维链。
+适配。阶段 H1 先把工具调用、公开进度摘要、来源和运行指标稳定为结构化事件 / DTO；阶段 H2 再
+约束结果大小、上下文档位和检索质量；阶段 I 再把布局、主题、卡片、状态交互和链接展示放到
+`apps/tui` 或独立 presentation 包。这样 UI 不需要读取 Core 私有对象、解析非结构化日志或依赖
+模型隐藏的原始思维链。
 
 运行控制包括同 host 请求间隔、固定 250 ms 重试退避、瞬时错误有限重试、任务剩余预算限制和
 结构化部分报告。当前按单任务串行推进；运行结果可持久化和审计回放，但不支持运行中崩溃恢复、
@@ -282,17 +323,19 @@ runs/<run-id>/result.json
 
 当前路线阶段状态：
 
-| 阶段                        | 状态 | 对应实现                                                              |
-| --------------------------- | ---- | --------------------------------------------------------------------- |
-| A 工程基线与可复现交付      | 完成 | LICENSE、版本策略、离线 Demo、`verify:clean`                          |
-| B Agent Core 可靠性强化     | 完成 | Provider 异常路径、事件隔离、object 校验、Run Record                  |
-| C WebSearch 多后端融合      | 完成 | `MultiWebSearchClient`、融合与失败策略                                |
-| D WebFetch 与 Crawler Tools | 完成 | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
-| D1 WebFetch 安全加固        | 完成 | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
-| E Crawler Agent 策略层      | 完成 | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
-| F Session / Run 持久化      | 完成 | `packages/run-store`：JSONL 写入、校验加载、恢复和审计回放            |
-| G0 Core 契约收口            | 完成 | Run 级 Session、状态判别联合、ToolRuntime、Provider 单一消息真源      |
-| G LLM 与任务执行鲁棒性      | 完成 | Task/Run 状态、单进程调度、取消/重试、resume、流式、usage 和指标      |
+| 阶段                        | 状态   | 对应实现                                                              |
+| --------------------------- | ------ | --------------------------------------------------------------------- |
+| A 工程基线与可复现交付      | 完成   | LICENSE、版本策略、离线 Demo、`verify:clean`                          |
+| B Agent Core 可靠性强化     | 完成   | Provider 异常路径、事件隔离、object 校验、Run Record                  |
+| C WebSearch 多后端融合      | 完成   | `MultiWebSearchClient`、融合与失败策略                                |
+| D WebFetch 与 Crawler Tools | 完成   | `packages/tools-webfetch`：fetch_page / parse_links / extract_content |
+| D1 WebFetch 安全加固        | 完成   | DNS 固定、公网地址校验、流式限额、完整 body 超时                      |
+| E Crawler Agent 策略层      | 完成   | `packages/crawler-agent`：BFS、策略、限速、重试、报告与 crawl_site    |
+| F Session / Run 持久化      | 完成   | `packages/run-store`：JSONL 写入、校验加载、恢复和审计回放            |
+| G0 Core 契约收口            | 完成   | Run 级 Session、状态判别联合、ToolRuntime、Provider 单一消息真源      |
+| G LLM 与任务执行鲁棒性      | 完成   | Task/Run 状态、单进程调度、取消/重试、resume、流式、usage 和指标      |
+| H1 可观测性与运行证据       | 完成   | 可重建 trace、attempt 关联、上下文/耗时/召回证据、来源和统一脱敏      |
+| H2 执行效率与检索质量       | 待开发 | 页面快照/分段、预算档位、去重、受限并行、多阶段检索和来源独立性       |
 
 历史阶段对应关系：
 
@@ -335,7 +378,7 @@ Agent 可见工具
 
 UI / 展示
   -> 位于 apps 或独立 presentation 包
-  -> 阶段 H 稳定输入契约，阶段 I 实现视觉和交互
+  -> H1 稳定运行证据和输入契约，阶段 I 实现视觉和交互
 ```
 
 能力数量增多后可以把外部能力适配器收敛到：
@@ -355,7 +398,10 @@ JSONL，Provider 私有格式只在 LLM adapter 内转换。阶段 J 不包含�
 
 未来阶段顺序以 `docs/development-guide.md` 为准：
 
-- 阶段 H 提供可观测性和 UI 所需的稳定事件、工具调用、公开推理摘要、来源和指标契约；
+- 阶段 H1 提供可重建运行证据、稳定 attempt/来源关联、上下文组成、分段时间、召回观测、usage/错误
+  归因和统一脱敏；
+- 阶段 H2 在 H1 证据之上约束工具结果与上下文大小，加入页面快照/分段索引、预算档位、精确/近似
+  去重、有界只读并行、多阶段检索和来源独立性，减少重复搜索/抓取和无效页面消耗；
 - 阶段 I 完成端到端 Demo，并实现 TUI 视觉、布局、工具卡片、状态交互和来源链接展示；
 - 阶段 J 完成图片来源安全处理、视觉模型适配、图片识别结果持久化和展示；只输出文本或结构化文本，不生产媒体资产。
 

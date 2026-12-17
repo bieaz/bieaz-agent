@@ -371,6 +371,137 @@ describe('WebFetchClient', () => {
     expect(cancelled).toBe(true)
   }, 1000)
 
+  it('records safe page diagnostics and separates raw, parsed, link, and artifact fields', async () => {
+    const body =
+      '<!doctype html><html><head><title>Structured</title></head><body><a href="/next">Next</a><p>Readable text</p></body></html>'
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(body, {
+        status: 200,
+        headers: {
+          'content-type': 'text/html; charset=utf-8',
+          'set-cookie': 'session=secret',
+          authorization: 'Bearer secret',
+        },
+      }),
+    )
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+
+    const page = await client.fetchPage({ url: 'https://example.com/start' })
+
+    expect(page).toMatchObject({
+      body,
+      html: body,
+      text: expect.stringContaining('Readable text'),
+      links: [{ text: 'Next', href: 'https://example.com/next' }],
+      artifactRef: expect.stringMatching(/^webfetch:sha256:/),
+      diagnostics: {
+        status: 'succeeded',
+        statusCode: 200,
+        redirectCount: 0,
+        rawBytes: Buffer.byteLength(body),
+        parseInputBytes: Buffer.byteLength(body),
+        parsedBytes: expect.any(Number),
+        timings: {
+          stages: expect.arrayContaining([
+            expect.objectContaining({ stage: 'dns' }),
+            expect.objectContaining({ stage: 'connect' }),
+            expect.objectContaining({ stage: 'ttfb' }),
+            expect.objectContaining({ stage: 'download' }),
+            expect.objectContaining({ stage: 'parse' }),
+          ]),
+          totalMs: expect.any(Number),
+        },
+      },
+    })
+    expect(JSON.stringify(page)).not.toContain('session=secret')
+    expect(JSON.stringify(page)).not.toContain('Bearer secret')
+  })
+
+  it('classifies HTTP errors and empty bodies in diagnostics', async () => {
+    const notFound = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(
+        new Response('missing', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        }),
+      ),
+      resolveHostname: publicDns,
+    })
+    const empty = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(
+        new Response('', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        }),
+      ),
+      resolveHostname: publicDns,
+    })
+
+    await expect(notFound.fetchPage({ url: 'https://example.com/missing' })).resolves.toMatchObject(
+      {
+        diagnostics: { status: 'http-error', errorCode: 'http-error', statusCode: 404 },
+      },
+    )
+    await expect(empty.fetchPage({ url: 'https://example.com/empty' })).resolves.toMatchObject({
+      diagnostics: { status: 'empty-body', errorCode: 'empty-body', rawBytes: 0 },
+    })
+  })
+
+  it('adds redirect count and timing diagnostics to the final page', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 302,
+          headers: { location: '/final' },
+        }),
+      )
+      .mockResolvedValueOnce(htmlResponse('<title>Final</title>'))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+
+    const page = await client.fetchPage({ url: 'https://example.com/start' })
+
+    expect(page.diagnostics).toMatchObject({
+      status: 'succeeded',
+      redirectCount: 1,
+      timings: {
+        stages: expect.arrayContaining([expect.objectContaining({ stage: 'dns' })]),
+      },
+    })
+  })
+
+  it('attaches safe timeout diagnostics to fetch errors', async () => {
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockImplementation(
+        (_input: unknown, init?: { signal?: AbortSignal }) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')))
+          }),
+      ),
+      resolveHostname: publicDns,
+      timeoutMs: 1,
+    })
+
+    const error = await captureError(client.fetchPage({ url: 'https://example.com/' }))
+
+    expect(error).toMatchObject({
+      code: 'timeout',
+      diagnostics: {
+        status: 'timeout',
+        errorCode: 'timeout',
+        redirectCount: 0,
+        rawBytes: 0,
+        timings: {
+          stages: expect.arrayContaining([
+            expect.objectContaining({ stage: 'dns' }),
+            expect.objectContaining({ stage: 'ttfb' }),
+          ]),
+        },
+      },
+    })
+    expect(JSON.stringify(error.diagnostics)).not.toContain('Bearer')
+  })
+
   it('classifies invalid URLs', async () => {
     const client = new WebFetchClient({ resolveHostname: publicDns })
     const error = await captureError(client.fetchPage({ url: '   ' }))
