@@ -1,0 +1,95 @@
+import { describe, expect, it } from 'vitest'
+import { rankSearchSources } from '../src/source-ranking.js'
+import type { SearchSourceCandidate } from '../src/source-ranking.js'
+
+function candidate(
+  url: string,
+  overrides: Partial<SearchSourceCandidate> = {},
+): SearchSourceCandidate {
+  return {
+    title: overrides.title ?? url,
+    url,
+    provider: overrides.provider ?? 'test-provider',
+    rank: overrides.rank ?? 1,
+    quality: overrides.quality ?? 'ok',
+    ...overrides,
+  }
+}
+
+describe('source ranking', () => {
+  it('deduplicates canonical URLs and lowers same-domain independence without dropping legitimate sources', () => {
+    const results = rankSearchSources(
+      [
+        candidate('https://example.com/a?utm_source=news', { rank: 1 }),
+        candidate('https://example.com/a', { rank: 4 }),
+        candidate('https://example.com/b', { rank: 2 }),
+        candidate('https://other.example.com/good', { rank: 1 }),
+        candidate('https://blocked.example.com/page', {
+          rank: 1,
+          quality: 'captcha',
+        }),
+      ],
+      { preferredDomains: ['example.com'] },
+    )
+
+    expect(results.map((item) => item.url)).not.toContain('https://example.com/a?utm_source=news')
+    expect(results).toHaveLength(4)
+    expect(new Set(results.map((item) => item.url)).size).toBe(results.length)
+    expect(results.map((item) => item.rank)).toEqual([1, 2, 3, 4])
+    expect(results.every((item) => item.provider.length > 0)).toBe(true)
+    expect(results.every((item) => item.domain.length > 0)).toBe(true)
+    expect(results.every((item) => item.reasons.length > 0)).toBe(true)
+
+    const sameDomainSecond = results.find((item) => item.url === 'https://example.com/b')
+    const independent = results.find((item) => item.url === 'https://other.example.com/good')
+    const captcha = results.find((item) => item.url === 'https://blocked.example.com/page')
+    expect(sameDomainSecond).toBeDefined()
+    expect(independent).toBeDefined()
+    expect(captcha).toBeDefined()
+    expect(sameDomainSecond!.sourceIndependence).toBeLessThan(independent!.sourceIndependence)
+    expect(captcha!.quality).toBe('captcha')
+    expect(independent!.reasons).not.toContain('preferred-domain')
+  })
+
+  it('penalizes mirrored pages across domains using canonical URL, digest, and redirect chains', () => {
+    const results = rankSearchSources([
+      candidate('https://alpha.example/article', {
+        canonicalUrl: 'https://origin.example/article',
+        contentDigest: 'sha256:same',
+        redirectChain: ['https://short.example/x', 'https://alpha.example/article'],
+      }),
+      candidate('https://mirror.example/article', {
+        canonicalUrl: 'https://origin.example/article',
+        contentDigest: 'sha256:same',
+        redirectChain: ['https://alpha.example/article', 'https://mirror.example/article'],
+      }),
+      candidate('https://independent.example/article', {
+        canonicalUrl: 'https://independent.example/article',
+        contentDigest: 'sha256:different',
+        redirectChain: ['https://independent.example/article'],
+      }),
+    ])
+
+    expect(results).toHaveLength(3)
+    const alpha = results.find((item) => item.domain === 'alpha.example')
+    const mirror = results.find((item) => item.domain === 'mirror.example')
+    const independent = results.find((item) => item.domain === 'independent.example')
+    expect(alpha).toBeDefined()
+    expect(mirror).toBeDefined()
+    expect(independent).toBeDefined()
+    expect(alpha!.sourceIndependence).toBeLessThan(independent!.sourceIndependence)
+    expect(mirror!.sourceIndependence).toBeLessThan(independent!.sourceIndependence)
+    expect(alpha!.sourceIndependenceGroup).toBe(mirror!.sourceIndependenceGroup)
+    expect(independent!.sourceIndependenceGroup).not.toBe(alpha!.sourceIndependenceGroup)
+  })
+
+  it('keeps ordering deterministic for equal-ranked sources', () => {
+    const input = [
+      candidate('https://first.example/page', { rank: 1 }),
+      candidate('https://second.example/page', { rank: 1 }),
+      candidate('https://third.example/page', { rank: 1 }),
+    ]
+
+    expect(rankSearchSources(input)).toEqual(rankSearchSources(input))
+  })
+})

@@ -9,6 +9,8 @@ import type {
   ContextComposition,
   RecallObservation,
   RecallStage,
+  RunBudgetLimits,
+  RunBudgetProfileName,
   RunEventRecord,
   SessionRecord,
   TimingBreakdown,
@@ -16,6 +18,7 @@ import type {
 } from '@crawler-agent/core/index.js'
 import type {
   RunTrace,
+  RunTraceBudget,
   RunTraceProviderAttempt,
   RunTraceSource,
   RunTraceStep,
@@ -55,9 +58,13 @@ interface MutableToolCall {
   estimatedTokens?: number
   truncated?: boolean
   terminationReason?: string
+  skipReason?: string
   artifactRefs: readonly string[]
   contentDigest?: string
   contentSummary?: string
+  duplicate?: 'exact' | 'near'
+  duplicateOf?: string
+  duplicateSimilarity?: number
   sourceIds: string[]
   diagnostics?: unknown
 }
@@ -75,10 +82,19 @@ export function createRunTrace(input: CreateRunTraceInput): RunTrace {
   const tools = new Map<string, MutableToolCall>()
   const toolOrder: string[] = []
   const timingByStage = new Map<string, number>()
+  let budget: RunTraceBudget | undefined
 
   for (const event of events) {
     const payload = asRecord(event.payload)
     if (payload === undefined) {
+      continue
+    }
+
+    if (event.type === 'agent.started') {
+      const parsed = parseRunBudget(payload.budget)
+      if (parsed !== undefined) {
+        budget = parsed
+      }
       continue
     }
 
@@ -141,7 +157,8 @@ export function createRunTrace(input: CreateRunTraceInput): RunTrace {
       event.type === 'tool.called' ||
       event.type === 'tool.completed' ||
       event.type === 'tool.failed' ||
-      event.type === 'tool.cancelled'
+      event.type === 'tool.cancelled' ||
+      event.type === 'tool.skipped'
     ) {
       const tool = toolCall(payload, tools, toolOrder)
       if (tool === undefined) {
@@ -156,16 +173,22 @@ export function createRunTrace(input: CreateRunTraceInput): RunTrace {
           ? 'completed'
           : event.type === 'tool.failed'
             ? 'failed'
-            : 'cancelled'
+            : event.type === 'tool.skipped'
+              ? 'skipped'
+              : 'cancelled'
       const durationMs = finiteNumber(payload.durationMs)
       const rawResultBytes = integerValue(payload.rawResultBytes)
       const providerContextBytes = integerValue(payload.providerContextBytes)
       const estimatedTokens = integerValue(payload.estimatedTokens)
       const truncated = booleanValue(payload.truncated)
       const terminationReason = stringValue(payload.terminationReason)
+      const skipReason = event.type === 'tool.skipped' ? stringValue(payload.reason) : undefined
       const contentDigest = stringValue(payload.contentDigest)
       const contentSummary =
         typeof payload.contentSummary === 'string' ? payload.contentSummary : undefined
+      const duplicate = stringValue(payload.duplicate)
+      const duplicateOf = stringValue(payload.duplicateOf)
+      const duplicateSimilarity = finiteNumber(payload.duplicateSimilarity)
       if (durationMs !== undefined) tool.durationMs = durationMs
       if (rawResultBytes !== undefined) tool.rawResultBytes = rawResultBytes
       if (providerContextBytes !== undefined) {
@@ -174,15 +197,25 @@ export function createRunTrace(input: CreateRunTraceInput): RunTrace {
       if (estimatedTokens !== undefined) tool.estimatedTokens = estimatedTokens
       if (truncated !== undefined) tool.truncated = truncated
       if (terminationReason !== undefined) tool.terminationReason = terminationReason
+      if (skipReason !== undefined) tool.skipReason = skipReason
       if (contentDigest !== undefined) tool.contentDigest = contentDigest
       if (contentSummary !== undefined) tool.contentSummary = contentSummary
+      if (duplicate === 'exact' || duplicate === 'near') {
+        tool.duplicate = duplicate
+      }
+      if (duplicateOf !== undefined) tool.duplicateOf = duplicateOf
+      if (duplicateSimilarity !== undefined) tool.duplicateSimilarity = duplicateSimilarity
       if ('artifactRefs' in payload) {
         tool.artifactRefs = stringArray(payload.artifactRefs)
       }
       if ('diagnostics' in payload) {
         tool.diagnostics = payload.diagnostics
       }
-      if (event.type !== 'tool.cancelled' && tool.durationMs !== undefined) {
+      if (
+        event.type !== 'tool.cancelled' &&
+        event.type !== 'tool.skipped' &&
+        tool.durationMs !== undefined
+      ) {
         addToolTiming(timingByStage, tool.durationMs, tool.diagnostics)
       }
     }
@@ -208,6 +241,10 @@ export function createRunTrace(input: CreateRunTraceInput): RunTrace {
     runId: input.runId,
     sessionId: input.result.sessionId,
     status: input.result.status,
+    ...(input.result.completionReason === undefined
+      ? {}
+      : { completionReason: input.result.completionReason }),
+    ...(budget === undefined ? {} : { budget }),
     startedAt: input.result.startedAt,
     completedAt: input.result.completedAt,
     events,
@@ -273,6 +310,8 @@ export function isRunTrace(value: unknown, runId: string, sessionId: string): va
     typeof value.status === 'string' &&
     Array.isArray(value.events) &&
     isRecord(value.usage) &&
+    (value.completionReason === undefined || typeof value.completionReason === 'string') &&
+    (value.budget === undefined || isRecord(value.budget)) &&
     Array.isArray(value.steps) &&
     Array.isArray(value.providerAttempts) &&
     Array.isArray(value.toolCalls) &&
@@ -376,9 +415,15 @@ function finalizeToolCall(tool: MutableToolCall): RunTraceToolCall {
     ...(tool.estimatedTokens === undefined ? {} : { estimatedTokens: tool.estimatedTokens }),
     ...(tool.truncated === undefined ? {} : { truncated: tool.truncated }),
     ...(tool.terminationReason === undefined ? {} : { terminationReason: tool.terminationReason }),
+    ...(tool.skipReason === undefined ? {} : { skipReason: tool.skipReason }),
     artifactRefs: tool.artifactRefs,
     ...(tool.contentDigest === undefined ? {} : { contentDigest: tool.contentDigest }),
     ...(tool.contentSummary === undefined ? {} : { contentSummary: tool.contentSummary }),
+    ...(tool.duplicate === undefined ? {} : { duplicate: tool.duplicate }),
+    ...(tool.duplicateOf === undefined ? {} : { duplicateOf: tool.duplicateOf }),
+    ...(tool.duplicateSimilarity === undefined
+      ? {}
+      : { duplicateSimilarity: tool.duplicateSimilarity }),
     sourceIds: tool.sourceIds,
     ...(tool.diagnostics === undefined ? {} : { diagnostics: tool.diagnostics }),
   }
@@ -749,4 +794,41 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return asRecord(value) !== undefined
+}
+
+function parseRunBudget(value: unknown): RunTraceBudget | undefined {
+  const candidate = asRecord(value)
+  if (candidate === undefined) {
+    return undefined
+  }
+  const profile = candidate.profile
+  if (profile !== 'balanced' && profile !== 'high-recall') {
+    return undefined
+  }
+  const limits = asRecord(candidate.limits)
+  if (limits === undefined) {
+    return undefined
+  }
+  const keys: readonly (keyof RunBudgetLimits)[] = [
+    'maxSearches',
+    'maxFetches',
+    'maxRedirects',
+    'maxContextBytes',
+    'maxContextTokens',
+    'maxRetrievalRounds',
+    'maxWallTimeMs',
+    'maxParallelReadOnlyCalls',
+  ]
+  const parsed: Partial<Record<keyof RunBudgetLimits, number>> = {}
+  for (const key of keys) {
+    const number = integerValue(limits[key])
+    if (number === undefined || number < 0) {
+      return undefined
+    }
+    parsed[key] = number
+  }
+  return {
+    profile: profile as RunBudgetProfileName,
+    limits: parsed as RunBudgetLimits,
+  }
 }

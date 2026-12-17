@@ -1,7 +1,7 @@
 # 阶段 H：可观测性与执行质量
 
-> 日期：2026-12-14
-> 状态：H1 产品主路径已完成；H2 进行中（Task 7–8 已完成，Task 9 前暂停）；Runner/Bench 适配已跳过并留待真实接入时恢复
+> 日期：2026-12-17
+> 状态：H1 产品主路径已完成；H2 进行中（Task 7–11 已完成；Task 13–14 已补入计划，准备并行开发）；Runner/Bench 适配已跳过并留待真实接入时恢复
 > 计划：
 > [`docs/superpowers/plans/2026-12-14-phase-h-observability-efficiency.md`](../superpowers/plans/2026-12-14-phase-h-observability-efficiency.md)
 
@@ -10,10 +10,10 @@
 
 ## 进度总览
 
-| 分步 | 名称               | 状态                    |
-| ---- | ------------------ | ----------------------- |
-| H1   | 可观测性与运行证据 | 产品主路径完成          |
-| H2   | 执行效率与检索质量 | 进行中（Task 7–8 完成） |
+| 分步 | 名称               | 状态                                            |
+| ---- | ------------------ | ----------------------------------------------- |
+| H1   | 可观测性与运行证据 | 产品主路径完成                                  |
+| H2   | 执行效率与检索质量 | 进行中（Task 7–11 完成；Task 13–14 扩展已补入） |
 
 ## 开始前决策记录
 
@@ -83,10 +83,14 @@
 
 ## H2：执行效率与检索质量
 
-状态：进行中。Task 7（工具结果信封、预算和 artifact 边界）与 Task 8（页面快照、分段索引、默认提取与
-页面可用性）已完成；Task 9–11 待开发，Task 12 的 H2 前后对照与 Bench 验收延后至 Task 5 恢复。
+状态：进行中。Task 7（工具结果信封、预算和 artifact 边界）、Task 8（页面快照、分段索引、默认提取与
+页面可用性）、Task 9（跨调用去重、预算档位与有界只读并行）、Task 10（上下文投影与历史工具结果压缩）和
+Task 11（来源独立性、有界多阶段检索与提前收束）已完成；Task 12 的 H2 前后对照与 Bench 验收延后至
+Task 5 恢复。
 
-### 当前暂停点与执行方式调整（2026-12-17）
+### 历史暂停点与执行方式调整（2026-12-17，已恢复）
+
+> 以下为恢复前的历史快照；恢复后 Task 9–11 已完成，见下方各 Task 记录。
 
 - **已完成并可保留的部分**：H1 产品主路径，以及 H2 Task 7–8；对应代码、测试和验证记录均已写入本文件。
   当前工作区位于 `main`，这些改动仍未提交、未推送、未合并，暂停开发不会丢弃它们。
@@ -258,19 +262,121 @@ packages/core/test/agent-loop.test.ts` 通过（1 个测试文件、23 个测试
   预算档位由 Task 9 接入；`fetch_page` 的低质量分类不删除表格、脚注、附录、分页链接或导航，仅记录
   诊断和召回信号。
 
+### Task 9：跨调用去重、预算档位与有界只读并行（已完成）
+
+- 新增 `RunBudgetProfile` 与 `ResolvedRunBudget`，提供通用 `balanced`（默认：搜索 8、抓取 8、重定向
+  12、上下文 32,768 字节/8,192 估算 Token、检索轮次 2、墙钟 60,000ms、只读并行 2）和
+  `high-recall`（16/16/24/65,536 字节/16,384 Token/3 轮/120,000ms/3）档位；
+  `AgentRunOptions.budgetProfile`、`budgetOverride`、`budget` 支持显式覆盖，`agent.started` 事件与
+  RunStore 派生 trace 记录解析后的实际档位与上限；
+- 新增 Run 级 `ToolRunState`，仅在单次 `AgentLoop.run` 内通过可选 `ToolExecutionContext.runState`
+  共享，Run 结束时释放；状态有界保存已见 query、规范化 URL、精确/近似重复、搜索/抓取计数、重定向
+  hops、上下文字节/估算 Token、检索轮次和墙钟预算；
+- query 规范化只做 trim、连续空白折叠与大小写归一；URL 规范化移除 fragment、追踪参数和默认端口，
+  保留签名参数，重复结果只保存摘要而不是原始 URL；近似 query 标记为 `duplicate: 'near'`，不冒充精确
+  复用；
+- `websearch`、`fetch_page` 对精确/近似重复 query 和规范化重复 URL 返回轻量跳过结果且不再次调用外部
+  服务；`crawl_site` 接入 Run 重定向预算；预算耗尽返回结构化 `budget-exhausted`（独立
+  `ToolErrorCode`/`ToolTerminationReason`/`RunCompletionReason`），Run 以 `resource-limit` +
+  `completionReason: 'budget-exhausted'` 终止，不伪造成功且不进入无限循环；
+- 工具结果超过剩余 `maxContextBytes`/`maxContextTokens` 时按 UTF-8 边界截断并标记
+  `terminationReason: 'budget-exhausted'`；`maxWallTimeMs` 与调用方 `timeoutMs` 分离，作为 Run 墙钟
+  预算约束工具执行并在超时时返回预算耗尽；
+- 新增 `tool.skipped` 事件与 RunStore trace `skipped` 状态、`skipReason`、重复分类字段，记录
+  `duplicate`/`near-duplicate`/`budget-exhausted` 原因且不计为新增 source/retained recall；TaskEngine
+  会在 `tool.skipped` 时清理活动工具状态；
+- 只读并行仅对显式 `readOnly: true` 且 `parallelSafe: true` 的工具启用，受
+  `maxParallelReadOnlyCalls` 限制；串行工具和依赖调用作为 barrier，同 host 的并行安全调用保持串行，
+  Session、`toolCalls` 和完成事件按原始 Tool call 顺序合并；`websearch`、`fetch_page`、`crawl_site`
+  保持串行；
+- `MultiWebSearchClient` 维护最近后端健康/延迟状态，在健康后端已满足 `maxResults` 时跳过退化后端以
+  限制 fan-out；需要更多结果或健康后端失败时仍会查询退化后端，其合法来源不被删除，也不因延迟被降
+  权或标记为低可信；
+- `crawl_site`/Crawler 增加兼容的 `maxRedirects` policy 与 `redirectsFollowed` report 字段，按单次抓取
+  上限和任务级累计 hop 共同约束；`tools-webfetch` 支持按调用传入 `maxRedirects` 并将剩余 hop 传入
+  快照抓取；
+- 验证：Task 9 目标测试 5 个文件、88 个测试通过（`agent-control`、`tools`、`multi`、
+  `websearch`、`tools-webfetch/tools`）；受影响包回归 31 个测试文件、352 个测试通过；完整
+  `npm run check` 通过（Prettier、13 个 workspace 类型检查、40 个测试文件/422 个测试、13 个 workspace
+  构建全部通过）；`git diff --check` 通过；
+- 边界审核：`apps/tui` 无改动；当前修改仍未提交、未推送、未合并；
+- 当前边界：`maxRetrievalRounds` 已进入预算契约和 Run 状态，但多阶段检索的消费逻辑由 Task 11 接入；
+  上下文投影与历史工具结果压缩仍由 Task 10 接入；预算耗尽时的无工具最终综合由 Task 11 接入，Task 9
+  先明确失败并保留已产生的工具记录，不伪装成功。
+
+### Task 10：上下文投影与历史工具结果压缩（已完成）
+
+- 新增 `packages/core/src/context/projector.ts`，提供确定性的 `projectContext(messages, options)`：
+  显式接收 `maxBytes`/`maxEstimatedTokens` 与 `balanced`/`high-recall` 档位，按“系统与当前用户意图 >
+  最近错误/未完成动作 > 来源与 artifact > 导航/分页与 segment > 最近工具结果摘要 > 旧正文”的固定
+  优先级裁剪，不引入额外模型调用，且不修改原始 Session 消息；
+- 投影保留来源 URL、artifact 引用、可恢复 segment、navigation/分页摘要、最近错误和未完成工具调用；
+  `balanced` 每个 segment kind 保留 1 个、`high-recall` 保留 3 个，二者都受总字节/估算 Token 预算约束；
+  Session 继续保存完整工具结果，Provider 只接收投影后的消息序列；
+- `AgentLoop` 在每次 Provider 请求前按 ResolvedRunBudget 的上下文预算和档位执行投影，并将投影统计写入
+  `provider.attempt.started.contextProjection`（前后字节、估算 Token、省略消息/工具调用/segment、artifact、
+  segment 与档位）；原有 `contextComposition` 同时记录真实 raw 与 projected 组成，RunStore trace 的
+  events 因此可重建投影证据；
+- 当前边界/取舍：系统提示与最新用户输入始终优先保留；当它们自身已超过极小预算时，投影仍保留必需消息并
+  跳过可选内容，而不是让 Provider 请求在启动前静默失败；其余内容在预算内确定性压缩或省略；
+- 验证：新增 `context-projector.test.ts`（5）和 `agent-context-projection.test.ts`（1），覆盖预算内投影、
+  高召回配额、来源/segment/artifact 保留、Session 不变、未完成动作与最近错误；完整 `npm run check` 见下方
+  Task 11 记录。
+
+### Task 11：来源独立性、有界多阶段检索与提前收束（已完成）
+
+- 新增纯函数 `rankSearchSources`，通过规范化 URL、canonical URL、重定向链、内容 digest、发布域和同域
+  多结果计算来源独立性；保留 provider、原始排名、最终排名、域名、页面质量、独立性和排序 reason；应用
+  `preferredDomains` 只作为加分配置，不硬编码权威域名，也不丢弃白名单外合法来源；
+- `MultiWebSearchClient` 在融合后执行来源排序并输出 `domain`、`quality`、`sourceIndependence`、
+  `sourceIndependenceGroup`、`rankingScore`、`rankingReasons`；`websearch` 工具把排序后的结果写入
+  `ToolResult.sources`，供 Run 证据与后续 trace 使用；
+- `AgentLoop` 对检索型工具按 Run 记录唯一检索轮次，重复 query/URL 仍先进入 Task 9 去重链路而不被轮次
+  预算误杀；超过 `maxRetrievalRounds`、搜索/抓取/上下文/墙钟预算或工具结果预算后，如已有可用证据，则最多
+  发起一次 `tools: []` 的最终综合请求，返回 `partial: true`、`completionReason: 'budget-exhausted'`；
+- `RunRecord` 与 `agent.completed`/`agent.failed` 事件新增 `partial` 和 `evidence`：记录实际来源、
+  省略工具调用数、省略 segment 数、省略字节数与不确定性说明；最终请求失败或 Provider 在无工具请求中仍
+  返回工具调用时，保留原预算错误、已有来源和省略证据，不生成答案、不声称完成；
+- 当前边界/取舍：没有可用证据时不发起无工具最终综合，直接保留 `resource-limit` 失败，避免伪造答案；
+  多阶段检索仍由 Provider 的显式工具调用触发，AgentLoop 只做轮次/预算约束与收束，不自动猜测下一步查询；
+- 验证：`source-ranking.test.ts`、`multi.test.ts`、`agent-control.test.ts` 覆盖来源排序、白名单、反爬
+  质量、重复、轮次上限、单次无工具收尾与最终请求失败；完整 `npm run check` 通过（Prettier、13 个
+  workspace 类型检查、41 个测试文件/428 个测试、13 个 workspace 构建全部通过）。
+
+### H2 扩展：Task 13–14（2026-12-17 依据测试报告补入）
+
+2026-12-17 的 8 场景真实测试暴露出 Task 7–11 未覆盖或仍不充分的缺口。经核对，以下问题已补入
+实施计划，但尚未实现：
+
+- Task 13（P0，`packages/tools-webfetch/**`）：大页面可恢复抓取（软/硬预算、部分快照、artifact 与
+  章节定向提取）、`application/json`/文本/CSV/XML 安全读取、确定性失败与可重试失败区分、`extract_content`
+  无匹配结构化失败、`fetch_page` 默认 `segmentIndex`/`navigation` 载荷预算与总量/截断口径，以及
+  `fetch_page` 的只读并行安全标记；
+- Task 14（P1，`packages/core` + `packages/run-store` + `packages/tools-websearch`）：搜索 snippet
+  单条/总字节预算与完整结果 artifact、`ToolResultSource` 统一来源身份（canonical/final/redirect/
+  contentDigest/domain/freshness）及旧记录兼容、来源证据合并、`websearch` 只读并行安全标记和可选
+  新鲜度排序信号；
+- 两项任务按文件所有权完全切分以便两会话并行：Task 13 只改 `packages/tools-webfetch/**`，Task 14 只改
+  Core/RunStore/WebSearch 及测试；Task 14 Step 0 先落共享 `ToolResultSource` 契约，双方不改对方文件，
+  并行期间只跑各自包测试/typecheck，完成后由单一会话跑全量 `npm run check` 和 T1/T8 机制复测。
+
+不属于 H2 扩展的事项：来源冲突判定、引用验证、claim ledger、研究记忆仍属于独立 Research 方案；TUI
+非交互 EOF 退出码属于测试基础设施/阶段 I，不在 H2 修改 `apps/tui`。
+
 ### 未包含内容与下一步
 
-- H2 整体尚未完成：Task 9（跨调用去重/预算档位/有界只读并行）、Task 10（上下文投影与历史工具结果
-  压缩）、Task 11（来源独立性/多阶段检索/提前收束）尚未开发；
-- Task 12 的 H2 前后对照与 Bench 验收尚未执行，需在 Task 5 Runner 适配恢复后补齐；
-- H2 后续优化需先使用 H1 trace 建立同环境基线，再验证 Token、耗时和正确率变化。
+- H2 的 Task 7–11 已全部完成；Task 13–14 扩展已补入计划，尚未实现；Task 12 的正式前后对照与 Bench
+  验收需在 Task 13–14 完成且 Runner Task 5 恢复后补齐；
+- H2 效果验收仍需使用 H1 trace 建立同环境基线，再验证 Token、耗时、召回和正确率变化；
+- 当前修改仍未提交、未推送、未合并，是否提交由用户明确决定。
 
 ## 下一步
 
 1. 保持当前 H1/H2 未提交改动；是否提交由用户明确决定，不执行合并或推送；
-2. 下一次只开发 Task 9：跨调用去重、预算档位与有界只读并行；完成后验证并记录，再停下来决定是否进入
-   Task 10；
-3. Task 10 单独完成上下文投影与历史工具结果压缩；
-4. Task 11 单独完成来源独立性、多阶段检索与提前收束；
-5. 开始实际 Harness Bench 接入时恢复 Runner Task 5，并执行 Task 12 的真实前后对照；
-6. 阶段 H 关闭前更新 `docs/current-status.md`、路线图、架构和 release checklist 记录。
+2. 按计划并行开发 Task 13 和 Task 14：Task 13 负责 `packages/tools-webfetch/**`，Task 14 负责
+   Core/RunStore/WebSearch 域；Task 14 先落共享 `ToolResultSource` 契约，双方按文件所有权避免冲突；
+3. Task 13/14 完成后，先运行全量 `npm run check` 和 T1–T8 机制诊断复测，再恢复 Runner Task 5 并执行
+   Task 12 的同 Bench/同模型/同网络正式前后对照；
+4. 阶段 H 关闭前更新 `docs/current-status.md`、路线图、架构和 release checklist 记录；
+5. 后续优化必须先用同模型、同网络、同 Bench 的前后 trace 验证 Token、耗时和正确率变化，不引入 Bench
+   特判。

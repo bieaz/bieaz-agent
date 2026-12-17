@@ -38,12 +38,114 @@ export interface ToolCall {
 }
 
 export type ToolErrorCode =
-  'timeout' | 'invalid-input' | 'not-found' | 'execution-error' | 'artifact-error'
+  | 'timeout'
+  | 'invalid-input'
+  | 'not-found'
+  | 'execution-error'
+  | 'artifact-error'
+  | 'budget-exhausted'
 
 export type ToolTerminationReason =
-  'completed' | 'error' | 'timeout' | 'cancelled' | 'truncated' | 'size-limit' | 'time-limit'
+  | 'completed'
+  | 'error'
+  | 'timeout'
+  | 'cancelled'
+  | 'truncated'
+  | 'size-limit'
+  | 'time-limit'
+  | 'budget-exhausted'
 
 export type ToolDuplicateKind = 'exact' | 'near'
+
+export type ToolSkipReason = 'duplicate' | 'near-duplicate' | 'budget-exhausted'
+
+export type RunBudgetProfileName = 'balanced' | 'high-recall'
+
+export interface RunBudgetLimits {
+  readonly maxSearches: number
+  readonly maxFetches: number
+  readonly maxRedirects: number
+  readonly maxContextBytes: number
+  readonly maxContextTokens: number
+  readonly maxRetrievalRounds: number
+  readonly maxWallTimeMs: number
+  readonly maxParallelReadOnlyCalls: number
+}
+
+export interface RunBudgetOverride {
+  readonly maxSearches?: number
+  readonly maxFetches?: number
+  readonly maxRedirects?: number
+  readonly maxContextBytes?: number
+  readonly maxContextTokens?: number
+  readonly maxRetrievalRounds?: number
+  readonly maxWallTimeMs?: number
+  readonly maxParallelReadOnlyCalls?: number
+}
+
+export type RunBudgetProfile = RunBudgetOverride & {
+  readonly name?: RunBudgetProfileName
+  readonly profile?: RunBudgetProfileName
+}
+
+export type RunBudgetProfileInput = RunBudgetProfileName | RunBudgetProfile
+
+export interface ResolvedRunBudget {
+  readonly profile: RunBudgetProfileName
+  readonly limits: RunBudgetLimits
+}
+
+export type RunBudgetResource =
+  | 'maxSearches'
+  | 'maxFetches'
+  | 'maxRedirects'
+  | 'maxContextBytes'
+  | 'maxContextTokens'
+  | 'maxRetrievalRounds'
+  | 'maxWallTimeMs'
+
+export interface ToolBudgetExhausted {
+  readonly status: 'budget-exhausted'
+  readonly resource: RunBudgetResource
+  readonly limit: number
+  readonly used: number
+}
+
+export type ToolRunClaim =
+  | { readonly status: 'allowed' }
+  | {
+      readonly status: 'duplicate'
+      readonly kind: ToolDuplicateKind
+      readonly duplicateOf: string
+      readonly similarity: number
+    }
+  | ToolBudgetExhausted
+
+export interface ToolRunUsage {
+  readonly searches: number
+  readonly fetches: number
+  readonly redirects: number
+  readonly contextBytes: number
+  readonly contextTokens: number
+  readonly retrievalRounds: number
+  readonly elapsedMs: number
+}
+
+export interface ToolRunState {
+  readonly budget: ResolvedRunBudget
+  readonly usage: ToolRunUsage
+  claimSearch(query: string): ToolRunClaim
+  claimFetch(url: string): ToolRunClaim
+  recordRedirects(count: number): ToolRunClaim
+  checkBudget(resource: RunBudgetResource): ToolRunClaim
+  consumeContext(bytes: number, tokens: number): ToolRunClaim
+  remainingRedirects(): number
+  remainingContext(): { readonly bytes: number; readonly tokens: number }
+  remainingWallTimeMs(): number
+  recordRetrievalRound(): ToolRunClaim
+  snapshot(): ToolRunUsage
+  dispose(): void
+}
 
 export interface ToolResultSource {
   readonly sourceId: string
@@ -150,18 +252,22 @@ export interface ToolExecutionOptions {
   readonly resultBudget?: ToolResultBudget
   readonly artifactStore?: ToolArtifactStore
   readonly deduplicator?: ToolResultDeduplicator
+  readonly runState?: ToolRunState
 }
 
 export interface ToolExecutionContext {
   readonly signal: AbortSignal
   readonly timeoutMs: number
   readonly artifactStore?: ToolArtifactStore
+  readonly runState?: ToolRunState
 }
 
 export interface ToolDefinition {
   readonly name: string
   readonly description: string
   readonly parameters: ToolSchema
+  readonly readOnly?: boolean
+  readonly parallelSafe?: boolean
   execute(
     input: Record<string, unknown>,
     context?: ToolExecutionContext,

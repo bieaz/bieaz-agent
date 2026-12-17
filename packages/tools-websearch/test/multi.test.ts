@@ -325,3 +325,174 @@ describe('multi websearch client', () => {
     expect(output.failures).toBeUndefined()
   })
 })
+
+describe('multi websearch backend health fan-out', () => {
+  function countingBackend(name: string, results: WebSearchResultItem[], delayMs = 0) {
+    let calls = 0
+    return {
+      client: {
+        async search(input: { query: string }) {
+          calls++
+          if (delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, delayMs))
+          }
+          return { provider: name, query: input.query, results }
+        },
+      } satisfies WebSearchClient,
+      calls: () => calls,
+    }
+  }
+
+  it('limits fan-out after observing a slow backend while preserving legitimate sources', async () => {
+    const fast = countingBackend('fast', [
+      result('https://fast.example/1'),
+      result('https://fast.example/2'),
+    ])
+    const slow = countingBackend(
+      'slow',
+      [result('https://slow.example/only', 'Slow legitimate source')],
+      40,
+    )
+    const client = new MultiWebSearchClient({
+      backends: [
+        { name: 'fast', client: fast.client, timeoutMs: 1000 },
+        { name: 'slow', client: slow.client, timeoutMs: 1000 },
+      ],
+      strategy: 'order',
+      backendHealth: { slowThresholdMs: 10 },
+    })
+
+    const first = await client.search({ query: 'first', maxResults: 3 })
+
+    expect(fast.calls()).toBe(1)
+    expect(slow.calls()).toBe(1)
+    expect(first.results.map((item) => item.url)).toEqual([
+      'https://fast.example/1',
+      'https://fast.example/2',
+      'https://slow.example/only',
+    ])
+    expect(first.results[2]).toMatchObject({
+      url: 'https://slow.example/only',
+      provider: 'slow',
+    })
+    expect(first.diagnostics?.backends.map((backend) => backend.status)).toEqual([
+      'succeeded',
+      'succeeded',
+    ])
+
+    const second = await client.search({ query: 'second', maxResults: 2 })
+
+    expect(fast.calls()).toBe(2)
+    expect(slow.calls()).toBe(1)
+    expect(second.results.map((item) => item.url)).toEqual([
+      'https://fast.example/1',
+      'https://fast.example/2',
+    ])
+    expect(second.diagnostics?.backends).toEqual([
+      expect.objectContaining({ name: 'fast', status: 'succeeded' }),
+      expect.objectContaining({
+        name: 'slow',
+        status: 'skipped',
+        errorCode: 'fanout-limited',
+        fallbackReason: 'fanout-limited',
+      }),
+    ])
+
+    const third = await client.search({ query: 'third', maxResults: 3 })
+
+    expect(fast.calls()).toBe(3)
+    expect(slow.calls()).toBe(2)
+    expect(third.results.map((item) => item.url)).toEqual([
+      'https://fast.example/1',
+      'https://fast.example/2',
+      'https://slow.example/only',
+    ])
+    expect(third.diagnostics?.backends.map((backend) => backend.name)).toEqual(['fast', 'slow'])
+  })
+
+  it('does not turn backend latency into source credibility', async () => {
+    const fast = countingBackend('fast', [result('https://fast.example/1')])
+    const slow = countingBackend('slow', [result('https://slow.example/1')], 40)
+    const client = new MultiWebSearchClient({
+      backends: [
+        { name: 'fast', client: fast.client },
+        { name: 'slow', client: slow.client },
+      ],
+      strategy: 'rrf',
+      backendHealth: { slowThresholdMs: 10 },
+    })
+
+    const first = await client.search({ query: 'first', maxResults: 2 })
+    const slowResult = first.results.find((item) => item.url === 'https://slow.example/1')
+
+    expect(slowResult).toEqual(
+      expect.objectContaining({
+        url: 'https://slow.example/1',
+        provider: 'slow',
+        score: expect.any(Number),
+        rank: expect.any(Number),
+      }),
+    )
+    expect(slowResult?.score).toBeCloseTo(1 / 61, 10)
+  })
+})
+
+describe('multi websearch source ranking', () => {
+  it('exposes independence and quality metadata without dropping non-whitelisted sources', async () => {
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'ranked',
+          client: backend('ranked', [
+            {
+              title: 'Same domain first',
+              url: 'https://same.example/a',
+              rank: 1,
+              quality: 'ok',
+            },
+            {
+              title: 'Same domain second',
+              url: 'https://same.example/b',
+              rank: 2,
+              quality: 'ok',
+            },
+            {
+              title: 'Independent source',
+              url: 'https://independent.example/1',
+              rank: 1,
+              quality: 'ok',
+            },
+            {
+              title: 'Blocked source',
+              url: 'https://blocked.example/page',
+              rank: 1,
+              quality: 'captcha',
+            },
+          ]),
+        },
+      ],
+      strategy: 'order',
+      maxResults: 4,
+      preferredDomains: ['same.example'],
+    })
+
+    const output = await client.search({ query: 'source quality' })
+
+    expect(output.results).toHaveLength(4)
+    expect(output.results.map((item) => item.rank)).toEqual([1, 2, 3, 4])
+    expect(output.results.every((item) => item.domain !== undefined)).toBe(true)
+    expect(output.results.every((item) => item.sourceIndependence !== undefined)).toBe(true)
+    expect(output.results.every((item) => (item.rankingReasons?.length ?? 0) > 0)).toBe(true)
+
+    const independent = output.results.find((item) => item.url === 'https://independent.example/1')
+    const sameDomainSecond = output.results.find((item) => item.url === 'https://same.example/b')
+    const blocked = output.results.find((item) => item.url === 'https://blocked.example/page')
+
+    expect(independent).toBeDefined()
+    expect(sameDomainSecond).toBeDefined()
+    expect(blocked).toBeDefined()
+    expect(sameDomainSecond!.sourceIndependence).toBeLessThan(independent!.sourceIndependence!)
+    expect(blocked!.quality).toBe('captcha')
+    expect(independent!.rankingReasons).not.toContain('preferred-domain')
+  })
+})

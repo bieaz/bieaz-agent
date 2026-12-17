@@ -11,6 +11,7 @@ export const DEFAULT_CRAWLER_POLICY: CrawlerPolicy = Object.freeze({
   requestTimeoutMs: 5000,
   maxDurationMs: 30000,
   maxContentCharsPerPage: 1000,
+  maxRedirects: 5,
 } satisfies CrawlerPolicy)
 
 export function resolveCrawlerPolicy(overrides: Partial<CrawlerPolicy> = {}): CrawlerPolicy {
@@ -91,6 +92,9 @@ function normalizeHostname(host: string): string {
 }
 
 function validatePolicy(policy: CrawlerPolicy): void {
+  if (policy.maxRedirects !== undefined) {
+    assertInteger('maxRedirects', policy.maxRedirects, 0)
+  }
   assertInteger('maxPages', policy.maxPages, 1)
   assertInteger('maxDepth', policy.maxDepth, 0)
   assertInteger('minIntervalMs', policy.minIntervalMs, 0)

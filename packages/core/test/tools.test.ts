@@ -1,5 +1,15 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createToolExecutor, createToolRegistry, createToolRuntime } from '../src/index.js'
+import {
+  BALANCED_RUN_BUDGET,
+  HIGH_RECALL_RUN_BUDGET,
+  canonicalizeToolUrl,
+  createToolExecutor,
+  createToolRegistry,
+  createToolRunState,
+  createToolRuntime,
+  normalizeToolSearchQuery,
+  resolveRunBudget,
+} from '../src/index.js'
 import type { ToolDefinition } from '../src/index.js'
 
 const schemaTool: ToolDefinition = {
@@ -271,6 +281,207 @@ describe('tool executor runtime validation', () => {
       content: 'tool timed out after 5ms',
       isError: true,
       errorCode: 'timeout',
+    })
+  })
+})
+
+describe('run budget profiles and tool run state', () => {
+  it('resolves balanced and high-recall profiles with explicit overrides', () => {
+    const balanced = resolveRunBudget()
+    const highRecall = resolveRunBudget({ name: 'high-recall', maxSearches: 99 })
+    const profileObject = resolveRunBudget({ profile: 'high-recall' })
+
+    expect(balanced).toEqual({ profile: 'balanced', limits: BALANCED_RUN_BUDGET })
+    expect(highRecall.profile).toBe('high-recall')
+    expect(highRecall.limits.maxSearches).toBe(99)
+    expect(profileObject.profile).toBe('high-recall')
+    for (const key of [
+      'maxSearches',
+      'maxFetches',
+      'maxRedirects',
+      'maxContextBytes',
+      'maxContextTokens',
+      'maxRetrievalRounds',
+      'maxWallTimeMs',
+      'maxParallelReadOnlyCalls',
+    ] as const) {
+      expect(HIGH_RECALL_RUN_BUDGET[key]).toBeGreaterThan(BALANCED_RUN_BUDGET[key])
+    }
+  })
+
+  it('normalizes search query keys with trim, whitespace collapse, and case folding only', () => {
+    expect(normalizeToolSearchQuery('  Node.js   Fetch API  ')).toBe('node.js fetch api')
+    expect(normalizeToolSearchQuery('Node.js\tFetch\nAPI')).toBe('node.js fetch api')
+    expect(normalizeToolSearchQuery('Node.js/Runtime')).toBe('node.js/runtime')
+  })
+
+  it('canonicalizes URLs while keeping signed query parameters', () => {
+    expect(
+      canonicalizeToolUrl(
+        'HTTPS://Example.COM:443/article?utm_source=news&utm_medium=email#section',
+      ),
+    ).toBe('https://example.com/article')
+    expect(canonicalizeToolUrl('https://example.com/a?fbclid=1&gclid=2')).toBe(
+      'https://example.com/a',
+    )
+
+    const signed = canonicalizeToolUrl(
+      'https://example.com/a?X-Amz-Signature=sig1&X-Amz-Credential=cred',
+    )
+    expect(signed).toContain('X-Amz-Signature=sig1')
+    expect(signed).toContain('X-Amz-Credential=cred')
+  })
+
+  it('tracks duplicates, counts, redirects, context, and wall time in one run state', () => {
+    let now = 0
+    const budget = resolveRunBudget({
+      profile: 'balanced',
+      maxSearches: 2,
+      maxFetches: 2,
+      maxRedirects: 2,
+      maxContextBytes: 10,
+      maxContextTokens: 3,
+      maxWallTimeMs: 100,
+    })
+    const state = createToolRunState(budget, { now: () => now })
+
+    expect(state.claimSearch('Alpha  Beta')).toEqual({ status: 'allowed' })
+    expect(state.claimSearch('alpha beta')).toMatchObject({
+      status: 'duplicate',
+      kind: 'exact',
+      similarity: 1,
+    })
+    expect(state.claimSearch('alpha-beta')).toMatchObject({
+      status: 'duplicate',
+      kind: 'near',
+    })
+    expect(state.claimSearch('gamma')).toEqual({ status: 'allowed' })
+    expect(state.claimSearch('delta')).toMatchObject({
+      status: 'budget-exhausted',
+      resource: 'maxSearches',
+      limit: 2,
+      used: 2,
+    })
+
+    expect(state.claimFetch('https://example.com/a?utm_source=news#fragment')).toEqual({
+      status: 'allowed',
+    })
+    expect(state.claimFetch('https://example.com/a')).toMatchObject({
+      status: 'duplicate',
+      kind: 'exact',
+    })
+    expect(state.claimFetch('https://example.com/b')).toEqual({ status: 'allowed' })
+    expect(state.claimFetch('https://example.com/c')).toMatchObject({
+      status: 'budget-exhausted',
+      resource: 'maxFetches',
+      limit: 2,
+      used: 2,
+    })
+
+    expect(state.recordRedirects(1)).toEqual({ status: 'allowed' })
+    expect(state.recordRedirects(1)).toEqual({ status: 'allowed' })
+    expect(state.recordRedirects(1)).toMatchObject({
+      status: 'budget-exhausted',
+      resource: 'maxRedirects',
+      limit: 2,
+      used: 2,
+    })
+
+    expect(state.consumeContext(6, 2)).toEqual({ status: 'allowed' })
+    expect(state.remainingContext()).toEqual({ bytes: 4, tokens: 1 })
+    expect(state.consumeContext(5, 1)).toMatchObject({
+      status: 'budget-exhausted',
+      resource: 'maxContextBytes',
+    })
+
+    now = 100
+    expect(state.checkBudget('maxWallTimeMs')).toMatchObject({
+      status: 'budget-exhausted',
+      resource: 'maxWallTimeMs',
+      limit: 100,
+      used: 100,
+    })
+    expect(state.remainingWallTimeMs()).toBe(0)
+    expect(state.usage).toMatchObject({
+      searches: 2,
+      fetches: 2,
+      redirects: 2,
+      contextBytes: 10,
+      contextTokens: 3,
+      elapsedMs: 100,
+    })
+  })
+
+  it('enforces the context token budget independently of bytes', () => {
+    const state = createToolRunState(
+      resolveRunBudget({ profile: 'balanced', maxContextBytes: 100, maxContextTokens: 2 }),
+    )
+
+    expect(state.consumeContext(4, 1)).toEqual({ status: 'allowed' })
+    expect(state.consumeContext(4, 2)).toMatchObject({
+      status: 'budget-exhausted',
+      resource: 'maxContextTokens',
+      limit: 2,
+      used: 2,
+    })
+  })
+
+  it('releases run state entries on dispose', () => {
+    const state = createToolRunState(resolveRunBudget({ profile: 'balanced', maxSearches: 2 }))
+    expect(state.claimSearch('same')).toEqual({ status: 'allowed' })
+    expect(state.claimSearch('same')).toMatchObject({ status: 'duplicate', kind: 'exact' })
+
+    state.dispose()
+
+    expect(state.claimSearch('same')).toEqual({ status: 'allowed' })
+  })
+
+  it('passes run state into tool execution contexts only when provided', async () => {
+    const execute = vi.fn(
+      (_input: Record<string, unknown>, _context?: { signal: AbortSignal; timeoutMs: number }) => ({
+        content: 'ok',
+      }),
+    )
+    const tool: ToolDefinition = {
+      name: 'state-tool',
+      description: 'Observe run state.',
+      parameters: { type: 'object' },
+      execute,
+    }
+    const executor = createToolExecutor(createToolRegistryWith(tool))
+    const state = createToolRunState(resolveRunBudget('balanced'))
+
+    await executor.execute(
+      { id: 'state-call', name: 'state-tool', arguments: {} },
+      { runState: state },
+    )
+
+    expect(execute).toHaveBeenCalledWith(
+      {},
+      { signal: expect.any(AbortSignal), timeoutMs: 5000, runState: state },
+    )
+  })
+
+  it('returns budget-exhausted before execution when the wall budget is exhausted', async () => {
+    const execute = vi.fn(() => ({ content: 'must not run' }))
+    const tool: ToolDefinition = {
+      name: 'budgeted-tool',
+      description: 'Observe budget pre-check.',
+      parameters: { type: 'object' },
+      execute,
+    }
+    const state = createToolRunState(resolveRunBudget({ profile: 'balanced', maxWallTimeMs: 0 }))
+
+    const execution = await createToolExecutor(createToolRegistryWith(tool)).execute(
+      { id: 'budget-call', name: 'budgeted-tool', arguments: {} },
+      { runState: state },
+    )
+
+    expect(execute).not.toHaveBeenCalled()
+    expect(execution.result).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
     })
   })
 })

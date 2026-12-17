@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import type { AssistantMessage, ToolMessage } from '../session/index.js'
+import type { AssistantMessage, Message, ToolMessage } from '../session/index.js'
 import { DEFAULT_PROVIDER_RETRY_POLICY, ProviderRequestError } from '../llm.js'
 import type {
   AgentErrorCode,
@@ -12,16 +12,31 @@ import type {
   ProviderStreamEvent,
   StreamingProvider,
 } from '../llm.js'
-import { processToolResult, ToolExecutionCancelledError } from '../tools/index.js'
+import {
+  canonicalizeToolUrl,
+  createToolRunState,
+  normalizeToolSearchQuery,
+  processToolResult,
+  resolveRunBudget,
+  ToolExecutionCancelledError,
+} from '../tools/index.js'
 import type {
   ProcessToolResultOptions,
+  RunBudgetOverride,
+  RunBudgetProfileInput,
+  RunBudgetResource,
+  ToolBudgetExhausted,
   ToolCall,
   ToolResult,
   ToolResultMessageMetadata,
   ToolResultObservation,
+  ToolResultSource,
   ToolRuntime,
+  ToolSkipReason,
 } from '../tools/index.js'
-import type { AgentEventDispatcher, AgentEventMap } from '../events.js'
+import { projectContext } from '../context/projector.js'
+import type { ContextProjection } from '../context/projector.js'
+import type { AgentEventDispatcher, AgentEventMap, ProviderContextProjection } from '../events.js'
 import {
   classifyUsage,
   createContextComposition,
@@ -32,6 +47,7 @@ import type {
   RecordedToolCall,
   RunCancelReason,
   RunEventRecord,
+  RunEvidenceSummary,
   RunMetrics,
   RunRecord,
   RunUsage,
@@ -69,6 +85,9 @@ export interface AgentRunOptions {
   readonly resultBudget?: import('../tools/index.js').ToolResultBudget
   readonly artifactStore?: import('../tools/index.js').ToolArtifactStore
   readonly deduplicator?: import('../tools/index.js').ToolResultDeduplicator
+  readonly budgetProfile?: RunBudgetProfileInput
+  readonly budgetOverride?: RunBudgetOverride
+  readonly budget?: RunBudgetOverride
   readonly checkpoint?: (checkpoint: AgentCheckpoint) => void | Promise<void>
 }
 
@@ -94,6 +113,15 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       const maxSteps = options.maxSteps ?? 8
       const providerRetry = resolveProviderRetryPolicy(options.providerRetry)
       const resultOptions = resolveToolResultOptions(options)
+      const resolvedBudget = resolveRunBudget(
+        options.budgetProfile,
+        options.budgetOverride,
+        options.budget,
+      )
+      const runState = createToolRunState(resolvedBudget)
+      const toolDefinitions = new Map(
+        dependencies.runtime.list().map((tool) => [tool.name, tool] as const),
+      )
       const { runId, taskId } = options
       const taskFields = taskId === undefined ? {} : { taskId }
       const startedAt = new Date().toISOString()
@@ -112,6 +140,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       const maxToolCalls = optionalLimit(options.maxToolCalls)
       const recordedToolCalls: RecordedToolCall[] = []
       const recordedEvents: RunEventRecord[] = []
+      const seenRetrievalKeys = new Set<string>()
       const runController = new AbortController()
       const externalSignal = options.signal
       const onExternalAbort = () => {
@@ -159,6 +188,368 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         })
       }
 
+      const hasUsableEvidence = (): boolean =>
+        recordedToolCalls.some(
+          ({ result }) =>
+            result.isError !== true &&
+            result.terminationReason !== 'budget-exhausted' &&
+            result.terminationReason !== 'error' &&
+            result.terminationReason !== 'timeout',
+        )
+
+      const isParallelSafeCall = (call: ToolCall): boolean => {
+        const definition = toolDefinitions.get(call.name)
+        return definition?.readOnly === true && definition?.parallelSafe === true
+      }
+
+      const executeToolCall = async (call: ToolCall): Promise<ToolCallExecutionOutcome> => {
+        try {
+          const execution = await dependencies.runtime.execute(call, {
+            signal: runController.signal,
+            ...(options.artifactStore === undefined
+              ? {}
+              : { artifactStore: options.artifactStore }),
+            runState,
+          })
+          return { call, execution }
+        } catch (error) {
+          return { call, error }
+        }
+      }
+
+      const finalizeToolResult = async (
+        rawResult: ToolResult,
+      ): Promise<{
+        readonly result: ToolResult
+        readonly budgetExhausted?: ToolBudgetExhausted
+      }> => {
+        const processed =
+          resultOptions === undefined
+            ? rawResult
+            : await processToolResult(rawResult, resultOptions)
+        const resultBytes = Buffer.byteLength(processed.content, 'utf8')
+        const resultTokens = Math.ceil(resultBytes / 4)
+        const reportedBudget = budgetExhaustedDetails(processed)
+        if (processed.terminationReason === 'budget-exhausted' || reportedBudget !== undefined) {
+          const consumed = runState.consumeContext(resultBytes, resultTokens)
+          return {
+            result: processed,
+            ...(reportedBudget !== undefined
+              ? { budgetExhausted: reportedBudget }
+              : consumed.status === 'budget-exhausted'
+                ? { budgetExhausted: consumed }
+                : {}),
+          }
+        }
+
+        const remaining = runState.remainingContext()
+        if (resultBytes > remaining.bytes || resultTokens > remaining.tokens) {
+          const resource: RunBudgetResource =
+            resultBytes > remaining.bytes ? 'maxContextBytes' : 'maxContextTokens'
+          const limit = resolvedBudget.limits[resource]
+          const byteLimit = Math.min(remaining.bytes, remaining.tokens * 4)
+          const content = truncateUtf8(processed.content, byteLimit)
+          const contentBytes = Buffer.byteLength(content, 'utf8')
+          const contentTokens = Math.ceil(contentBytes / 4)
+          const exceeded: ToolBudgetExhausted = {
+            status: 'budget-exhausted',
+            resource,
+            limit,
+            used: limit,
+          }
+          const truncated: ToolResult = {
+            ...processed,
+            content,
+            rawResultBytes: processed.rawResultBytes ?? resultBytes,
+            providerContextBytes: contentBytes,
+            estimatedTokens: contentTokens,
+            truncated: true,
+            terminationReason: 'budget-exhausted',
+            errorCode: 'budget-exhausted',
+            isError: true,
+            diagnostics: withBudgetExhaustedDiagnostic(processed.diagnostics, exceeded),
+          }
+          runState.consumeContext(contentBytes, contentTokens)
+          return { result: truncated, budgetExhausted: exceeded }
+        }
+
+        const consumed = runState.consumeContext(resultBytes, resultTokens)
+        return {
+          result: processed,
+          ...(consumed.status === 'budget-exhausted' ? { budgetExhausted: consumed } : {}),
+        }
+      }
+
+      const commitToolOutcome = async (
+        executed: ToolCallExecutionOutcome,
+        attemptId: string,
+        startedAtMs: number,
+      ): Promise<ToolBudgetExhausted | undefined> => {
+        if (executed.error !== undefined) {
+          if (
+            executed.error instanceof ToolExecutionCancelledError ||
+            runController.signal.aborted
+          ) {
+            const cancelReason =
+              executed.error instanceof ToolExecutionCancelledError
+                ? normalizeCancelReason(executed.error.cancelReason)
+                : normalizeCancelReason(runController.signal.reason)
+            const durationMs = Math.max(0, performance.now() - startedAtMs)
+            toolDurationMs += durationMs
+            await emitAndRecord('tool.cancelled', {
+              ...taskFields,
+              runId,
+              sessionId: session.id,
+              step: steps,
+              attemptId,
+              callId: executed.call.id,
+              name: executed.call.name,
+              durationMs,
+              cancelReason,
+            })
+            throw new RunCancelledError(cancelReason)
+          }
+          throw executed.error
+        }
+        const execution = executed.execution
+        if (execution === undefined) {
+          throw new Error('tool execution returned no result')
+        }
+        const finalized = await finalizeToolResult(execution.result)
+        const result = finalized.result
+        if (runController.signal.aborted) {
+          const cancelReason = normalizeCancelReason(runController.signal.reason)
+          const durationMs = Math.max(0, performance.now() - startedAtMs)
+          toolDurationMs += durationMs
+          await emitAndRecord('tool.cancelled', {
+            ...taskFields,
+            runId,
+            sessionId: session.id,
+            step: steps,
+            attemptId,
+            callId: execution.call.id,
+            name: execution.call.name,
+            durationMs,
+            cancelReason,
+          })
+          throw new RunCancelledError(cancelReason)
+        }
+        toolDurationMs += execution.durationMs
+        recordedToolCalls.push({
+          call: execution.call,
+          result,
+          durationMs: execution.durationMs,
+        })
+        session.appendMessage(toolMessage(execution.call, result))
+        const skipReason = toolSkipReason(result)
+        if (skipReason !== undefined) {
+          const budget = budgetExhaustedDetails(result)
+          await emitAndRecord('tool.skipped', {
+            ...taskFields,
+            runId,
+            sessionId: session.id,
+            step: steps,
+            attemptId,
+            callId: execution.call.id,
+            name: execution.call.name,
+            durationMs: execution.durationMs,
+            reason: skipReason,
+            ...toolResultObservation(result),
+            ...(budget === undefined
+              ? {}
+              : {
+                  budgetResource: budget.resource,
+                  budgetLimit: budget.limit,
+                  budgetUsed: budget.used,
+                }),
+          })
+        } else {
+          await emitAndRecord(result.isError === true ? 'tool.failed' : 'tool.completed', {
+            ...taskFields,
+            runId,
+            sessionId: session.id,
+            step: steps,
+            attemptId,
+            callId: execution.call.id,
+            name: execution.call.name,
+            durationMs: execution.durationMs,
+            ...toolResultObservation(result),
+          })
+        }
+        return finalized.budgetExhausted
+      }
+
+      const executeSerialCall = async (call: ToolCall, attemptId: string): Promise<void> => {
+        if (maxToolCalls !== undefined && toolCalls >= maxToolCalls) {
+          throw new ResourceLimitError('tool call limit reached')
+        }
+        toolCalls++
+        await emitAndRecord('tool.called', {
+          ...taskFields,
+          runId,
+          sessionId: session.id,
+          step: steps,
+          attemptId,
+          callId: call.id,
+          name: call.name,
+        })
+        const startedAtMs = performance.now()
+        const executed = await executeToolCall(call)
+        const budgetExhausted = await commitToolOutcome(executed, attemptId, startedAtMs)
+        if (budgetExhausted !== undefined) {
+          throw new RunBudgetExhaustedError(budgetExhausted)
+        }
+      }
+
+      const executeParallelSegment = async (
+        segment: readonly ToolCall[],
+        attemptId: string,
+      ): Promise<void> => {
+        const available =
+          maxToolCalls === undefined ? segment.length : Math.max(0, maxToolCalls - toolCalls)
+        const toRun = segment.slice(0, available)
+        const overflow = segment.length - toRun.length
+        if (toRun.length === 0) {
+          throw new ResourceLimitError('tool call limit reached')
+        }
+        for (const call of toRun) {
+          toolCalls++
+          await emitAndRecord('tool.called', {
+            ...taskFields,
+            runId,
+            sessionId: session.id,
+            step: steps,
+            attemptId,
+            callId: call.id,
+            name: call.name,
+          })
+        }
+
+        const outcomes = new Array<ToolCallExecutionOutcome | undefined>(toRun.length)
+        const startedAtById = new Map<string, number>()
+        let remaining = toRun.map((call, index) => ({ call, index }))
+        const maxParallel = Math.max(1, resolvedBudget.limits.maxParallelReadOnlyCalls)
+        while (remaining.length > 0) {
+          const wave: Array<{ readonly call: ToolCall; readonly index: number }> = []
+          const hosts = new Set<string>()
+          const next: Array<{ readonly call: ToolCall; readonly index: number }> = []
+          for (const item of remaining) {
+            const host = hostKeyForCall(item.call)
+            if (wave.length < maxParallel && (host === undefined || !hosts.has(host))) {
+              wave.push(item)
+              if (host !== undefined) {
+                hosts.add(host)
+              }
+            } else {
+              next.push(item)
+            }
+          }
+          if (wave.length === 0) {
+            const first = remaining[0]
+            if (first === undefined) {
+              break
+            }
+            wave.push(first)
+            next.shift()
+          }
+          for (const item of wave) {
+            startedAtById.set(item.call.id, performance.now())
+          }
+          const waveResults = await Promise.all(wave.map((item) => executeToolCall(item.call)))
+          for (let waveIndex = 0; waveIndex < wave.length; waveIndex++) {
+            const item = wave[waveIndex]
+            const result = waveResults[waveIndex]
+            if (item !== undefined && result !== undefined) {
+              outcomes[item.index] = result
+            }
+          }
+          remaining = next
+        }
+
+        let firstBudgetExhaustion: ToolBudgetExhausted | undefined
+        for (let index = 0; index < outcomes.length; index++) {
+          const executed = outcomes[index]
+          if (executed === undefined) {
+            continue
+          }
+          if (executed.error !== undefined) {
+            if (
+              executed.error instanceof ToolExecutionCancelledError ||
+              runController.signal.aborted
+            ) {
+              const cancelReason =
+                executed.error instanceof ToolExecutionCancelledError
+                  ? normalizeCancelReason(executed.error.cancelReason)
+                  : normalizeCancelReason(runController.signal.reason)
+              for (let pendingIndex = index; pendingIndex < outcomes.length; pendingIndex++) {
+                const pending = outcomes[pendingIndex]
+                if (pending === undefined) {
+                  continue
+                }
+                const startedAtMs = startedAtById.get(pending.call.id) ?? performance.now()
+                const durationMs = Math.max(0, performance.now() - startedAtMs)
+                toolDurationMs += durationMs
+                await emitAndRecord('tool.cancelled', {
+                  ...taskFields,
+                  runId,
+                  sessionId: session.id,
+                  step: steps,
+                  attemptId,
+                  callId: pending.call.id,
+                  name: pending.call.name,
+                  durationMs,
+                  cancelReason,
+                })
+              }
+              throw new RunCancelledError(cancelReason)
+            }
+            throw executed.error
+          }
+          const startedAtMs = startedAtById.get(executed.call.id) ?? performance.now()
+          const budgetExhausted = await commitToolOutcome(executed, attemptId, startedAtMs)
+          firstBudgetExhaustion ??= budgetExhausted
+        }
+        if (firstBudgetExhaustion !== undefined) {
+          throw new RunBudgetExhaustedError(firstBudgetExhaustion)
+        }
+        if (overflow > 0) {
+          throw new ResourceLimitError('tool call limit reached')
+        }
+      }
+
+      const executeToolCalls = async (
+        calls: readonly ToolCall[],
+        attemptId: string,
+      ): Promise<void> => {
+        let index = 0
+        while (index < calls.length) {
+          throwIfCancelled(runController.signal)
+          const call = calls[index]
+          if (call === undefined) {
+            break
+          }
+          if (!isParallelSafeCall(call)) {
+            index++
+            await executeSerialCall(call, attemptId)
+            continue
+          }
+          const segment: ToolCall[] = []
+          while (index < calls.length) {
+            const candidate = calls[index]
+            if (candidate === undefined || !isParallelSafeCall(candidate)) {
+              break
+            }
+            segment.push(candidate)
+            index++
+          }
+          await executeParallelSegment(segment, attemptId)
+        }
+      }
+
+      let finalizingWithoutTools = false
+      let finalizationAttempted = false
+      let pendingBudgetExhaustion: ToolBudgetExhausted | undefined
+      let lastContextProjection: ContextProjection | undefined
       let outcome: AgentOutcome
       try {
         await emitAndRecord('agent.started', {
@@ -166,6 +557,10 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           runId,
           sessionId: session.id,
           input,
+          budget: {
+            profile: resolvedBudget.profile,
+            limits: resolvedBudget.limits,
+          },
         })
         throwIfCancelled(runController.signal)
         if (options.inputMode !== 'existing') {
@@ -178,8 +573,26 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         }
         await emitCheckpoint('initial-input')
 
-        while (steps < maxSteps) {
+        while (steps < maxSteps || finalizingWithoutTools) {
           throwIfCancelled(runController.signal)
+          if (finalizingWithoutTools) {
+            if (finalizationAttempted) {
+              outcome = {
+                status: 'failed',
+                error:
+                  pendingBudgetExhaustion === undefined
+                    ? 'tool-free finalization was already attempted'
+                    : budgetExhaustionMessage(pendingBudgetExhaustion),
+                errorCode: 'resource-limit',
+                retryable: false,
+                attempts: currentProviderAttempts,
+                completionReason: 'budget-exhausted',
+                partial: true,
+              }
+              break
+            }
+            finalizationAttempted = true
+          }
           if (steps > 0) {
             await emitCheckpoint('before-provider-request')
           }
@@ -192,10 +605,20 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           })
           throwIfCancelled(runController.signal)
           currentProviderAttempts = 0
+          const rawMessages = session.messages()
+          const requestTools = finalizingWithoutTools ? [] : dependencies.runtime.list()
+          const projection = projectRequestContext(
+            rawMessages,
+            resolvedBudget.limits.maxContextBytes,
+            resolvedBudget.limits.maxContextTokens,
+            resolvedBudget.profile,
+          )
+          lastContextProjection = projection
           const request: LlmRequest = {
-            messages: session.messages(),
-            tools: dependencies.runtime.list(),
+            messages: projection.messages,
+            tools: requestTools,
           }
+          const contextProjection = toProviderContextProjection(projection)
           const attemptResult = await requestProviderWithRetry({
             provider: dependencies.provider,
             request,
@@ -204,7 +627,10 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             runId,
             sessionId: session.id,
             step: steps,
-            contextComposition: createContextComposition(estimateRequestContext(request)),
+            contextComposition: createContextComposition(
+              estimateRequestContext(rawMessages, request),
+            ),
+            contextProjection,
             policy: providerRetry,
             emitAndRecord,
             onDelta: async (delta, attemptId) => {
@@ -230,6 +656,12 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
               totalUsage = addLlmUsage(totalUsage, usage)
             },
             beforeAttempt: () => {
+              if (!finalizingWithoutTools) {
+                const exhausted = runState.checkBudget('maxWallTimeMs')
+                if (exhausted.status === 'budget-exhausted') {
+                  throw new RunBudgetExhaustedError(exhausted)
+                }
+              }
               if (maxProviderRequests !== undefined && providerRequests >= maxProviderRequests) {
                 throw new ResourceLimitError('provider request limit reached')
               }
@@ -242,84 +674,67 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             const answer = response.content
             const message: AssistantMessage = { role: 'assistant', content: answer }
             session.appendMessage(message)
-            outcome = { status: 'completed', answer }
+            outcome =
+              pendingBudgetExhaustion === undefined
+                ? { status: 'completed', answer }
+                : {
+                    status: 'completed',
+                    answer,
+                    partial: true,
+                    completionReason: 'budget-exhausted',
+                  }
             break
           }
+
+          if (finalizingWithoutTools) {
+            outcome = {
+              status: 'failed',
+              error:
+                pendingBudgetExhaustion === undefined
+                  ? 'provider requested tools during tool-free finalization'
+                  : `${budgetExhaustionMessage(pendingBudgetExhaustion)}; provider requested tools during tool-free finalization`,
+              errorCode: 'resource-limit',
+              retryable: false,
+              attempts: currentProviderAttempts,
+              completionReason: 'budget-exhausted',
+              partial: true,
+            }
+            break
+          }
+
+          const newRetrievalKeys = response.toolCalls
+            .map((call) => retrievalCallKey(call))
+            .filter((key): key is string => key !== undefined && !seenRetrievalKeys.has(key))
+          if (newRetrievalKeys.length > 0) {
+            const roundClaim = runState.recordRetrievalRound()
+            if (roundClaim.status === 'budget-exhausted') {
+              if (hasUsableEvidence()) {
+                pendingBudgetExhaustion = roundClaim
+                finalizingWithoutTools = true
+                continue
+              }
+              throw new RunBudgetExhaustedError(roundClaim)
+            }
+          }
+
           const assistant: AssistantMessage = {
             role: 'assistant',
             content: response.content ?? '',
             toolCalls: response.toolCalls,
           }
           session.appendMessage(assistant)
-          for (const call of response.toolCalls) {
-            throwIfCancelled(runController.signal)
-            if (maxToolCalls !== undefined && toolCalls >= maxToolCalls) {
-              throw new ResourceLimitError('tool call limit reached')
+          try {
+            await executeToolCalls(response.toolCalls, attemptId)
+          } catch (error) {
+            if (error instanceof RunBudgetExhaustedError && hasUsableEvidence()) {
+              pendingBudgetExhaustion = error.budget
+              finalizingWithoutTools = true
+              continue
             }
-            toolCalls++
-            const toolStartedAt = performance.now()
-            await emitAndRecord('tool.called', {
-              ...taskFields,
-              runId,
-              sessionId: session.id,
-              step: steps,
-              attemptId,
-              callId: call.id,
-              name: call.name,
-            })
-            try {
-              const execution = await dependencies.runtime.execute(call, {
-                signal: runController.signal,
-                ...(options.artifactStore === undefined
-                  ? {}
-                  : { artifactStore: options.artifactStore }),
-              })
-              const result =
-                resultOptions === undefined
-                  ? execution.result
-                  : await processToolResult(execution.result, resultOptions)
-              throwIfCancelled(runController.signal)
-              toolDurationMs += execution.durationMs
-              recordedToolCalls.push({
-                call,
-                result,
-                durationMs: execution.durationMs,
-              })
-              session.appendMessage(toolMessage(call, result))
-              await emitAndRecord(result.isError === true ? 'tool.failed' : 'tool.completed', {
-                ...taskFields,
-                runId,
-                sessionId: session.id,
-                step: steps,
-                attemptId,
-                callId: call.id,
-                name: call.name,
-                durationMs: execution.durationMs,
-                ...toolResultObservation(result),
-              })
-            } catch (error) {
-              if (error instanceof ToolExecutionCancelledError || runController.signal.aborted) {
-                const cancelReason =
-                  error instanceof ToolExecutionCancelledError
-                    ? normalizeCancelReason(error.cancelReason)
-                    : normalizeCancelReason(runController.signal.reason)
-                const durationMs = performance.now() - toolStartedAt
-                toolDurationMs += durationMs
-                await emitAndRecord('tool.cancelled', {
-                  ...taskFields,
-                  runId,
-                  sessionId: session.id,
-                  step: steps,
-                  attemptId,
-                  callId: call.id,
-                  name: call.name,
-                  durationMs,
-                  cancelReason,
-                })
-                throw new RunCancelledError(cancelReason)
-              }
-              throw error
-            }
+            throw error
+          }
+          for (const key of newRetrievalKeys) {
+            seenRetrievalKeys.add(key)
           }
           await emitCheckpoint('tool-batch')
         }
@@ -331,6 +746,19 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             status: 'cancelled',
             cancelReason: normalizeCancelReason(runController.signal.reason),
           }
+        } else if (error instanceof RunBudgetExhaustedError) {
+          const budget = pendingBudgetExhaustion ?? error.budget
+          outcome = {
+            status: 'failed',
+            error: budgetExhaustionMessage(budget),
+            errorCode: 'resource-limit',
+            retryable: false,
+            attempts: currentProviderAttempts,
+            completionReason: 'budget-exhausted',
+            ...(pendingBudgetExhaustion === undefined && !finalizationAttempted
+              ? {}
+              : { partial: true }),
+          }
         } else if (error instanceof ResourceLimitError) {
           outcome = {
             status: 'failed',
@@ -338,6 +766,17 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             errorCode: 'resource-limit',
             retryable: false,
             attempts: currentProviderAttempts,
+          }
+        } else if (pendingBudgetExhaustion !== undefined && finalizationAttempted) {
+          const providerError = toProviderRequestError(error)
+          outcome = {
+            status: 'failed',
+            error: `${budgetExhaustionMessage(pendingBudgetExhaustion)}; final synthesis failed: ${providerError.message}`,
+            errorCode: 'resource-limit',
+            retryable: false,
+            attempts: currentProviderAttempts,
+            completionReason: 'budget-exhausted',
+            partial: true,
           }
         } else {
           const providerError = toProviderRequestError(error)
@@ -362,6 +801,11 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         toolCalls,
         toolDurationMs,
       }
+      const evidence = buildRunEvidence(
+        recordedToolCalls,
+        lastContextProjection,
+        pendingBudgetExhaustion,
+      )
       let result: AgentRunResult
       if (outcome.status === 'completed') {
         await emitAndRecord('agent.completed', {
@@ -370,6 +814,13 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           sessionId: session.id,
           steps,
           answer: outcome.answer,
+          ...(outcome.partial === true
+            ? {
+                partial: true,
+                completionReason: outcome.completionReason ?? 'budget-exhausted',
+              }
+            : {}),
+          ...(evidence === undefined ? {} : { evidence }),
         })
         result = {
           ...taskFields,
@@ -378,6 +829,9 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           startedAt,
           completedAt,
           status: 'completed',
+          completionReason: outcome.completionReason ?? 'completed',
+          ...(outcome.partial === true ? { partial: true } : {}),
+          ...(evidence === undefined ? {} : { evidence }),
           steps,
           answer: outcome.answer,
           ...(usage === undefined ? {} : { usage }),
@@ -394,6 +848,13 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           errorCode: outcome.errorCode,
           retryable: outcome.retryable,
           attempts: outcome.attempts,
+          ...(outcome.partial === true
+            ? {
+                partial: true,
+                completionReason: outcome.completionReason ?? 'budget-exhausted',
+              }
+            : {}),
+          ...(evidence === undefined ? {} : { evidence }),
         })
         result = {
           ...taskFields,
@@ -402,6 +863,9 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           startedAt,
           completedAt,
           status: 'failed',
+          completionReason: outcome.completionReason ?? 'failed',
+          ...(outcome.partial === true ? { partial: true } : {}),
+          ...(evidence === undefined ? {} : { evidence }),
           steps,
           error: outcome.error,
           ...(usage === undefined ? {} : { usage }),
@@ -426,6 +890,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           startedAt,
           completedAt,
           status: 'max-steps-reached',
+          completionReason: 'max-steps-reached',
           steps,
           ...(usage === undefined ? {} : { usage }),
           metrics,
@@ -447,6 +912,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           startedAt,
           completedAt,
           status: 'cancelled',
+          completionReason: 'cancelled',
           cancelReason: outcome.cancelReason,
           steps,
           ...(usage === undefined ? {} : { usage }),
@@ -459,22 +925,75 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       externalSignal?.removeEventListener('abort', onExternalAbort)
       clearTimeout(timeout)
       session.appendRun(result)
+      runState.dispose()
       return result
     },
   }
 }
 
 type AgentOutcome =
-  | { readonly status: 'completed'; readonly answer: string }
+  | {
+      readonly status: 'completed'
+      readonly answer: string
+      readonly partial?: boolean
+      readonly completionReason?: 'completed' | 'budget-exhausted'
+    }
   | {
       readonly status: 'failed'
       readonly error: string
       readonly errorCode: AgentErrorCode
       readonly retryable: boolean
       readonly attempts: number
+      readonly completionReason?: 'failed' | 'budget-exhausted'
+      readonly partial?: boolean
     }
   | { readonly status: 'max-steps-reached' }
   | { readonly status: 'cancelled'; readonly cancelReason: RunCancelReason }
+
+interface ToolCallExecutionOutcome {
+  readonly call: ToolCall
+  readonly execution?: import('../tools/index.js').ToolExecution
+  readonly error?: unknown
+}
+
+class RunBudgetExhaustedError extends Error {
+  constructor(readonly budget: ToolBudgetExhausted) {
+    super(budgetExhaustionMessage(budget))
+    this.name = 'RunBudgetExhaustedError'
+  }
+}
+
+const RETRIEVAL_TOOL_NAMES = new Set([
+  'websearch',
+  'fetch_page',
+  'parse_links',
+  'extract_content',
+  'crawl_site',
+])
+
+function isRetrievalToolName(name: string): boolean {
+  return RETRIEVAL_TOOL_NAMES.has(name)
+}
+
+function retrievalCallKey(call: ToolCall): string | undefined {
+  if (!isRetrievalToolName(call.name)) {
+    return undefined
+  }
+  if (call.name === 'websearch' && typeof call.arguments.query === 'string') {
+    return `query:${normalizeToolSearchQuery(call.arguments.query)}`
+  }
+  if (typeof call.arguments.url === 'string') {
+    return `url:${canonicalizeToolUrl(call.arguments.url)}`
+  }
+  if (typeof call.arguments.snapshotId === 'string') {
+    return `snapshot:${call.arguments.snapshotId}`
+  }
+  return `tool:${call.name}:${JSON.stringify(call.arguments)}`
+}
+
+function budgetExhaustionMessage(budget: ToolBudgetExhausted): string {
+  return `run budget exhausted: ${budget.resource} (limit ${budget.limit}, used ${budget.used})`
+}
 
 type EmitAndRecord = <K extends keyof AgentEventMap & string>(
   type: K,
@@ -490,6 +1009,7 @@ interface RequestProviderWithRetryOptions {
   readonly sessionId: string
   readonly step: number
   readonly contextComposition: ContextComposition
+  readonly contextProjection: ProviderContextProjection
   readonly policy: ProviderRetryPolicy
   readonly emitAndRecord: EmitAndRecord
   readonly onDelta: (delta: string, attemptId: string) => Promise<void>
@@ -517,6 +1037,7 @@ async function requestProviderWithRetry(
     sessionId,
     step,
     contextComposition,
+    contextProjection,
     policy,
     emitAndRecord,
   } = options
@@ -547,6 +1068,7 @@ async function requestProviderWithRetry(
       attemptId,
       maxAttempts: policy.maxAttempts,
       contextComposition,
+      contextProjection,
     })
     throwIfCancelled(signal)
 
@@ -1149,40 +1671,97 @@ function isToolCall(value: unknown): boolean {
   )
 }
 
-function estimateRequestContext(request: LlmRequest): {
+function projectRequestContext(
+  messages: readonly Message[],
+  maxBytes: number,
+  maxEstimatedTokens: number,
+  profile: 'balanced' | 'high-recall',
+): ContextProjection {
+  try {
+    return projectContext(messages, {
+      maxBytes,
+      maxEstimatedTokens,
+      profile,
+    })
+  } catch (error) {
+    if (error instanceof RangeError) {
+      const resource: RunBudgetResource =
+        maxEstimatedTokens * 4 < maxBytes ? 'maxContextTokens' : 'maxContextBytes'
+      const limit = resource === 'maxContextTokens' ? maxEstimatedTokens : maxBytes
+      throw new RunBudgetExhaustedError({
+        status: 'budget-exhausted',
+        resource,
+        limit,
+        used: limit,
+      })
+    }
+    throw error
+  }
+}
+
+function toProviderContextProjection(projection: ContextProjection): ProviderContextProjection {
+  return {
+    profile: projection.contextComposition.profile,
+    beforeBytes: projection.contextComposition.beforeBytes,
+    afterBytes: projection.contextComposition.afterBytes,
+    estimatedTokens: projection.contextComposition.estimatedTokens,
+    omittedMessages: projection.contextComposition.omittedMessages,
+    omittedToolCalls: projection.contextComposition.omittedToolCalls,
+    omittedSegments: projection.contextComposition.omittedSegments,
+    artifacts: projection.artifacts,
+    segments: projection.segments,
+  }
+}
+
+function estimateRequestContext(
+  rawMessages: readonly Message[],
+  projectedRequest: LlmRequest,
+): {
   readonly systemPrompt: SizeEstimate
   readonly messages: SizeEstimate
   readonly toolSchema: SizeEstimate
   readonly toolResults: SizeEstimate
   readonly projected: SizeEstimate
 } {
-  const systemPrompt = request.messages
+  const raw = estimateMessageComponents(rawMessages)
+  const projected = estimateMessageComponents(projectedRequest.messages)
+  const toolSchema = estimateSize(projectedRequest.tools)
+  return {
+    systemPrompt: raw.systemPrompt,
+    messages: raw.messages,
+    toolSchema,
+    toolResults: raw.toolResults,
+    projected: addSizeEstimates(
+      addSizeEstimates(projected.systemPrompt, projected.messages),
+      addSizeEstimates(projected.toolResults, toolSchema),
+    ),
+  }
+}
+
+function estimateMessageComponents(messages: readonly Message[]): {
+  readonly systemPrompt: SizeEstimate
+  readonly messages: SizeEstimate
+  readonly toolResults: SizeEstimate
+} {
+  const systemPrompt = messages
     .filter((message) => message.role === 'system')
     .map((message) => message.content)
     .join('\n')
-  const messages = request.messages.filter(
+  const nonToolMessages = messages.filter(
     (message) => message.role !== 'system' && message.role !== 'tool',
   )
-  const toolResults = request.messages.filter((message) => message.role === 'tool')
-  const raw = {
-    bytes:
-      estimateSize(systemPrompt).bytes +
-      estimateSize(messages).bytes +
-      estimateSize(request.tools).bytes +
-      estimateSize(toolResults).bytes,
-    estimatedTokens:
-      estimateSize(systemPrompt).estimatedTokens +
-      estimateSize(messages).estimatedTokens +
-      estimateSize(request.tools).estimatedTokens +
-      estimateSize(toolResults).estimatedTokens,
-  }
-
+  const toolResults = messages.filter((message) => message.role === 'tool')
   return {
     systemPrompt: estimateSize(systemPrompt),
-    messages: estimateSize(messages),
-    toolSchema: estimateSize(request.tools),
+    messages: estimateSize(nonToolMessages),
     toolResults: estimateSize(toolResults),
-    projected: raw,
+  }
+}
+
+function addSizeEstimates(left: SizeEstimate, right: SizeEstimate): SizeEstimate {
+  return {
+    bytes: left.bytes + right.bytes,
+    estimatedTokens: left.estimatedTokens + right.estimatedTokens,
   }
 }
 
@@ -1245,6 +1824,92 @@ function toolResultMetadata(result: ToolResult): ToolResultMessageMetadata {
   }
 }
 
+function buildRunEvidence(
+  recordedToolCalls: readonly RecordedToolCall[],
+  projection: ContextProjection | undefined,
+  pendingBudget: ToolBudgetExhausted | undefined,
+): RunEvidenceSummary | undefined {
+  const sources = collectEvidenceSources(recordedToolCalls)
+  const omitted = {
+    toolCalls: projection?.contextComposition.omittedToolCalls ?? 0,
+    segments: projection?.contextComposition.omittedSegments ?? 0,
+    bytes:
+      projection === undefined
+        ? 0
+        : Math.max(
+            0,
+            projection.contextComposition.beforeBytes - projection.contextComposition.afterBytes,
+          ),
+  }
+  const uncertainty =
+    pendingBudget === undefined
+      ? undefined
+      : `Retrieval stopped after ${pendingBudget.resource}; the answer may be incomplete.`
+  if (
+    sources.length === 0 &&
+    omitted.toolCalls === 0 &&
+    omitted.segments === 0 &&
+    omitted.bytes === 0 &&
+    uncertainty === undefined
+  ) {
+    return undefined
+  }
+  return {
+    sources,
+    omitted,
+    ...(uncertainty === undefined ? {} : { uncertainty }),
+  }
+}
+
+function collectEvidenceSources(
+  recordedToolCalls: readonly RecordedToolCall[],
+): readonly ToolResultSource[] {
+  const sources = new Map<string, ToolResultSource>()
+  const addSource = (source: ToolResultSource): void => {
+    const key = source.sourceId.trim() || source.url?.trim() || source.title?.trim() || ''
+    if (key.length > 0 && !sources.has(key)) {
+      sources.set(key, source)
+    }
+  }
+
+  for (const recorded of recordedToolCalls) {
+    for (const source of recorded.result.sources ?? []) {
+      addSource(source)
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(recorded.result.content)
+    } catch {
+      continue
+    }
+    if (!isRecord(parsed)) {
+      continue
+    }
+    if (typeof parsed.finalUrl === 'string' && parsed.finalUrl.length > 0) {
+      addSource({
+        sourceId: parsed.finalUrl,
+        url: parsed.finalUrl,
+        ...(typeof parsed.title === 'string' ? { title: parsed.title } : {}),
+      })
+    }
+    if (Array.isArray(parsed.results)) {
+      for (const item of parsed.results) {
+        if (!isRecord(item) || typeof item.url !== 'string' || item.url.length === 0) {
+          continue
+        }
+        addSource({
+          sourceId: item.url,
+          url: item.url,
+          ...(typeof item.title === 'string' ? { title: item.title } : {}),
+          ...(typeof item.provider === 'string' ? { provider: item.provider } : {}),
+        })
+      }
+    }
+  }
+
+  return [...sources.values()]
+}
+
 function resolveToolResultOptions(options: AgentRunOptions): ProcessToolResultOptions | undefined {
   if (
     options.resultBudget === undefined &&
@@ -1265,4 +1930,108 @@ function optionalLimit(value: number | undefined): number | undefined {
     return undefined
   }
   return Math.floor(value)
+}
+
+function hostKeyForCall(call: ToolCall): string | undefined {
+  const rawUrl = call.arguments.url
+  if (typeof rawUrl !== 'string') {
+    return undefined
+  }
+  try {
+    return new URL(rawUrl).host.toLowerCase()
+  } catch {
+    return undefined
+  }
+}
+
+function toolSkipReason(result: ToolResult): ToolSkipReason | undefined {
+  if (result.duplicate === 'exact') {
+    return 'duplicate'
+  }
+  if (result.duplicate === 'near') {
+    return 'near-duplicate'
+  }
+  if (result.terminationReason === 'budget-exhausted') {
+    return 'budget-exhausted'
+  }
+  return undefined
+}
+
+function budgetExhaustedDetails(result: ToolResult): ToolBudgetExhausted | undefined {
+  if (!isRecord(result.diagnostics)) {
+    return undefined
+  }
+  const nested = result.diagnostics.budgetExhausted
+  if (!isRecord(nested)) {
+    return undefined
+  }
+  const resource = nested.resource
+  const limit = nested.limit
+  const used = nested.used
+  if (
+    !isRunBudgetResource(resource) ||
+    typeof limit !== 'number' ||
+    !Number.isFinite(limit) ||
+    typeof used !== 'number' ||
+    !Number.isFinite(used)
+  ) {
+    return undefined
+  }
+  return {
+    status: 'budget-exhausted',
+    resource,
+    limit,
+    used,
+  }
+}
+
+function withBudgetExhaustedDiagnostic(diagnostics: unknown, budget: ToolBudgetExhausted): unknown {
+  const root = isRecord(diagnostics) ? { ...diagnostics } : {}
+  if (diagnostics !== undefined && !isRecord(diagnostics)) {
+    root.previousDiagnostics = diagnostics
+  }
+  return {
+    ...root,
+    budgetExhausted: {
+      resource: budget.resource,
+      limit: budget.limit,
+      used: budget.used,
+    },
+  }
+}
+
+function isRunBudgetResource(value: unknown): value is RunBudgetResource {
+  return (
+    value === 'maxSearches' ||
+    value === 'maxFetches' ||
+    value === 'maxRedirects' ||
+    value === 'maxContextBytes' ||
+    value === 'maxContextTokens' ||
+    value === 'maxRetrievalRounds' ||
+    value === 'maxWallTimeMs'
+  )
+}
+
+function truncateUtf8(value: string, maxBytes: number): string {
+  if (maxBytes <= 0) {
+    return ''
+  }
+  if (Buffer.byteLength(value, 'utf8') <= maxBytes) {
+    return value
+  }
+  let bytes = 0
+  let output = ''
+  for (const character of value) {
+    const characterBytes = Buffer.byteLength(character, 'utf8')
+    if (bytes + characterBytes > maxBytes) {
+      break
+    }
+    output += character
+    bytes += characterBytes
+  }
+  return output
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }

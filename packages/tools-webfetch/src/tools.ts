@@ -1,4 +1,6 @@
 import {
+  createBudgetExhaustedToolResult,
+  createDuplicateToolResult,
   createRecallObservation,
   type RecallObservation,
   type ToolDefinition,
@@ -7,6 +9,7 @@ import {
   type ToolResult,
 } from '@crawler-agent/core/index.js'
 import type { WebFetchClient } from './client.js'
+import { WebFetchError } from './errors.js'
 import { extractContent } from './extract.js'
 import { parseLinks } from './parse.js'
 import { PageSnapshotCache } from './page-snapshot.js'
@@ -34,6 +37,7 @@ export function createFetchPageTool(
     name: 'fetch_page',
     description:
       'Fetch a web page and return a bounded readable snapshot, page quality, navigation summary, and recoverable segment references.',
+    readOnly: true,
     parameters: {
       type: 'object',
       properties: {
@@ -50,19 +54,58 @@ export function createFetchPageTool(
       additionalProperties: false,
     },
     async execute(input, context) {
-      const snapshot = await snapshotCache.getOrFetch(
-        {
-          url: String(input.url),
-          ...(typeof input.maxBytes === 'number' ? { maxBytes: input.maxBytes } : {}),
-          ...(typeof input.timeoutMs === 'number' ? { timeoutMs: input.timeoutMs } : {}),
-        },
-        (request) =>
-          client.fetchPage({
-            url: request.url,
-            ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
-            ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
-          }),
-      )
+      const runState = context?.runState
+      let maxRedirects: number | undefined
+      if (runState !== undefined) {
+        const claim = runState.claimFetch(String(input.url))
+        if (claim.status === 'duplicate') {
+          return createDuplicateToolResult(claim)
+        }
+        if (claim.status === 'budget-exhausted') {
+          return createBudgetExhaustedToolResult(claim)
+        }
+        maxRedirects = runState.remainingRedirects()
+      }
+
+      let snapshot: PageSnapshot
+      try {
+        snapshot = await snapshotCache.getOrFetch(
+          {
+            url: String(input.url),
+            ...(typeof input.maxBytes === 'number' ? { maxBytes: input.maxBytes } : {}),
+            ...(typeof input.timeoutMs === 'number' ? { timeoutMs: input.timeoutMs } : {}),
+            ...(maxRedirects === undefined ? {} : { maxRedirects }),
+          },
+          (request) =>
+            client.fetchPage({
+              url: request.url,
+              ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
+              ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+              ...(request.maxRedirects === undefined ? {} : { maxRedirects: request.maxRedirects }),
+            }),
+        )
+      } catch (error) {
+        if (
+          runState !== undefined &&
+          error instanceof WebFetchError &&
+          error.code === 'too-many-redirects'
+        ) {
+          return createBudgetExhaustedToolResult({
+            status: 'budget-exhausted',
+            resource: 'maxRedirects',
+            limit: runState.budget.limits.maxRedirects,
+            used: runState.budget.limits.maxRedirects,
+          })
+        }
+        throw error
+      }
+
+      if (runState !== undefined) {
+        const recorded = runState.recordRedirects(snapshot.redirects.length)
+        if (recorded.status === 'budget-exhausted') {
+          return createBudgetExhaustedToolResult(recorded)
+        }
+      }
 
       let rawHtmlArtifactRef: string | undefined
       if (input.retainRawHtml === true) {
@@ -161,6 +204,7 @@ export function createParseLinksTool(snapshotCache?: PageSnapshotCache): ToolDef
     name: 'parse_links',
     description:
       'Parse links from an HTML document or a stored fetch_page snapshot and optionally resolve them against a base URL.',
+    readOnly: true,
     parameters: {
       type: 'object',
       properties: {

@@ -4,6 +4,7 @@ export type { TavilyClientOptions } from './tavily.js'
 export { TavilyClient } from './tavily.js'
 export type {
   WebSearchBackendDiagnostic,
+  WebSearchBackendHealthOptions,
   WebSearchBackendStatus,
   WebSearchClient,
   WebSearchDiagnostics,
@@ -27,3 +28,11 @@ export {
   webSearchPreset,
   webSearchPresetDescriptor,
 } from './preset.js'
+export { rankSearchSources, SEARCH_SOURCE_QUALITY_STATUSES } from './source-ranking.js'
+export type {
+  RankSearchSourcesOptions,
+  RankedSearchSource,
+  SearchSourceCandidate,
+  SearchSourceQualityInput,
+  SearchSourceQualityStatus,
+} from './source-ranking.js'

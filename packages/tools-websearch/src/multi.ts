@@ -1,8 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { createRecallObservation } from '@crawler-agent/core/index.js'
+import { canonicalizeToolUrl, createRecallObservation } from '@crawler-agent/core/index.js'
 import type { RecallObservation } from '@crawler-agent/core/index.js'
+import { rankSearchSources } from './source-ranking.js'
 import type {
   WebSearchBackendDiagnostic,
+  WebSearchBackendHealthOptions,
   WebSearchClient,
   WebSearchDiagnostics,
   WebSearchFallbackReason,
@@ -27,6 +29,17 @@ export interface MultiWebSearchClientOptions {
   readonly failurePolicy?: WebSearchFailurePolicy
   readonly maxResults?: number
   readonly canonicalizeUrl?: (url: string) => string
+  readonly backendHealth?: WebSearchBackendHealthOptions
+  readonly preferredDomains?: readonly string[]
+}
+
+interface IndexedBackend {
+  readonly backend: WebSearchBackend
+  readonly index: number
+}
+
+interface BackendHealthState {
+  readonly degraded: boolean
 }
 
 interface BackendResult {
@@ -46,6 +59,9 @@ export class MultiWebSearchClient implements WebSearchClient {
   private readonly failurePolicy: WebSearchFailurePolicy
   private readonly maxResults: number | undefined
   private readonly canonicalizeUrl: (url: string) => string
+  private readonly healthOptions: WebSearchBackendHealthOptions | undefined
+  private readonly preferredDomains: readonly string[] | undefined
+  private readonly healthStates = new Map<number, BackendHealthState>()
 
   constructor(options: MultiWebSearchClientOptions) {
     if (options.backends.length === 0) {
@@ -55,7 +71,9 @@ export class MultiWebSearchClient implements WebSearchClient {
     this.strategy = options.strategy ?? 'interleave'
     this.failurePolicy = options.failurePolicy ?? 'partial'
     this.maxResults = options.maxResults
-    this.canonicalizeUrl = options.canonicalizeUrl ?? defaultCanonicalizeUrl
+    this.canonicalizeUrl = options.canonicalizeUrl ?? canonicalizeToolUrl
+    this.healthOptions = options.backendHealth
+    this.preferredDomains = options.preferredDomains
   }
 
   async search(input: WebSearchInput): Promise<WebSearchOutput> {
@@ -64,9 +82,7 @@ export class MultiWebSearchClient implements WebSearchClient {
       throw new Error('query must not be blank')
     }
     const maxResults = clampMaxResults(this.maxResults ?? input.maxResults ?? 5)
-    const outcomes = await Promise.all(
-      this.backends.map((backend) => this.runBackend(backend, { query, maxResults })),
-    )
+    const outcomes = await this.runBackends({ query, maxResults }, maxResults)
 
     const successes = outcomes
       .filter((outcome): outcome is BackendOutcome & { result: BackendResult } =>
@@ -80,7 +96,8 @@ export class MultiWebSearchClient implements WebSearchClient {
     if (failures.length > 0 && this.failurePolicy === 'fail') {
       throw new Error(failures[0])
     }
-    const results = successes.length === 0 ? [] : this.fuse(successes, maxResults)
+    const fused = successes.length === 0 ? [] : this.fuse(successes, maxResults)
+    const results = this.rankResults(fused, maxResults)
     const diagnostics = createDiagnostics(
       outcomes.map((outcome) => outcome.diagnostic),
       successes,
@@ -104,6 +121,70 @@ export class MultiWebSearchClient implements WebSearchClient {
       ...(this.failurePolicy === 'degrade' && failures.length > 0 ? { failures } : {}),
     }
     return output
+  }
+
+  private async runBackends(input: WebSearchInput, maxResults: number): Promise<BackendOutcome[]> {
+    const items: IndexedBackend[] = this.backends.map((backend, index) => ({ backend, index }))
+    const healthy: IndexedBackend[] = []
+    const degraded: IndexedBackend[] = []
+    for (const item of items) {
+      if (this.healthStates.get(item.index)?.degraded === true) {
+        degraded.push(item)
+      } else {
+        healthy.push(item)
+      }
+    }
+
+    const outcomes = new Array<BackendOutcome | undefined>(this.backends.length)
+    const maxFanout = normalizeFanout(this.healthOptions?.maxFanout, this.backends.length)
+    const slowThresholdMs = normalizeSlowThreshold(this.healthOptions?.slowThresholdMs)
+
+    const runWave = async (waveItems: readonly IndexedBackend[]): Promise<void> => {
+      for (let start = 0; start < waveItems.length; start += maxFanout) {
+        const wave = waveItems.slice(start, start + maxFanout)
+        const results = await Promise.all(wave.map((item) => this.runBackend(item.backend, input)))
+        for (let index = 0; index < wave.length; index++) {
+          const item = wave[index]
+          const outcome = results[index]
+          if (item === undefined || outcome === undefined) {
+            continue
+          }
+          const health =
+            outcome.diagnostic.status === 'timeout' || outcome.diagnostic.status === 'failed'
+              ? 'degraded'
+              : outcome.diagnostic.durationMs >= slowThresholdMs
+                ? 'degraded'
+                : 'healthy'
+          outcomes[item.index] = {
+            ...outcome,
+            diagnostic: {
+              ...outcome.diagnostic,
+              health,
+            },
+          }
+          this.healthStates.set(item.index, { degraded: health === 'degraded' })
+        }
+      }
+    }
+
+    if (degraded.length === 0) {
+      await runWave(healthy)
+    } else if (healthy.length === 0) {
+      await runWave(degraded)
+    } else {
+      await runWave(healthy)
+      const healthySuccesses = healthy
+        .map((item) => outcomes[item.index]?.result)
+        .filter((result): result is BackendResult => result !== undefined)
+      if (countUniqueCandidates(healthySuccesses, maxResults, this.canonicalizeUrl) < maxResults) {
+        await runWave(degraded)
+      }
+    }
+
+    return items.map((item) => {
+      const outcome = outcomes[item.index]
+      return outcome ?? skippedOutcome(item.backend.name)
+    })
   }
 
   private async runBackend(
@@ -170,6 +251,56 @@ export class MultiWebSearchClient implements WebSearchClient {
       case 'rrf':
         return fuseRrf(successes, maxResults, this.canonicalizeUrl)
     }
+  }
+
+  private rankResults(
+    items: readonly WebSearchResultItem[],
+    maxResults: number,
+  ): WebSearchResultItem[] {
+    if (items.length === 0) {
+      return []
+    }
+    const byCanonicalUrl = new Map(
+      items.map((item) => [this.canonicalizeUrl(item.url), item] as const),
+    )
+    const ranked = rankSearchSources(
+      items.map((item, index) => ({
+        ...(item.sourceId === undefined ? {} : { sourceId: item.sourceId }),
+        title: item.title,
+        url: item.url,
+        ...(item.provider === undefined ? {} : { provider: item.provider }),
+        rank: item.rank ?? index + 1,
+        ...(item.score === undefined ? {} : { score: item.score }),
+        ...(item.finalUrl === undefined ? {} : { finalUrl: item.finalUrl }),
+        ...(item.canonicalUrl === undefined ? {} : { canonicalUrl: item.canonicalUrl }),
+        ...(item.redirectChain === undefined ? {} : { redirectChain: item.redirectChain }),
+        ...(item.contentDigest === undefined ? {} : { contentDigest: item.contentDigest }),
+        ...(item.domain === undefined ? {} : { domain: item.domain }),
+        ...(item.quality === undefined ? {} : { quality: item.quality }),
+      })),
+      {
+        maxResults,
+        ...(this.preferredDomains === undefined ? {} : { preferredDomains: this.preferredDomains }),
+        canonicalizeUrl: this.canonicalizeUrl,
+      },
+    )
+
+    return ranked.map((source) => {
+      const original = byCanonicalUrl.get(source.url)
+      return {
+        ...(original ?? { title: source.title, url: source.url }),
+        title: original?.title ?? source.title,
+        url: original?.url ?? source.url,
+        provider: source.provider,
+        rank: source.rank,
+        domain: source.domain,
+        quality: source.quality,
+        sourceIndependence: source.sourceIndependence,
+        sourceIndependenceGroup: source.sourceIndependenceGroup,
+        rankingScore: source.score,
+        rankingReasons: source.reasons,
+      }
+    })
   }
 }
 
@@ -343,23 +474,6 @@ function createDiagnostics(
   }
 }
 
-function defaultCanonicalizeUrl(url: string): string {
-  const trimmed = url.trim()
-  try {
-    const parsed = new URL(trimmed)
-    parsed.hash = ''
-    parsed.hostname = parsed.hostname.toLowerCase()
-    for (const key of [...parsed.searchParams.keys()]) {
-      if (key.startsWith('utm_')) {
-        parsed.searchParams.delete(key)
-      }
-    }
-    return parsed.toString()
-  } catch {
-    return trimmed
-  }
-}
-
 function clampMaxResults(value: number): number {
   return Math.max(1, Math.min(10, Math.round(value)))
 }
@@ -383,4 +497,51 @@ class BackendTimeoutError extends Error {
     super(message)
     this.name = 'BackendTimeoutError'
   }
+}
+
+function skippedOutcome(name: string): BackendOutcome {
+  return {
+    diagnostic: {
+      backendAttemptId: randomUUID(),
+      name,
+      status: 'skipped',
+      durationMs: 0,
+      resultCount: 0,
+      sourceIds: [],
+      errorCode: 'fanout-limited',
+      fallbackReason: 'fanout-limited',
+      health: 'degraded',
+    },
+  }
+}
+
+function normalizeFanout(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return Math.max(1, fallback)
+  }
+  return Math.max(1, Math.min(Math.max(1, fallback), Math.floor(value)))
+}
+
+function normalizeSlowThreshold(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) {
+    return 1500
+  }
+  return Math.max(0, value)
+}
+
+function countUniqueCandidates(
+  successes: readonly BackendResult[],
+  maxResults: number,
+  canonicalizeUrl: (url: string) => string,
+): number {
+  const seen = new Set<string>()
+  for (const success of successes) {
+    for (const item of success.results) {
+      seen.add(canonicalizeUrl(item.url))
+      if (seen.size >= maxResults) {
+        return seen.size
+      }
+    }
+  }
+  return seen.size
 }

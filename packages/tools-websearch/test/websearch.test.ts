@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { createToolRunState, resolveRunBudget } from '@crawler-agent/core/index.js'
 import { DuckDuckGoClient, TavilyClient, createWebSearchTool } from '../src/index.js'
 
 describe('web search clients', () => {
@@ -82,5 +83,77 @@ describe('websearch tool', () => {
     const result = await tool.execute({ query: '  ' })
     expect(result.isError).toBe(true)
     expect(client.search).not.toHaveBeenCalled()
+  })
+})
+
+describe('websearch run-scoped dedupe and budgets', () => {
+  it('skips exact and near duplicate queries without calling the client again', async () => {
+    const client = {
+      search: vi.fn(async (input: { query: string }) => ({
+        provider: 'fake',
+        query: input.query,
+        results: [{ title: input.query, url: 'https://example.com/result' }],
+      })),
+    }
+    const tool = createWebSearchTool(client)
+    const runState = createToolRunState(resolveRunBudget({ profile: 'balanced', maxSearches: 4 }))
+    const context = {
+      signal: new AbortController().signal,
+      timeoutMs: 5000,
+      runState,
+    }
+
+    const first = await tool.execute({ query: 'Node.js fetch' }, context)
+    const exact = await tool.execute({ query: '  node.js   FETCH ' }, context)
+    const near = await tool.execute({ query: 'node.js/fetch' }, context)
+
+    expect(first.duplicate).toBeUndefined()
+    expect(exact).toMatchObject({
+      duplicate: 'exact',
+      duplicateOf: expect.any(String),
+      duplicateSimilarity: 1,
+    })
+    expect(near).toMatchObject({
+      duplicate: 'near',
+      duplicateOf: expect.any(String),
+      duplicateSimilarity: expect.any(Number),
+    })
+    expect(exact.content).not.toContain('https://example.com/result')
+    expect(near.content).not.toContain('https://example.com/result')
+    expect(client.search).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns structured budget-exhausted without calling the client', async () => {
+    const client = {
+      search: vi.fn(async (input: { query: string }) => ({
+        provider: 'fake',
+        query: input.query,
+        results: [],
+      })),
+    }
+    const tool = createWebSearchTool(client)
+    const runState = createToolRunState(resolveRunBudget({ profile: 'balanced', maxSearches: 1 }))
+    const context = {
+      signal: new AbortController().signal,
+      timeoutMs: 5000,
+      runState,
+    }
+
+    await tool.execute({ query: 'first' }, context)
+    const exhausted = await tool.execute({ query: 'second' }, context)
+
+    expect(exhausted).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+      diagnostics: {
+        budgetExhausted: {
+          resource: 'maxSearches',
+          limit: 1,
+          used: 1,
+        },
+      },
+    })
+    expect(client.search).toHaveBeenCalledTimes(1)
   })
 })

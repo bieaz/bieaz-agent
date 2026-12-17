@@ -1,6 +1,6 @@
 import type { AgentErrorCode, LlmUsage } from '../llm.js'
 import type { Message } from './types.js'
-import type { ToolCall, ToolResult } from '../tools/index.js'
+import type { ToolCall, ToolResult, ToolResultSource } from '../tools/index.js'
 
 export type SessionRecord =
   | {
@@ -33,6 +33,9 @@ export interface RunEventRecord {
 
 export type RunCancelReason = 'user' | 'timeout' | 'shutdown' | 'unknown'
 
+export type RunCompletionReason =
+  'completed' | 'budget-exhausted' | 'max-steps-reached' | 'cancelled' | 'failed'
+
 export type ProviderFailureMetadata =
   | {
       readonly errorCode?: never
@@ -58,6 +61,18 @@ export interface RunMetrics {
   readonly toolDurationMs: number
 }
 
+export interface RunOmittedEvidence {
+  readonly toolCalls: number
+  readonly segments: number
+  readonly bytes: number
+}
+
+export interface RunEvidenceSummary {
+  readonly sources: readonly ToolResultSource[]
+  readonly omitted: RunOmittedEvidence
+  readonly uncertainty?: string
+}
+
 interface RunRecordBase {
   readonly taskId?: string
   readonly runId: string
@@ -65,6 +80,9 @@ interface RunRecordBase {
   readonly startedAt: string
   readonly completedAt: string
   readonly steps: number
+  readonly completionReason?: RunCompletionReason
+  readonly partial?: boolean
+  readonly evidence?: RunEvidenceSummary
   readonly toolCalls?: readonly RecordedToolCall[]
   readonly events?: readonly RunEventRecord[]
   readonly usage?: RunUsage

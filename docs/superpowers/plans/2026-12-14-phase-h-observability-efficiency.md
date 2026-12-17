@@ -87,6 +87,13 @@
 - Modify: `packages/run-store/src/store.ts`、`types.ts` — artifact 写入、读取、引用校验、去重和清理边界。
 - Modify: `packages/tui-core/src/harness.ts` — 只透传 H2 配置，不增加 UI 行为。
 - Modify: `packages/core/test/agent-*.test.ts`、`packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/*.test.ts` — 行为与集成测试，覆盖预算档位、多阶段、并行和召回。
+- Create（Task 13 扩展）: `packages/tools-webfetch/src/structured-content.ts`、`packages/tools-webfetch/src/failure-policy.ts` — JSON/XML/文本等结构化内容的有界提取和确定性失败策略。
+- Create（Task 13 扩展）: `packages/tools-webfetch/test/structured-content.test.ts`、`large-page.test.ts` — 结构化内容类型、大页面部分恢复与失败语义测试。
+- Modify（Task 13 扩展）: `packages/tools-webfetch/src/client.ts`、`errors.ts`、`types.ts`、`page-snapshot.ts`、`tools.ts`、`extract.ts`、`page-quality.ts`、`segment-index.ts`、`index.ts` — 大页面软/硬预算、部分快照、结构化内容、重定向/恢复与 payload 预算。
+- Create（Task 14 扩展）: `packages/core/src/tools/source-identity.ts` — 跨搜索/抓取来源身份归一化与合并纯函数。
+- Modify（Task 14 扩展）: `packages/core/src/tools/types.ts`、`packages/core/src/agent/agent.ts`、`packages/run-store/src/store.ts`、`trace.ts`、`types.ts` — 来源身份字段、证据合并、trace 持久化与旧记录兼容。
+- Modify（Task 14 扩展）: `packages/tools-websearch/src/tool.ts`、`types.ts`、`multi.ts`、`source-ranking.ts`、`index.ts` — snippet/结果字节预算、只读并行标记和来源身份输出。
+- Create/Modify（Task 14 扩展测试）: `packages/core/test/source-identity.test.ts`、`packages/run-store/test/store.test.ts`、`packages/tools-websearch/test/websearch.test.ts`、`packages/core/test/agent-control.test.ts` — 来源合并、载荷预算、并行标记与旧记录加载测试。
 
 ---
 
@@ -749,7 +756,192 @@ Expected: PASS。
 Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-websearch`
 Expected: PASS。获得明确批准后才提交。
 
+> 执行顺序说明：Task 12 保留为 H2 最终验收门，不重新编号；实际执行顺序为 Task 13、Task 14 → Task 12。
+
+### Task 13（H2 扩展）：大页面可恢复抓取与结构化内容类型
+
+> 背景：2026-12-17 的 8 场景测试暴露了“大页面全有或全无”“JSON 被直接拒绝”“确定性
+> `response-too-large` 反复重试”“`extract_content` 无匹配静默成功”和默认 `fetch_page` 载荷过重等问题。
+> 本任务与 Task 14 可并行开发，但必须在 Task 12 正式前后对照前完成。
+
+**Parallel Ownership（Task 13 会话）：**
+
+- 只修改 `packages/tools-webfetch/**`（含其测试）。
+- 不修改 `packages/core/**`、`packages/tools-websearch/**`、`packages/run-store/**`、
+  `packages/task-engine/**`、`packages/crawler-agent/**`、`apps/**`。
+- 不修改共享进度文档；完成后由单一收口会话更新阶段进度。
+- Task 9 的 `AgentLoop` 已经支持 `readOnly: true && parallelSafe: true` 的有界并发和同 host 串行化；
+  Task 13 只负责把 `fetch_page` 标为 `parallelSafe: true`，不修改 Agent 调度器。
+
+**Files:**
+
+- Modify: `packages/tools-webfetch/src/client.ts`
+- Modify: `packages/tools-webfetch/src/errors.ts`
+- Modify: `packages/tools-webfetch/src/types.ts`
+- Modify: `packages/tools-webfetch/src/page-snapshot.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/tools-webfetch/src/extract.ts`
+- Modify: `packages/tools-webfetch/src/page-quality.ts`
+- Modify: `packages/tools-webfetch/src/segment-index.ts`
+- Modify: `packages/tools-webfetch/src/index.ts`
+- Create: `packages/tools-webfetch/src/structured-content.ts`
+- Create: `packages/tools-webfetch/src/failure-policy.ts`
+- Create: `packages/tools-webfetch/test/structured-content.test.ts`
+- Create: `packages/tools-webfetch/test/large-page.test.ts`
+- Modify: `packages/tools-webfetch/test/client.test.ts`、`page-snapshot.test.ts`、`tools.test.ts`、`segment-index.test.ts`、`page-quality.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 7 的结果信封和 artifact、Task 8 的页面快照/分段/页面质量、Task 9 的 Run 状态和重定向预算、Task 10 的上下文投影边界。
+- Produces: 支持 `application/json`、`text/plain`、`text/csv`、`application/xml`、`text/xml` 等安全结构化文本；HTML/XHTML 原有行为保持兼容，不支持的类型返回结构化指导。
+- Produces: 大页面抓取提供“软/硬”两级预算：直接调用 `WebFetchClient.fetchPage({ maxBytes })` 保持硬失败安全语义；`fetch_page` 工具在 Run 内以模型可见的 `maxBytes` 作为投影软预算、以可配置传输硬上限保护内存和网络；超过软预算但在硬上限内时创建 `partial` 快照，保留有界正文、标题/表格/导航摘要、artifact/segment 恢复引用，不把原始 HTML 放入 Session/Provider；超过硬上限或解析失败时返回确定性失败，并尽可能保留已读部分 artifact。
+- Produces: 结构化内容快照带 `kind`（html/json/xml/text/csv）、有界文本/结构摘要和 artifact 引用；JSON/文本不套用 HTML 的 `pageQuality`/`segmentIndex` 语义，不被误判为 `empty` 或 `anti-bot`。
+- Produces: `fetch_page` 默认 payload 预算：对 `segmentIndex`、segment 预览和 `navigation` 设置默认字节/条目上限，并返回 `totalSegments`、`returnedSegments`、`segmentsTruncated`、`returnedByKind`、`navigation.totalLinks`/`linksTruncated`，完整索引仍可通过 `snapshot:<id>#index` 或 artifact 恢复；核心正文预算不得被辅助元数据压过。
+- Produces: `extract_content` 支持从快照按 selector/heading/anchor 做定向章节提取；selector 无匹配时返回 `matched: false`、`reason: 'selector-no-match'`、`isError: true`，并附 selector 和可用标题/候选区域，不静默返回空成功。
+- Produces: `WebFetchDiagnostics` 区分 `failureKind: 'deterministic' | 'transient'`、`retryable` 和 `actionHint`：`response-too-large`（硬上限）、`unsupported-content-type`、`invalid-url`、`unsafe-address`、确定性 HTTP 4xx 不诱导重试；`timeout`、`network-error`、429/5xx 仍可按预算重试。Run 内用 `WeakMap<ToolRunState, ...>` 保存确定性失败记忆，不修改 Core 的 `ToolRunState` 接口；Task 9 的 `claimFetch` 继续阻止同 URL 重复请求，不通过静默绕过去重来制造无限重试。
+- Produces: `fetch_page` 声明 `readOnly: true` 和 `parallelSafe: true`；同 host 抓取仍由 Task 9 调度器串行化，`crawl_site` 保持串行。
+
+**Parallel Contract（与 Task 14）：**
+
+- Task 14 在 Step 0 先扩展 `ToolResultSource` 和 RunStore 校验；Task 13 只读消费该契约，不修改 Core/RunStore。
+- Task 13 负责 `fetch_page` 的 `parallelSafe` 标记和抓取结果字段；Task 14 负责从 `fetch_page` 现有 payload（`finalUrl`、`redirects`、`title`、`contentDigest`）以及 `ToolResult.sources` 统一归并来源身份；Task 13 不实现跨工具来源合并。
+- 两会话在并行期间只跑各自包的目标测试和 typecheck，不并发运行全量 `npm run check`，避免同时写 `dist` 或格式化共享文件。
+
+- [ ] **Step 1: 写失败的结构化内容、大页面恢复与确定性失败测试**
+
+在 `packages/tools-webfetch/test` 增加测试 fixtures：
+
+- 正常 JSON/文本/XML/CSV 页面在安全上限内返回结构化快照，`kind`、有界文本/摘要、artifact 引用完整；不支持的二进制/未知类型返回结构化 `unsupported-content-type` 和 `actionHint`，且 `retryable: false`；
+- HTML 页面超过 `fetch_page` 软预算但未超过传输硬上限时返回 `partial: true`、`truncated: true`、`truncationReason`、有界正文/标题/导航/segment 恢复引用和 artifact 引用；原始 HTML 不进入结果正文；`WebFetchClient.fetchPage({ maxBytes })` 直接调用仍保持既有硬上限失败测试；
+- 大页面可通过 `extract_content` 按 heading/anchor/selector 读取目标章节；selector 无匹配返回 `matched: false`、`reason: 'selector-no-match'`、`isError: true` 和可用标题；
+- 同一 Run 对同一 URL 的确定性失败（硬上限/不支持类型）不重复请求外部服务，返回 `failureKind: 'deterministic'`、`retryable: false`、`actionHint`；可重试的 timeout/network 仍按策略允许重试；
+- `fetch_page` 的 `segmentIndex`/`navigation` 不超过默认字节预算，`totalSegments`/`returnedSegments`/`segmentsTruncated`/`returnedByKind` 与完整 `#index` 可恢复性一致；
+- 断言 `fetch_page.readOnly === true` 且 `fetch_page.parallelSafe === true`。
+
+Run: `npx vitest run packages/tools-webfetch/test`
+Expected: FAIL。
+
+- [ ] **Step 2: 实现结构化内容与部分快照**
+
+在 `structured-content.ts` 实现内容类型识别和确定性有界投影（JSON 结构摘要/有界格式化文本、XML/CSV/纯文本有界文本，JSON/XML 不使用 HTML 解析器）；在 `client.ts`/`page-snapshot.ts` 区分软投影预算和传输硬上限，并对部分内容保留安全诊断、`partial` 标记和恢复信息。不得放松 DNS 固定、SSRF、安全重定向、content-type、超时或流式硬上限。
+
+- [ ] **Step 3: 实现确定性失败策略与定向提取**
+
+在 `failure-policy.ts` 实现确定性/可重试分类、`actionHint` 和 Run 内失败记忆；在 `extract.ts`/`tools.ts` 实现 selector/heading/anchor 的匹配元数据和无匹配结构化失败，不静默返回空成功；保留表格、列表、脚注、附录、分页和导航的可恢复引用。
+
+- [ ] **Step 4: 收紧 fetch_page 默认载荷并标记并行安全**
+
+为默认 `segmentIndex`/segment 预览/`navigation` 增加字节和条目预算及明确的总量/截断字段；确保完整索引仍可从快照恢复；将 `fetch_page` 标记为 `readOnly: true`、`parallelSafe: true`，不修改 Agent 调度器。
+
+- [ ] **Step 5: 运行目标测试与类型检查**
+
+Run: `npx vitest run packages/tools-webfetch/test`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/tools-webfetch`
+Expected: PASS。
+
+- [ ] **Step 6: 阶段检查点与交接**
+
+记录本任务改动、测试数、未包含项和与 Task 14 的共享契约状态；不自行 commit/push/merge。等待 Task 14 完成后由单一会话运行全量 `npm run check` 和 Task 12 机制复测。
+
+### Task 14（H2 扩展）：检索载荷、来源身份与并行收口
+
+> 背景：8 场景测试暴露了搜索 snippet 过长、默认搜索结果 6–8KB、websearch/fetch_page 未实际并行、
+> `websearch` 的 URL 型 `sourceId` 与 `fetch_page` 的内容指纹型 `sourceId` 语义不统一，以及
+> `segmentIndex` 统计口径需要澄清。本任务与 Task 13 可并行开发。
+
+**Parallel Ownership（Task 14 会话）：**
+
+- 拥有 `packages/tools-websearch/**`、`packages/core/src/tools/types.ts`、
+  `packages/core/src/tools/source-identity.ts`、`packages/core/src/agent/agent.ts`、
+  `packages/run-store/**` 及对应测试。
+- 不修改 `packages/tools-webfetch/**`、`packages/crawler-agent/**`、`packages/task-engine/**`、`apps/**`。
+- 不修改共享进度文档；完成后由单一收口会话更新阶段进度。
+- Step 0 先落 `ToolResultSource` 和 RunStore 校验的共享契约（约 15–30 分钟），并通知 Task 13 会话；随后独立推进。
+
+**Files:**
+
+- Create: `packages/core/src/tools/source-identity.ts`
+- Modify: `packages/core/src/tools/types.ts`
+- Modify: `packages/core/src/agent/agent.ts`
+- Modify: `packages/run-store/src/store.ts`
+- Modify: `packages/run-store/src/trace.ts`
+- Modify: `packages/run-store/src/types.ts`
+- Modify: `packages/tools-websearch/src/tool.ts`
+- Modify: `packages/tools-websearch/src/types.ts`
+- Modify: `packages/tools-websearch/src/multi.ts`
+- Modify: `packages/tools-websearch/src/source-ranking.ts`
+- Modify: `packages/tools-websearch/src/index.ts`
+- Modify/Create: `packages/core/test/source-identity.test.ts`、`packages/core/test/agent-control.test.ts`、`packages/run-store/test/store.test.ts`、`packages/tools-websearch/test/websearch.test.ts`、`packages/tools-websearch/test/multi.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 9 的 Run 状态/并行调度器、Task 10 的投影边界、Task 11 的来源排序/提前收束、Task 13 的 `fetch_page` 现有 payload 与 `parallelSafe` 标记。
+- Produces: `ToolResultSource` 扩展可选字段：`canonicalUrl`、`redirectChain`、`contentDigest`、`updatedAt`；保留 `sourceId`、`title`、`url`、`finalUrl`、`domain`、`publishedAt`、`snippet`、`provider`、`score`、`rank`。旧记录缺少新字段仍可加载，新字段严格校验。
+- Produces: 统一来源身份语义：`sourceId` 是稳定来源标识，`canonicalUrl`/`finalUrl`/`url`/`redirectChain`/`contentDigest` 提供可解释关联；`collectEvidenceSources` 与 RunStore trace 能按 canonical/final/URL/contentDigest 合并“搜索来源”和“抓取内容”，不因 sourceId 形式不同而拆成两个来源；保留每个关联字段供审计。
+- Produces: `websearch` 工具支持单条 snippet UTF-8 预算（默认建议 480 字节，可配置）和单次结果总字节预算（默认建议 6,144 字节，可配置）；确定性折叠空白后再截断，不破坏 URL/title；超预算写入完整结果 artifact（有 artifact store 时），返回 `snippetTruncated`/`resultsTruncated`、`rawResultBytes`、`providerContextBytes`、`estimatedTokens` 和 recall 丢弃量。
+- Produces: `websearch` 声明 `readOnly: true` 和 `parallelSafe: true`；与 Task 13 的 `fetch_page` 组合后，同一 Step 的独立搜索/抓取受 `maxParallelReadOnlyCalls` 有界并发，同 host 抓取和 `crawl_site` 仍串行，结果按原始 Tool call 顺序合并；无需修改 Agent 调度器。
+- Produces: 来源新鲜度增强为可选信号：`publishedAt`/`updatedAt` 缺失时不视为过时；`rankSearchSources` 可接受应用配置的新鲜度权重（默认关闭或 0，不改变现有排序），权威域名只允许应用注入 `preferredDomains`，不在 Core 硬编码官方域名。
+- Constraint: 不实现来源冲突判定、claim ledger、引用验证或跨 Run 研究记忆；这些仍属于独立 Research 方案。
+
+**Parallel Contract（与 Task 13）：**
+
+- Task 14 Step 0 只修改 `ToolResultSource`、`packages/core/src/tools/source-identity.ts`（如已创建）和 RunStore 校验；完成后通知 Task 13。Task 13 不修改这些文件。
+- Task 14 不修改 `packages/tools-webfetch/src/tools.ts`；`fetch_page` 的 `parallelSafe`、部分内容字段和默认 payload 预算由 Task 13 负责。Task 14 的 evidence collector 只读取 `fetch_page` 现有 payload（`finalUrl`、`redirects`、`title`、`contentDigest`、`sources`）。
+- 并行期间只跑本任务相关包测试和 typecheck；Task 13/14 都完成后，由单一收口会话运行全量 `npm run check` 和 T1/T8 机制复测。
+
+- [ ] **Step 0: 先落共享来源契约（最小改动）**
+
+在 `packages/core/src/tools/types.ts` 扩展 `ToolResultSource` 可选字段 `canonicalUrl`、`redirectChain`、`contentDigest`、`updatedAt`；在 `packages/core/src/tools/source-identity.ts` 实现纯函数形式的规范化/合并 key（例如 canonical/final/url/contentDigest 组合）；在 `packages/run-store/src/store.ts` 严格校验新字段并保持旧记录兼容。运行 `npm run typecheck -w @crawler-agent/core -w @crawler-agent/run-store` 和 RunStore 旧记录加载测试，通知 Task 13 会话契约已就绪。
+
+- [ ] **Step 1: 写失败的载荷、来源身份与并行测试**
+
+在 `packages/tools-websearch/test/websearch.test.ts`、`packages/core/test/agent-control.test.ts`、`packages/core/test/source-identity.test.ts`、`packages/run-store/test/store.test.ts` 增加：
+
+```ts
+const result = await websearch.execute({ query: 'node', maxResults: 5 }, context)
+expect(result.providerContextBytes).toBeLessThanOrEqual(6_144)
+expect(result.diagnostics?.snippetTruncated).toBe(true)
+expect(websearch.readOnly).toBe(true)
+expect(websearch.parallelSafe).toBe(true)
+expect(result.sources?.[0]).toEqual(
+  expect.objectContaining({
+    sourceId: expect.any(String),
+    canonicalUrl: expect.any(String),
+    contentDigest: expect.any(String),
+  }),
+)
+```
+
+同时覆盖：单条 snippet 超预算截断、总结果超预算且完整结果写入 artifact、UTF-8 中文边界、无 artifact store 时结构化降级、搜索来源与 `fetch_page` 来源通过 canonical/final/contentDigest 合并、不同来源不被误合并、缺失发布时间不降级、旧 RunStore 记录无新字段仍可加载、`websearch`/`fetch_page` 组合并行与同 host 串行（可使用 Task 9 已有夹具并断言工具元数据）。
+
+Run: `npx vitest run packages/tools-websearch/test packages/core/test/agent-control.test.ts packages/core/test/source-identity.test.ts packages/run-store/test`
+Expected: FAIL。
+
+- [ ] **Step 2: 实现 snippet/结果预算与来源身份**
+
+在 `websearch` 工具实现确定性 snippet 清理/截断、总字节预算、artifact 保存和投影统计；在 `source-ranking.ts`/`multi.ts` 保留 `canonicalUrl`、`redirectChain`、`contentDigest`、`domain`、`publishedAt`/`updatedAt` 等字段（不硬编码权威域名、不实现冲突判定）；在 `websearch` 工具标记 `readOnly: true`、`parallelSafe: true`。
+
+- [ ] **Step 3: 实现统一来源收集与 trace 持久化**
+
+在 `packages/core/src/tools/source-identity.ts`、`AgentLoop.collectEvidenceSources`、RunStore `trace.ts` 中按 canonical/final/url/contentDigest 合并来源并保留关联字段；RunStore 严格校验新字段，旧记录保持兼容；`fetch_page` 来源由现有 payload 和 `ToolResult.contentDigest` 归并，不修改 WebFetch 文件。
+
+- [ ] **Step 4: 运行目标测试与类型检查**
+
+Run: `npx vitest run packages/tools-websearch/test packages/core/test/agent-control.test.ts packages/core/test/source-identity.test.ts packages/run-store/test`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-websearch -w @crawler-agent/run-store`
+Expected: PASS。
+
+- [ ] **Step 5: 阶段检查点与交接**
+
+记录本任务改动、测试数、来源身份契约与 Task 13 的接口状态；不自行 commit/push/merge。等待 Task 13 完成后由单一收口会话运行全量 `npm run check` 和 T1/T8 机制复测。
+
 ### Task 12: H2 前后对照与阶段验收
+
+> 前置条件：Task 13、Task 14 完成，且 Runner Task 5 恢复。Task 12 是 H2 最终验收门，不阻塞 Task 13/14 开发；在 13/14 完成前可保持待命或继续做 Bench 准备。
 
 **Files:**
 
@@ -761,9 +953,23 @@ Expected: PASS。获得明确批准后才提交。
 
 **Interfaces:**
 
-- Consumes: H1 的 trace 验收、Task 7-11 的产品优化。
+- Consumes: H1 的 trace 验收、Task 7-14 的产品优化与扩展补强。
 - Produces: 同一 Bench、同一模型、同一网络环境下的 baseline 与 optimized 原始数据、失败样本和结论。
 - Produces: 提取/上下文召回、导航发现、artifact 可恢复性、并行确定性和预算档位行为的独立验收记录；不使用最终答案自证召回。
+
+- [ ] **Step 0: Task 13/14 机制诊断复测**
+
+在正式 Bench 前后对照前，先用 2026-12-17 报告中的 T1–T8 场景复测当前实现，确认：
+
+- T8：`https://example.com/`、`?utm_source=test#frag` 等规范化重复 URL 不再重复下载；
+- T1：同一 Step 的 `websearch` 与 `fetch_page` 在都声明为只读并行安全时可按预算并发，结果顺序稳定；
+- T5–T7：大页面可通过部分快照/定向章节提取恢复，或返回明确的确定性失败与下一步建议，不反复调大 `maxBytes`；
+- JSON/文本/XML 等结构化内容可安全读取，不支持类型有结构化提示；
+- `extract_content` 无匹配返回结构化失败而不是空成功；
+- `fetch_page`/`websearch` 默认载荷在字节预算内，`segmentIndex` 总量/截断口径清晰，snippet 不无限膨胀；
+- 步数/预算耗尽时 Task 11 的单次无工具最终综合与 `partial`/`evidence` 语义生效，不再返回 undefined。
+
+该步骤只做机制诊断，不替代 Step 1–3 的同 Bench、同模型、同网络正式对照，也不能用来宣称 30% 降幅。
 
 - [ ] **Step 1: 建立优化前基线**
 
@@ -808,28 +1014,35 @@ Expected: PASS。
 
 ## Verification Matrix
 
-| 能力                | 主要测试                                                                                 | 验收证据                                                |
-| ------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| usage 未知/零值     | `packages/core/test/observability-contract.test.ts`                                      | trace 中按 Run/attempt 列出状态                         |
-| trace 版本/权威来源 | `packages/core/test/observability-contract.test.ts`、`packages/run-store/test/*.test.ts` | schemaVersion、派生来源和旧记录兼容                     |
-| 关联标识            | `packages/core/test/agent-loop.test.ts`、`packages/task-engine/test/scheduler.test.ts`   | Task→Run→Step→attempt→Tool→Source 可追溯                |
-| Provider 重试/delta | `packages/core/test/agent-retry.test.ts`、`packages/core/test/agent-streaming.test.ts`   | attemptId 贯穿 started/delta/usage/failed/completed     |
-| 上下文组成/分段时间 | `packages/core/test/observability-contract.test.ts`、`packages/tools-webfetch/test/*`    | 提示、消息、schema、结果、投影和网络/解析耗时均有记录   |
-| max steps           | `packages/core/test/agent-loop.test.ts`                                                  | 事件与 Run 终态一致                                     |
-| 脱敏                | Core、RunStore、Runner 测试                                                              | 持久文件、trace、artifact 索引和 stdout 无 secret       |
-| 搜索/抓取召回       | `packages/tools-websearch/test/*.test.ts`、`packages/tools-webfetch/test/*.test.ts`      | timeout、fallback、空结果、发现数、保留数和丢弃原因     |
-| 页面诊断            | `packages/tools-webfetch/test/page-quality.test.ts`                                      | HTTP/empty/captcha/login/anti-bot 分类                  |
-| 页面快照/分段/导航  | `packages/tools-webfetch/test/page-snapshot.test.ts`、`segment-index.test.ts`            | 共享快照、表格/脚注/附录/分页/导航可恢复                |
-| 工具结果预算        | `packages/core/test/tool-results.test.ts`                                                | 字节、Token、截断、artifact 和 dedupe                   |
-| 跨调用去重          | `packages/core/test/agent-control.test.ts`                                               | 同 Run 不重复 query/URL，精确/近似重复可区分            |
-| 预算档位/时间预算   | `packages/core/test/agent-control.test.ts`、`tools.test.ts`                              | balanced/high-recall 配置生效，时间与次数均有上限       |
-| 上下文投影          | `packages/core/test/context-projector.test.ts`                                           | Provider 上下文有界、导航/artifact 可恢复、Session 不变 |
-| 来源排序/独立性     | `packages/tools-websearch/test/multi.test.ts`                                            | 去重、相关性、独立性、重复惩罚，无硬编码权威域名        |
-| 多阶段检索          | `packages/core/test/agent-control.test.ts`                                               | 最多一次显式后续轮次，预算耗尽不无限循环                |
-| 只读并行            | `packages/core/test/tools.test.ts`                                                       | 有界并发、串行隔离、确定性合并                          |
-| 提前收束            | `packages/core/test/agent-control.test.ts`                                               | 一次无工具最终请求，partial 和证据省略语义明确          |
-| Runner 输出         | `apps/runner/test/*.test.ts`                                                             | 标记/JSON/trace 合法，`output_error` 可归因             |
-| 全量回归            | `npm run check`                                                                          | 格式、类型、测试、构建全部通过                          |
+| 能力                | 主要测试                                                                                                                                    | 验收证据                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
+| usage 未知/零值     | `packages/core/test/observability-contract.test.ts`                                                                                         | trace 中按 Run/attempt 列出状态                           |
+| trace 版本/权威来源 | `packages/core/test/observability-contract.test.ts`、`packages/run-store/test/*.test.ts`                                                    | schemaVersion、派生来源和旧记录兼容                       |
+| 关联标识            | `packages/core/test/agent-loop.test.ts`、`packages/task-engine/test/scheduler.test.ts`                                                      | Task→Run→Step→attempt→Tool→Source 可追溯                  |
+| Provider 重试/delta | `packages/core/test/agent-retry.test.ts`、`packages/core/test/agent-streaming.test.ts`                                                      | attemptId 贯穿 started/delta/usage/failed/completed       |
+| 上下文组成/分段时间 | `packages/core/test/observability-contract.test.ts`、`packages/tools-webfetch/test/*`                                                       | 提示、消息、schema、结果、投影和网络/解析耗时均有记录     |
+| max steps           | `packages/core/test/agent-loop.test.ts`                                                                                                     | 事件与 Run 终态一致                                       |
+| 脱敏                | Core、RunStore、Runner 测试                                                                                                                 | 持久文件、trace、artifact 索引和 stdout 无 secret         |
+| 搜索/抓取召回       | `packages/tools-websearch/test/*.test.ts`、`packages/tools-webfetch/test/*.test.ts`                                                         | timeout、fallback、空结果、发现数、保留数和丢弃原因       |
+| 页面诊断            | `packages/tools-webfetch/test/page-quality.test.ts`                                                                                         | HTTP/empty/captcha/login/anti-bot 分类                    |
+| 页面快照/分段/导航  | `packages/tools-webfetch/test/page-snapshot.test.ts`、`segment-index.test.ts`                                                               | 共享快照、表格/脚注/附录/分页/导航可恢复                  |
+| 工具结果预算        | `packages/core/test/tool-results.test.ts`                                                                                                   | 字节、Token、截断、artifact 和 dedupe                     |
+| 跨调用去重          | `packages/core/test/agent-control.test.ts`                                                                                                  | 同 Run 不重复 query/URL，精确/近似重复可区分              |
+| 预算档位/时间预算   | `packages/core/test/agent-control.test.ts`、`tools.test.ts`                                                                                 | balanced/high-recall 配置生效，时间与次数均有上限         |
+| 上下文投影          | `packages/core/test/context-projector.test.ts`                                                                                              | Provider 上下文有界、导航/artifact 可恢复、Session 不变   |
+| 来源排序/独立性     | `packages/tools-websearch/test/multi.test.ts`                                                                                               | 去重、相关性、独立性、重复惩罚，无硬编码权威域名          |
+| 多阶段检索          | `packages/core/test/agent-control.test.ts`                                                                                                  | 最多一次显式后续轮次，预算耗尽不无限循环                  |
+| 只读并行            | `packages/core/test/tools.test.ts`                                                                                                          | 有界并发、串行隔离、确定性合并                            |
+| 提前收束            | `packages/core/test/agent-control.test.ts`                                                                                                  | 一次无工具最终请求，partial 和证据省略语义明确            |
+| 大页面部分恢复      | `packages/tools-webfetch/test/large-page.test.ts`、`tools.test.ts`                                                                          | 软/硬预算、partial 快照、artifact 和章节恢复              |
+| 结构化内容类型      | `packages/tools-webfetch/test/structured-content.test.ts`、`client.test.ts`                                                                 | JSON/文本/XML/CSV 有界读取，不支持类型结构化提示          |
+| 确定性失败策略      | `packages/tools-webfetch/test/client.test.ts`、`tools.test.ts`                                                                              | deterministic/transient 区分，不重复 `response-too-large` |
+| 默认载荷预算        | `packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts`                                             | segment/navigation/snippet/总结果预算与截断标记           |
+| 工具错误语义        | `packages/tools-webfetch/test/tools.test.ts`                                                                                                | `extract_content` 无匹配结构化失败，不静默成功            |
+| 来源身份统一        | `packages/core/test/source-identity.test.ts`、`packages/run-store/test/store.test.ts`                                                       | sourceId/canonical/final/hash/domain 合并与旧记录兼容     |
+| 混合只读并行        | `packages/core/test/agent-control.test.ts`、`packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts` | websearch+fetch_page 有界并发、同 host 串行、顺序稳定     |
+| Runner 输出         | `apps/runner/test/*.test.ts`                                                                                                                | 标记/JSON/trace 合法，`output_error` 可归因               |
+| 全量回归            | `npm run check`                                                                                                                             | 格式、类型、测试、构建全部通过                            |
 
 ## Execution Notes
 
@@ -844,3 +1057,9 @@ Expected: PASS。
 - H2 可以为最终综合准备更好的证据和召回，但不得实现 claim ledger、来源冲突判定、引用验证、跨 Run 研究记忆或最终答案可信度认证；这些只属于独立 Research 方案。
 - H2 的性能收益必须先由 H1 trace 证明来源，再进入实现；不能只看总 Token 猜测。
 - 每完成一个 Task，先运行目标测试和类型检查，再请求用户批准 Git 操作；不要自行提交。
+- Task 13/14 并行开发按文件所有权切分：Task 13 只改 `packages/tools-webfetch/**`；Task 14 只改 `packages/core/src/tools/types.ts`、`packages/core/src/tools/source-identity.ts`、`packages/core/src/agent/agent.ts`、`packages/run-store/**`、`packages/tools-websearch/**` 及其测试。双方不得修改对方文件。
+- Task 14 Step 0 先落 `ToolResultSource` 扩展字段和 RunStore 校验契约并通知 Task 13；Task 13 只读消费，不修改 Core/RunStore。
+- 并行期间各自运行本包测试和 typecheck，不在两个会话同时运行 `npm run check`（避免并发写 `dist`/格式化共享文件）；两者完成后由单一收口会话运行全量检查。
+- 大页面/部分内容只保存有界投影与 artifact 引用，不把原始 HTML 或完整大 JSON 放入 Session/Provider；失败或截断必须保留可恢复路径和明确终止原因。
+- 成功 URL 去重与确定性失败记忆分离：Task 9 的 `claimFetch` 在 Run 内阻止同 URL 重复请求；Task 13 不得通过静默绕过去重制造无限重试，也不得把确定性失败伪装成可重试网络错误。
+- 权威来源只能通过应用注入配置参与排序；来源冲突判定、引用验证、claim ledger 仍属于独立 Research 方案，不并入 H2 Task 13/14。

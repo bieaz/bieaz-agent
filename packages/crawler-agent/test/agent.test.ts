@@ -491,3 +491,41 @@ describe('CrawlerAgent operational controls', () => {
     expect(report.status).toBe('partial')
   })
 })
+
+describe('CrawlerAgent redirect budget', () => {
+  it('stops when cumulative redirect hops exceed the policy budget', async () => {
+    const fetchImpl = vi.fn(async (input: URL) => {
+      switch (input.pathname) {
+        case '/start':
+          return new Response(null, {
+            status: 302,
+            headers: { location: '/a' },
+          })
+        case '/a':
+          return pageResponse('<a href="/b">B</a>')
+        case '/b':
+          return new Response(null, {
+            status: 302,
+            headers: { location: '/c' },
+          })
+        default:
+          return pageResponse('<p>final</p>')
+      }
+    })
+    const client = new WebFetchClient({ resolveHostname: publicDns, fetchImpl })
+    const agent = createCrawlerAgent({ client })
+
+    const report = await agent.run({
+      goal: 'redirect budget',
+      seedUrls: ['https://example.com/start'],
+      policy: { maxDepth: 1, maxPages: 10, minIntervalMs: 0, maxRetries: 0, maxRedirects: 1 },
+    })
+
+    expect(report.stopReason).toBe('max-redirects')
+    expect(report.status).toBe('partial')
+    expect(report.redirectsFollowed).toBe(1)
+    expect(report.pagesAttempted).toBe(2)
+    expect(report.pagesSucceeded).toBe(1)
+    expect(report.pages[1]?.error).toContain('too many redirects: 0')
+  })
+})

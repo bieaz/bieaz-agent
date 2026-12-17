@@ -578,7 +578,8 @@ function isToolErrorCode(value: unknown): boolean {
     value === 'invalid-input' ||
     value === 'not-found' ||
     value === 'execution-error' ||
-    value === 'artifact-error'
+    value === 'artifact-error' ||
+    value === 'budget-exhausted'
   )
 }
 
@@ -590,7 +591,8 @@ function isToolTerminationReason(value: unknown): boolean {
     value === 'cancelled' ||
     value === 'truncated' ||
     value === 'size-limit' ||
-    value === 'time-limit'
+    value === 'time-limit' ||
+    value === 'budget-exhausted'
   )
 }
 
@@ -670,6 +672,7 @@ function isRunRecord(value: unknown): value is RunRecord {
     typeof value.steps === 'number' &&
     Number.isInteger(value.steps) &&
     value.steps >= 0 &&
+    (value.completionReason === undefined || isRunCompletionReason(value.completionReason)) &&
     (value.toolCalls === undefined ||
       (Array.isArray(value.toolCalls) && value.toolCalls.every(isRecordedToolCall))) &&
     (value.events === undefined ||
@@ -711,6 +714,16 @@ function isRunRecord(value: unknown): value is RunRecord {
 
 function isRunCancelReason(value: unknown): boolean {
   return value === 'user' || value === 'timeout' || value === 'shutdown' || value === 'unknown'
+}
+
+function isRunCompletionReason(value: unknown): boolean {
+  return (
+    value === 'completed' ||
+    value === 'budget-exhausted' ||
+    value === 'max-steps-reached' ||
+    value === 'cancelled' ||
+    value === 'failed'
+  )
 }
 
 function hasValidProviderFailureMetadata(value: Record<string, unknown>): boolean {

@@ -10,6 +10,7 @@ export function createCrawlReport(
     | 'linksSkippedDuplicate'
     | 'linksSkippedOutOfScope'
     | 'linksSkippedMaxDepth'
+    | 'redirectsFollowed'
   >,
   stopReason: CrawlStopReason,
   durationMs: number,
@@ -42,6 +43,7 @@ export function createInvalidTaskReport(goal: string, durationMs: number): Crawl
     linksSkippedDuplicate: 0,
     linksSkippedOutOfScope: 0,
     linksSkippedMaxDepth: 0,
+    redirectsFollowed: 0,
     durationMs,
     pages: [],
   }
@@ -53,6 +55,8 @@ function resolveStatus(
   stopReason: CrawlStopReason,
 ): CrawlReport['status'] {
   if (pagesSucceeded === 0) return 'failed'
-  if (pagesFailed > 0 || stopReason === 'max-duration') return 'partial'
+  if (pagesFailed > 0 || stopReason === 'max-duration' || stopReason === 'max-redirects') {
+    return 'partial'
+  }
   return 'completed'
 }

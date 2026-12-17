@@ -3,6 +3,9 @@ import type {
   ArtifactWriteResult,
   ContextComposition,
   RecallObservation,
+  RunBudgetLimits,
+  RunBudgetProfileName,
+  RunCompletionReason,
   RunEventRecord,
   Session,
   TimingBreakdown,
@@ -60,18 +63,27 @@ export interface RunTraceToolCall {
   readonly attemptId: string
   readonly callId: string
   readonly name: string
-  readonly status: 'started' | 'completed' | 'failed' | 'cancelled'
+  readonly status: 'started' | 'completed' | 'failed' | 'cancelled' | 'skipped'
   readonly durationMs?: number
   readonly rawResultBytes?: number
   readonly providerContextBytes?: number
   readonly estimatedTokens?: number
   readonly truncated?: boolean
   readonly terminationReason?: string
+  readonly skipReason?: string
   readonly artifactRefs: readonly string[]
   readonly contentDigest?: string
   readonly contentSummary?: string
+  readonly duplicate?: 'exact' | 'near'
+  readonly duplicateOf?: string
+  readonly duplicateSimilarity?: number
   readonly sourceIds: readonly string[]
   readonly diagnostics?: unknown
+}
+
+export interface RunTraceBudget {
+  readonly profile: RunBudgetProfileName
+  readonly limits: RunBudgetLimits
 }
 
 export interface RunTraceSource {
@@ -99,6 +111,8 @@ export interface RunTrace {
   readonly runId: string
   readonly sessionId: string
   readonly status: AgentRunResult['status']
+  readonly completionReason?: RunCompletionReason
+  readonly budget?: RunTraceBudget
   readonly startedAt: string
   readonly completedAt: string
   readonly events: readonly RunEventRecord[]

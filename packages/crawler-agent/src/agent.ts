@@ -21,6 +21,8 @@ interface ProcessedPage {
   readonly result?: CrawlPageResult
   readonly links: readonly FetchedLink[]
   readonly budgetExhausted: boolean
+  readonly redirects: number
+  readonly redirectBudgetExhausted: boolean
 }
 
 interface ReportCounters {
@@ -29,6 +31,7 @@ interface ReportCounters {
   linksSkippedDuplicate: number
   linksSkippedOutOfScope: number
   linksSkippedMaxDepth: number
+  redirectsFollowed: number
 }
 
 class CrawlDeadlineError extends Error {}
@@ -86,6 +89,7 @@ async function runCrawl(options: CrawlerAgentOptions, task: CrawlTask): Promise<
     return createInvalidTaskReport(goal, Date.now() - startedAt)
   }
 
+  const maxRedirects = policy.maxRedirects ?? 5
   const deadline = startedAt + policy.maxDurationMs
   const scheduler = new RequestScheduler(policy.minIntervalMs)
   const queue = new CrawlQueue()
@@ -97,6 +101,7 @@ async function runCrawl(options: CrawlerAgentOptions, task: CrawlTask): Promise<
     linksSkippedDuplicate: 0,
     linksSkippedOutOfScope: 0,
     linksSkippedMaxDepth: 0,
+    redirectsFollowed: 0,
   }
 
   for (const seedUrl of seedUrls) {
@@ -114,6 +119,7 @@ async function runCrawl(options: CrawlerAgentOptions, task: CrawlTask): Promise<
 
     const item = queue.dequeue()
     if (!item) break
+    const remainingRedirects = Math.max(0, maxRedirects - counters.redirectsFollowed)
     const processed = await crawlPage(
       options.client,
       item.url,
@@ -122,8 +128,18 @@ async function runCrawl(options: CrawlerAgentOptions, task: CrawlTask): Promise<
       seedUrls,
       scheduler,
       deadline,
+      remainingRedirects,
     )
     if (processed.result !== undefined) pages.push(processed.result)
+    if (processed.redirectBudgetExhausted) {
+      counters.redirectsFollowed = Math.min(
+        maxRedirects,
+        counters.redirectsFollowed + processed.redirects,
+      )
+      stopReason = 'max-redirects'
+      break
+    }
+    counters.redirectsFollowed += processed.redirects
     if (processed.budgetExhausted) {
       stopReason = 'max-duration'
       break
@@ -148,6 +164,7 @@ async function crawlPage(
   seedUrls: readonly string[],
   scheduler: RequestScheduler,
   deadline: number,
+  remainingRedirects: number,
 ): Promise<ProcessedPage> {
   let attempts = 0
   let notBefore = 0
@@ -159,7 +176,14 @@ async function crawlPage(
       await scheduler.waitForSlot(requestedUrl, notBefore, deadline)
     } catch (error) {
       if (!(error instanceof CrawlDeadlineError)) throw error
-      if (attempts === 0) return { links: [], budgetExhausted: true }
+      if (attempts === 0) {
+        return {
+          links: [],
+          budgetExhausted: true,
+          redirects: 0,
+          redirectBudgetExhausted: false,
+        }
+      }
       return {
         result: {
           requestedUrl,
@@ -172,6 +196,8 @@ async function crawlPage(
         },
         links: [],
         budgetExhausted: true,
+        redirects: 0,
+        redirectBudgetExhausted: false,
       }
     }
 
@@ -181,11 +207,31 @@ async function crawlPage(
       const fetched = await client.fetchPage({
         url: requestedUrl,
         timeoutMs: Math.min(policy.requestTimeoutMs, remainingBudget),
+        maxRedirects: remainingRedirects,
         requestGuard: (url) => assertUrlInScope(url, policy, seedUrls),
       })
       lastStatus = fetched.status
       const finalUrl = normalizeCrawlUrl(fetched.finalUrl)
       assertUrlInScope(new URL(finalUrl), policy, seedUrls)
+      const redirects = fetched.redirects.length
+      if (redirects > remainingRedirects) {
+        return {
+          result: {
+            requestedUrl,
+            finalUrl,
+            depth,
+            status: 'failed',
+            httpStatus: fetched.status,
+            discoveredLinks: 0,
+            attempts,
+            error: `redirect budget exhausted: ${redirects} > ${remainingRedirects}`,
+          },
+          links: [],
+          budgetExhausted: false,
+          redirects,
+          redirectBudgetExhausted: true,
+        }
+      }
 
       if (fetched.status >= 200 && fetched.status < 300) {
         const links = parseLinks({ html: fetched.body, baseUrl: finalUrl, dedupe: false })
@@ -207,6 +253,8 @@ async function crawlPage(
           },
           links,
           budgetExhausted: false,
+          redirects,
+          redirectBudgetExhausted: false,
         }
       }
 
@@ -229,6 +277,8 @@ async function crawlPage(
         },
         links: [],
         budgetExhausted: false,
+        redirects,
+        redirectBudgetExhausted: false,
       }
     } catch (error) {
       lastError = describeError(error)
@@ -236,6 +286,7 @@ async function crawlPage(
         notBefore = Date.now() + RETRY_DELAY_MS
         continue
       }
+      const redirectBudgetExhausted = isWebFetchError(error) && error.code === 'too-many-redirects'
       return {
         result: {
           requestedUrl,
@@ -248,6 +299,8 @@ async function crawlPage(
         },
         links: [],
         budgetExhausted: false,
+        redirects: redirectBudgetExhausted ? remainingRedirects : 0,
+        redirectBudgetExhausted,
       }
     }
   }

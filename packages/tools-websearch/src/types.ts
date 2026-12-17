@@ -1,4 +1,5 @@
 import type { RecallObservation } from '@crawler-agent/core/index.js'
+import type { SearchSourceQualityInput } from './source-ranking.js'
 
 export interface WebSearchInput {
   readonly query: string
@@ -13,9 +14,24 @@ export interface WebSearchResultItem {
   readonly score?: number
   readonly rank?: number
   readonly sourceId?: string
+  readonly finalUrl?: string
+  readonly canonicalUrl?: string
+  readonly redirectChain?: readonly string[]
+  readonly contentDigest?: string
+  readonly domain?: string
+  readonly quality?: SearchSourceQualityInput
+  readonly sourceIndependence?: number
+  readonly sourceIndependenceGroup?: string
+  readonly rankingScore?: number
+  readonly rankingReasons?: readonly string[]
 }
 
-export type WebSearchBackendStatus = 'succeeded' | 'empty' | 'timeout' | 'failed'
+export type WebSearchBackendStatus = 'succeeded' | 'empty' | 'timeout' | 'failed' | 'skipped'
+
+export interface WebSearchBackendHealthOptions {
+  readonly maxFanout?: number
+  readonly slowThresholdMs?: number
+}
 
 export interface WebSearchBackendDiagnostic {
   readonly backendAttemptId: string
@@ -26,6 +42,7 @@ export interface WebSearchBackendDiagnostic {
   readonly sourceIds: readonly string[]
   readonly errorCode?: string
   readonly fallbackReason?: string
+  readonly health?: 'healthy' | 'degraded' | 'unknown'
 }
 
 export type WebSearchFallbackReason = 'partial-results' | 'empty-results' | 'all-backends-failed'

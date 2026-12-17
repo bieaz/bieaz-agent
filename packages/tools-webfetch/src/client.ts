@@ -22,6 +22,7 @@ export interface WebFetchInput {
   readonly url: string
   readonly maxBytes?: number
   readonly timeoutMs?: number
+  readonly maxRedirects?: number
   readonly requestGuard?: WebFetchRequestGuard
 }
 
@@ -53,6 +54,10 @@ export class WebFetchClient {
   async fetchPage(input: WebFetchInput): Promise<FetchedPage> {
     const maxBytes = input.maxBytes ?? this.maxBytes
     const timeoutMs = input.timeoutMs ?? this.timeoutMs
+    const maxRedirects =
+      input.maxRedirects === undefined || !Number.isFinite(input.maxRedirects)
+        ? this.maxRedirects
+        : Math.max(0, Math.min(this.maxRedirects, Math.floor(input.maxRedirects)))
     const visited: string[] = []
     const durations = emptyTimingDurations()
     let latestStatusCode: number | undefined
@@ -68,8 +73,8 @@ export class WebFetchClient {
       current = normalizeUrl(input.url)
       for (let redirectCount = 0; ; redirectCount++) {
         throwIfTimedOut(controller.signal, timeoutMs)
-        if (redirectCount > this.maxRedirects) {
-          throw new WebFetchError('too-many-redirects', `too many redirects: ${this.maxRedirects}`)
+        if (redirectCount > maxRedirects) {
+          throw new WebFetchError('too-many-redirects', `too many redirects: ${maxRedirects}`)
         }
         let url: URL
         try {

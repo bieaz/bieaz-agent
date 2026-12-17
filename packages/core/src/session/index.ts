@@ -9,8 +9,11 @@ export type {
 export type {
   RecordedToolCall,
   RunCancelReason,
+  RunCompletionReason,
+  RunEvidenceSummary,
   RunEventRecord,
   RunMetrics,
+  RunOmittedEvidence,
   RunRecord,
   RunUsage,
   Session,

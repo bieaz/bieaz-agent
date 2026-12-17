@@ -1,13 +1,479 @@
+import { createHash } from 'node:crypto'
 import type {
   ProcessToolResultOptions,
+  ResolvedRunBudget,
+  RunBudgetLimits,
+  RunBudgetOverride,
+  RunBudgetProfileInput,
+  RunBudgetProfileName,
+  RunBudgetResource,
+  ToolBudgetExhausted,
   ToolCall,
   ToolExecutionContext,
   ToolExecutionOptions,
   ToolPropertySchema,
   ToolResult,
+  ToolRunClaim,
+  ToolRunState,
+  ToolRunUsage,
 } from './types.js'
 import type { ToolRegistry } from './registry.js'
 import { processToolResult } from './results.js'
+
+const DEFAULT_RUN_BUDGET_PROFILE: RunBudgetProfileName = 'balanced'
+const MAX_SEEN_QUERIES = 512
+const MAX_SEEN_URLS = 512
+const NEAR_QUERY_THRESHOLD = 0.8
+const TRACKING_QUERY_PARAMS = new Set([
+  'dclid',
+  'fbclid',
+  'gclid',
+  'igshid',
+  'mc_cid',
+  'mc_eid',
+  'mkt_tok',
+  'msclkid',
+  'yclid',
+  '_ga',
+  '_gl',
+])
+
+export const BALANCED_RUN_BUDGET: RunBudgetLimits = Object.freeze({
+  maxSearches: 8,
+  maxFetches: 8,
+  maxRedirects: 12,
+  maxContextBytes: 32_768,
+  maxContextTokens: 8_192,
+  maxRetrievalRounds: 2,
+  maxWallTimeMs: 60_000,
+  maxParallelReadOnlyCalls: 2,
+})
+
+export const HIGH_RECALL_RUN_BUDGET: RunBudgetLimits = Object.freeze({
+  maxSearches: 16,
+  maxFetches: 16,
+  maxRedirects: 24,
+  maxContextBytes: 65_536,
+  maxContextTokens: 16_384,
+  maxRetrievalRounds: 3,
+  maxWallTimeMs: 120_000,
+  maxParallelReadOnlyCalls: 3,
+})
+
+export function resolveRunBudget(
+  profileInput?: RunBudgetProfileInput,
+  override?: RunBudgetOverride,
+  budget?: RunBudgetOverride,
+): ResolvedRunBudget {
+  const requestedProfile =
+    typeof profileInput === 'string'
+      ? profileInput
+      : (profileInput?.name ?? profileInput?.profile ?? DEFAULT_RUN_BUDGET_PROFILE)
+  const profile: RunBudgetProfileName =
+    requestedProfile === 'high-recall' ? 'high-recall' : DEFAULT_RUN_BUDGET_PROFILE
+  const base = profile === 'high-recall' ? HIGH_RECALL_RUN_BUDGET : BALANCED_RUN_BUDGET
+  const profileOverrides =
+    typeof profileInput === 'object' && profileInput !== null ? budgetOverrides(profileInput) : {}
+  const limits = normalizeRunBudgetLimits({
+    ...base,
+    ...profileOverrides,
+    ...budgetOverrides(override),
+    ...budgetOverrides(budget),
+  })
+  return { profile, limits }
+}
+
+export function normalizeToolSearchQuery(query: string): string {
+  return query.trim().replace(/\s+/gu, ' ').toLowerCase()
+}
+
+export function canonicalizeToolUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  try {
+    const url = new URL(trimmed)
+    url.hash = ''
+    url.hostname = url.hostname.toLowerCase()
+    if (
+      (url.protocol === 'http:' && url.port === '80') ||
+      (url.protocol === 'https:' && url.port === '443')
+    ) {
+      url.port = ''
+    }
+    for (const key of [...url.searchParams.keys()]) {
+      const normalizedKey = key.toLowerCase()
+      if (normalizedKey.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(normalizedKey)) {
+        url.searchParams.delete(key)
+      }
+    }
+    return url.toString()
+  } catch {
+    const hashIndex = trimmed.indexOf('#')
+    return hashIndex >= 0 ? trimmed.slice(0, hashIndex) : trimmed
+  }
+}
+
+export function createToolRunState(
+  resolved: ResolvedRunBudget = resolveRunBudget(),
+  options: { readonly now?: () => number } = {},
+): ToolRunState {
+  const now = options.now ?? (() => performance.now())
+  const startedAt = now()
+  const seenQueries: Array<{
+    readonly normalized: string
+    readonly digest: string
+    readonly features: ReadonlySet<string>
+  }> = []
+  const seenUrls = new Map<string, string>()
+  let searches = 0
+  let fetches = 0
+  let redirects = 0
+  let contextBytes = 0
+  let contextTokens = 0
+  let retrievalRounds = 0
+
+  const elapsedMs = (): number => Math.max(0, now() - startedAt)
+  const limits = resolved.limits
+
+  const snapshot = (): ToolRunUsage => ({
+    searches,
+    fetches,
+    redirects,
+    contextBytes,
+    contextTokens,
+    retrievalRounds,
+    elapsedMs: elapsedMs(),
+  })
+
+  const exhausted = (resource: RunBudgetResource, used: number): ToolBudgetExhausted => ({
+    status: 'budget-exhausted',
+    resource,
+    limit: limits[resource],
+    used,
+  })
+
+  const check = (resource: RunBudgetResource): ToolRunClaim => {
+    const used =
+      resource === 'maxSearches'
+        ? searches
+        : resource === 'maxFetches'
+          ? fetches
+          : resource === 'maxRedirects'
+            ? redirects
+            : resource === 'maxContextBytes'
+              ? contextBytes
+              : resource === 'maxContextTokens'
+                ? contextTokens
+                : resource === 'maxRetrievalRounds'
+                  ? retrievalRounds
+                  : elapsedMs()
+    if (used >= limits[resource]) {
+      return exhausted(resource, Math.min(used, limits[resource]))
+    }
+    return { status: 'allowed' }
+  }
+
+  return {
+    budget: resolved,
+    get usage() {
+      return snapshot()
+    },
+    claimSearch(query) {
+      const normalized = normalizeToolSearchQuery(query)
+      const digest = budgetDigest('query', normalized)
+      for (const seen of seenQueries) {
+        if (seen.normalized === normalized) {
+          return {
+            status: 'duplicate',
+            kind: 'exact',
+            duplicateOf: seen.digest,
+            similarity: 1,
+          }
+        }
+      }
+      const features = queryFeatures(normalized)
+      let best: { digest: string; similarity: number } | undefined
+      for (const seen of seenQueries) {
+        const similarity = jaccard(features, seen.features)
+        if (
+          similarity >= NEAR_QUERY_THRESHOLD &&
+          (best === undefined || similarity > best.similarity)
+        ) {
+          best = { digest: seen.digest, similarity: Math.min(0.999999, similarity) }
+        }
+      }
+      if (best !== undefined) {
+        return {
+          status: 'duplicate',
+          kind: 'near',
+          duplicateOf: best.digest,
+          similarity: best.similarity,
+        }
+      }
+      for (const resource of [
+        'maxWallTimeMs',
+        'maxSearches',
+        'maxContextBytes',
+        'maxContextTokens',
+      ] as const) {
+        const denied = check(resource)
+        if (denied.status === 'budget-exhausted') {
+          return denied
+        }
+      }
+      searches++
+      rememberBounded(seenQueries, { normalized, digest, features }, MAX_SEEN_QUERIES)
+      return { status: 'allowed' }
+    },
+    claimFetch(url) {
+      const canonical = canonicalizeToolUrl(url)
+      const existing = seenUrls.get(canonical)
+      if (existing !== undefined) {
+        return {
+          status: 'duplicate',
+          kind: 'exact',
+          duplicateOf: existing,
+          similarity: 1,
+        }
+      }
+      for (const resource of [
+        'maxWallTimeMs',
+        'maxFetches',
+        'maxRedirects',
+        'maxContextBytes',
+        'maxContextTokens',
+      ] as const) {
+        const denied = check(resource)
+        if (denied.status === 'budget-exhausted') {
+          return denied
+        }
+      }
+      fetches++
+      const digest = budgetDigest('url', canonical)
+      seenUrls.set(canonical, digest)
+      if (seenUrls.size > MAX_SEEN_URLS) {
+        const oldest = seenUrls.keys().next()
+        if (!oldest.done) {
+          seenUrls.delete(oldest.value)
+        }
+      }
+      return { status: 'allowed' }
+    },
+    recordRedirects(count) {
+      const safeCount = normalizeNonNegativeInteger(count)
+      if (safeCount === 0) {
+        return { status: 'allowed' }
+      }
+      if (redirects + safeCount > limits.maxRedirects) {
+        redirects = limits.maxRedirects
+        return exhausted('maxRedirects', redirects)
+      }
+      redirects += safeCount
+      return { status: 'allowed' }
+    },
+    checkBudget(resource) {
+      return check(resource)
+    },
+    consumeContext(bytes, tokens) {
+      const safeBytes = normalizeNonNegativeInteger(bytes)
+      const safeTokens = normalizeNonNegativeInteger(tokens)
+      if (contextBytes + safeBytes > limits.maxContextBytes) {
+        contextBytes = limits.maxContextBytes
+        contextTokens = Math.min(limits.maxContextTokens, contextTokens + safeTokens)
+        return exhausted('maxContextBytes', contextBytes)
+      }
+      if (contextTokens + safeTokens > limits.maxContextTokens) {
+        contextBytes = Math.min(limits.maxContextBytes, contextBytes + safeBytes)
+        contextTokens = limits.maxContextTokens
+        return exhausted('maxContextTokens', contextTokens)
+      }
+      contextBytes += safeBytes
+      contextTokens += safeTokens
+      return { status: 'allowed' }
+    },
+    remainingRedirects() {
+      return Math.max(0, limits.maxRedirects - redirects)
+    },
+    remainingContext() {
+      return {
+        bytes: Math.max(0, limits.maxContextBytes - contextBytes),
+        tokens: Math.max(0, limits.maxContextTokens - contextTokens),
+      }
+    },
+    remainingWallTimeMs() {
+      return Math.max(0, limits.maxWallTimeMs - elapsedMs())
+    },
+    recordRetrievalRound() {
+      if (retrievalRounds >= limits.maxRetrievalRounds) {
+        return exhausted('maxRetrievalRounds', retrievalRounds)
+      }
+      retrievalRounds++
+      return { status: 'allowed' }
+    },
+    snapshot,
+    dispose() {
+      seenQueries.length = 0
+      seenUrls.clear()
+    },
+  }
+}
+
+export function createDuplicateToolResult(
+  claim: Extract<ToolRunClaim, { readonly status: 'duplicate' }>,
+): ToolResult {
+  const content = JSON.stringify({
+    skipped: true,
+    reason: claim.kind === 'exact' ? 'duplicate' : 'near-duplicate',
+    duplicateOf: claim.duplicateOf,
+    similarity: claim.similarity,
+  })
+  const bytes = Buffer.byteLength(content, 'utf8')
+  return {
+    content,
+    rawResultBytes: bytes,
+    providerContextBytes: bytes,
+    estimatedTokens: Math.ceil(bytes / 4),
+    truncated: false,
+    terminationReason: 'completed',
+    artifactRefs: [],
+    duplicate: claim.kind,
+    duplicateOf: claim.duplicateOf,
+    duplicateSimilarity: claim.similarity,
+  }
+}
+
+export function createBudgetExhaustedToolResult(
+  budget: ToolBudgetExhausted,
+  options: { readonly truncated?: boolean } = {},
+): ToolResult {
+  const content = JSON.stringify({
+    skipped: true,
+    reason: 'budget-exhausted',
+    resource: budget.resource,
+    limit: budget.limit,
+    used: budget.used,
+  })
+  const bytes = Buffer.byteLength(content, 'utf8')
+  return {
+    content,
+    isError: true,
+    errorCode: 'budget-exhausted',
+    rawResultBytes: bytes,
+    providerContextBytes: bytes,
+    estimatedTokens: Math.ceil(bytes / 4),
+    truncated: options.truncated === true,
+    terminationReason: 'budget-exhausted',
+    artifactRefs: [],
+    diagnostics: {
+      budgetExhausted: {
+        resource: budget.resource,
+        limit: budget.limit,
+        used: budget.used,
+      },
+    },
+  }
+}
+
+function budgetOverrides(input: RunBudgetOverride | undefined): RunBudgetOverride {
+  if (input === undefined) {
+    return {}
+  }
+  const finite = (value: number | undefined): number | undefined =>
+    value !== undefined && Number.isFinite(value) ? value : undefined
+  return {
+    ...(finite(input.maxSearches) === undefined ? {} : { maxSearches: input.maxSearches }),
+    ...(finite(input.maxFetches) === undefined ? {} : { maxFetches: input.maxFetches }),
+    ...(finite(input.maxRedirects) === undefined ? {} : { maxRedirects: input.maxRedirects }),
+    ...(finite(input.maxContextBytes) === undefined
+      ? {}
+      : { maxContextBytes: input.maxContextBytes }),
+    ...(finite(input.maxContextTokens) === undefined
+      ? {}
+      : { maxContextTokens: input.maxContextTokens }),
+    ...(finite(input.maxRetrievalRounds) === undefined
+      ? {}
+      : { maxRetrievalRounds: input.maxRetrievalRounds }),
+    ...(finite(input.maxWallTimeMs) === undefined ? {} : { maxWallTimeMs: input.maxWallTimeMs }),
+    ...(finite(input.maxParallelReadOnlyCalls) === undefined
+      ? {}
+      : { maxParallelReadOnlyCalls: input.maxParallelReadOnlyCalls }),
+  }
+}
+
+function normalizeRunBudgetLimits(input: RunBudgetLimits): RunBudgetLimits {
+  return {
+    maxSearches: normalizeBudgetNumber(input.maxSearches, 0, 0),
+    maxFetches: normalizeBudgetNumber(input.maxFetches, 0, 0),
+    maxRedirects: normalizeBudgetNumber(input.maxRedirects, 0, 0),
+    maxContextBytes: normalizeBudgetNumber(input.maxContextBytes, 0, 0),
+    maxContextTokens: normalizeBudgetNumber(input.maxContextTokens, 0, 0),
+    maxRetrievalRounds: normalizeBudgetNumber(input.maxRetrievalRounds, 0, 0),
+    maxWallTimeMs: normalizeBudgetNumber(input.maxWallTimeMs, 0, 0),
+    maxParallelReadOnlyCalls: normalizeBudgetNumber(input.maxParallelReadOnlyCalls, 1, 1),
+  }
+}
+
+function normalizeBudgetNumber(value: number, fallback: number, minimum: number): number {
+  if (!Number.isFinite(value)) {
+    return fallback
+  }
+  return Math.max(minimum, Math.floor(value))
+}
+
+function normalizeNonNegativeInteger(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0
+  }
+  return Math.max(0, Math.floor(value))
+}
+
+function budgetDigest(prefix: string, value: string): string {
+  const digest = createHash('sha256').update(`${prefix}\n${value}`, 'utf8').digest('hex')
+  return `sha256:${digest}`
+}
+
+function queryFeatures(normalized: string): ReadonlySet<string> {
+  const tokens = normalized.match(/[\p{L}\p{N}_]+/gu) ?? []
+  if (tokens.length >= 2) {
+    return new Set(tokens)
+  }
+  const characters = Array.from(normalized.replace(/\s+/gu, ''))
+  if (characters.length <= 2) {
+    return new Set(characters)
+  }
+  const features = new Set<string>()
+  for (let index = 0; index + 1 < characters.length; index++) {
+    const first = characters[index]
+    const second = characters[index + 1]
+    if (first !== undefined && second !== undefined) {
+      features.add(`${first}${second}`)
+    }
+  }
+  return features
+}
+
+function jaccard(left: ReadonlySet<string>, right: ReadonlySet<string>): number {
+  if (left.size === 0 && right.size === 0) {
+    return 1
+  }
+  if (left.size === 0 || right.size === 0) {
+    return 0
+  }
+  let intersection = 0
+  for (const feature of left) {
+    if (right.has(feature)) {
+      intersection++
+    }
+  }
+  const union = left.size + right.size - intersection
+  return union === 0 ? 1 : intersection / union
+}
+
+function rememberBounded<T>(values: T[], next: T, maxEntries: number): void {
+  values.push(next)
+  if (values.length > maxEntries) {
+    values.shift()
+  }
+}
 
 export interface ToolExecution {
   readonly call: ToolCall
@@ -27,7 +493,13 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
   return {
     async execute(call, options = {}) {
       const started = performance.now()
-      const effectiveTimeoutMs = Math.max(0, options.timeoutMs ?? timeoutMs)
+      const requestedTimeoutMs = Math.max(0, options.timeoutMs ?? timeoutMs)
+      const runRemainingMs = options.runState?.remainingWallTimeMs()
+      const runWallBudgetBinds =
+        runRemainingMs !== undefined && runRemainingMs <= requestedTimeoutMs
+      const effectiveTimeoutMs = runWallBudgetBinds
+        ? Math.max(0, runRemainingMs ?? 0)
+        : requestedTimeoutMs
       const resultOptions = resolveResultOptions(options)
       const executionController = new AbortController()
       const externalSignal = options.signal
@@ -40,6 +512,22 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         throwIfExecutionCancelled(executionController.signal, externalSignal)
+        if (options.runState !== undefined) {
+          for (const resource of [
+            'maxWallTimeMs',
+            'maxContextBytes',
+            'maxContextTokens',
+          ] as const) {
+            const exhausted = options.runState.checkBudget(resource)
+            if (exhausted.status === 'budget-exhausted') {
+              return {
+                call,
+                result: createBudgetExhaustedToolResult(exhausted),
+                durationMs: performance.now() - started,
+              }
+            }
+          }
+        }
         const tool = registry.get(call.name)
         if (!tool) {
           return finalizeFailure(call, `tool not found: ${call.name}`, started, resultOptions)
@@ -59,6 +547,7 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
           signal: executionController.signal,
           timeoutMs: effectiveTimeoutMs,
           ...(options.artifactStore === undefined ? {} : { artifactStore: options.artifactStore }),
+          ...(options.runState === undefined ? {} : { runState: options.runState }),
         }
         const rawResult = await waitForTool(
           Promise.resolve().then(() => tool.execute(call.arguments, context)),
@@ -78,6 +567,23 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
           throw error
         }
         if (error instanceof ToolTimeoutError) {
+          if (options.runState !== undefined && runWallBudgetBinds) {
+            const checked = options.runState.checkBudget('maxWallTimeMs')
+            const budget: ToolBudgetExhausted =
+              checked.status === 'budget-exhausted'
+                ? checked
+                : {
+                    status: 'budget-exhausted',
+                    resource: 'maxWallTimeMs',
+                    limit: options.runState.budget.limits.maxWallTimeMs,
+                    used: options.runState.budget.limits.maxWallTimeMs,
+                  }
+            return {
+              call,
+              result: createBudgetExhaustedToolResult(budget),
+              durationMs: performance.now() - started,
+            }
+          }
           return finalizeFailure(call, error.message, started, resultOptions, 'timeout')
         }
         return finalizeFailure(

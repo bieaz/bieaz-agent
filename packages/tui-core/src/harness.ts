@@ -19,6 +19,8 @@ import type {
   CostEstimator,
   Provider,
   ProviderRetryPolicy,
+  RunBudgetOverride,
+  RunBudgetProfileInput,
   ToolRegistry,
 } from '@crawler-agent/core/index.js'
 import type { EventDispatcher, Plugin } from '@crawler-agent/runtime/index.js'
@@ -39,6 +41,9 @@ export interface MiniHarnessRunOptions {
   readonly maxToolCalls?: number
   readonly inputMode?: 'append' | 'existing'
   readonly costEstimator?: CostEstimator
+  readonly budgetProfile?: RunBudgetProfileInput
+  readonly budgetOverride?: RunBudgetOverride
+  readonly budget?: RunBudgetOverride
   readonly checkpoint?: (checkpoint: AgentCheckpoint) => void | Promise<void>
 }
 
@@ -94,6 +99,13 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
         ...(runOptions?.costEstimator === undefined
           ? {}
           : { costEstimator: runOptions.costEstimator }),
+        ...(runOptions?.budgetProfile === undefined
+          ? {}
+          : { budgetProfile: runOptions.budgetProfile }),
+        ...(runOptions?.budgetOverride === undefined
+          ? {}
+          : { budgetOverride: runOptions.budgetOverride }),
+        ...(runOptions?.budget === undefined ? {} : { budget: runOptions.budget }),
         ...(runOptions?.checkpoint === undefined ? {} : { checkpoint: runOptions.checkpoint }),
       })
       if (writer !== undefined) {

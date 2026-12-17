@@ -1,3 +1,4 @@
+import { createBudgetExhaustedToolResult } from '@crawler-agent/core/index.js'
 import type { ToolDefinition } from '@crawler-agent/core/index.js'
 import type { CrawlScope, CrawlerAgent, CrawlTask } from './types.js'
 
@@ -6,6 +7,7 @@ export function createCrawlSiteTool(agent: CrawlerAgent): ToolDefinition {
     name: 'crawl_site',
     description:
       'Crawl a site deterministically under task scope, depth, page, rate, and retry limits.',
+    readOnly: true,
     parameters: {
       type: 'object',
       properties: {
@@ -48,13 +50,21 @@ export function createCrawlSiteTool(agent: CrawlerAgent): ToolDefinition {
       required: ['goal', 'seedUrl'],
       additionalProperties: false,
     },
-    async execute(input) {
+    async execute(input, context) {
+      const runState = context?.runState
+      if (runState !== undefined) {
+        const exhausted = runState.checkBudget('maxRedirects')
+        if (exhausted.status === 'budget-exhausted') {
+          return createBudgetExhaustedToolResult(exhausted)
+        }
+      }
       const policy: {
         scope?: CrawlScope
         maxPages?: number
         maxDepth?: number
         minIntervalMs?: number
         maxRetries?: number
+        maxRedirects?: number
       } = {}
       if (input.scope === 'origin' || input.scope === 'host') {
         policy.scope = { type: input.scope }
@@ -63,6 +73,12 @@ export function createCrawlSiteTool(agent: CrawlerAgent): ToolDefinition {
       if (typeof input.maxDepth === 'number') policy.maxDepth = input.maxDepth
       if (typeof input.minIntervalMs === 'number') policy.minIntervalMs = input.minIntervalMs
       if (typeof input.maxRetries === 'number') policy.maxRetries = input.maxRetries
+      if (runState !== undefined) {
+        policy.maxRedirects = Math.min(
+          policy.maxRedirects ?? Number.POSITIVE_INFINITY,
+          runState.remainingRedirects(),
+        )
+      }
 
       const task: CrawlTask = {
         goal: String(input.goal),
@@ -70,6 +86,12 @@ export function createCrawlSiteTool(agent: CrawlerAgent): ToolDefinition {
         policy,
       }
       const report = await agent.run(task)
+      if (runState !== undefined) {
+        const recorded = runState.recordRedirects(report.redirectsFollowed ?? 0)
+        if (recorded.status === 'budget-exhausted') {
+          return createBudgetExhaustedToolResult(recorded)
+        }
+      }
       return { content: JSON.stringify(report, null, 2) }
     },
   }

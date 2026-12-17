@@ -2,9 +2,13 @@ import { describe, expect, it } from 'vitest'
 import { createEventDispatcher } from '@crawler-agent/runtime/index.js'
 import {
   createAgentLoop,
+  createBudgetExhaustedToolResult,
+  createDuplicateToolResult,
   createSession,
   createToolRegistry,
   createToolRuntime,
+  ProviderRequestError,
+  resolveRunBudget,
 } from '../src/index.js'
 import type { AgentCheckpoint, AgentEventMap, Provider, ToolDefinition } from '../src/index.js'
 
@@ -204,5 +208,943 @@ describe('agent execution control', () => {
       }),
     )
     expect(result.toolCalls).toHaveLength(1)
+  })
+})
+
+function createSearchFixtureTool(onSearch: (query: string) => void): ToolDefinition {
+  return {
+    name: 'websearch',
+    description: 'Search fixture using the run-scoped claim.',
+    readOnly: true,
+    parameters: {
+      type: 'object',
+      properties: { query: { type: 'string' } },
+      required: ['query'],
+    },
+    execute(input, context) {
+      const query = String(input.query)
+      const claim = context?.runState?.claimSearch(query)
+      if (claim?.status === 'duplicate') return createDuplicateToolResult(claim)
+      if (claim?.status === 'budget-exhausted') return createBudgetExhaustedToolResult(claim)
+      onSearch(query)
+      return { content: `results:${query}` }
+    },
+  }
+}
+
+function createFetchFixtureTool(
+  onFetch: (url: string, redirects: number) => void,
+  redirectsFor: (url: string) => number = () => 0,
+): ToolDefinition {
+  return {
+    name: 'fetch_page',
+    description: 'Fetch fixture using the run-scoped claim.',
+    readOnly: true,
+    parameters: {
+      type: 'object',
+      properties: { url: { type: 'string' } },
+      required: ['url'],
+    },
+    execute(input, context) {
+      const url = String(input.url)
+      const claim = context?.runState?.claimFetch(url)
+      if (claim?.status === 'duplicate') return createDuplicateToolResult(claim)
+      if (claim?.status === 'budget-exhausted') return createBudgetExhaustedToolResult(claim)
+      const redirects = redirectsFor(url)
+      const recorded = context?.runState?.recordRedirects(redirects)
+      if (recorded?.status === 'budget-exhausted') return createBudgetExhaustedToolResult(recorded)
+      onFetch(url, redirects)
+      return { content: `page:${url}` }
+    },
+  }
+}
+
+function createRunLoop(tools: readonly ToolDefinition[], provider: Provider) {
+  const registry = createToolRegistry()
+  for (const tool of tools) {
+    registry.register(tool)
+  }
+  return createAgentLoop({
+    provider,
+    runtime: createToolRuntime(registry),
+    events: createEventDispatcher<AgentEventMap>(),
+  })
+}
+
+describe('agent run budgets, dedupe, and read-only parallelism', () => {
+  it('skips repeated and near-duplicate search queries within one run', async () => {
+    const searches: string[] = []
+    let request = 0
+    const provider: Provider = {
+      async request() {
+        request++
+        if (request === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              { id: 'search-1', name: 'websearch', arguments: { query: 'node js fetch api' } },
+            ],
+          }
+        }
+        if (request === 2) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              { id: 'search-2', name: 'websearch', arguments: { query: 'node.js fetch API' } },
+            ],
+          }
+        }
+        if (request === 3) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              { id: 'search-3', name: 'websearch', arguments: { query: '  NODE JS FETCH API  ' } },
+            ],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const loop = createRunLoop([createSearchFixtureTool((query) => searches.push(query))], provider)
+    const result = await loop.run(createSession('dedupe-search'), 'search', {
+      runId: 'dedupe-search-run',
+    })
+
+    expect(result.status).toBe('completed')
+    expect(searches).toEqual(['node js fetch api'])
+    expect(result.toolCalls).toHaveLength(3)
+    expect(result.toolCalls[1]?.result).toMatchObject({
+      duplicate: 'near',
+      duplicateSimilarity: expect.any(Number),
+    })
+    expect(result.toolCalls[2]?.result).toMatchObject({
+      duplicate: 'exact',
+      duplicateSimilarity: 1,
+    })
+    expect(result.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'tool.skipped',
+          payload: expect.objectContaining({ reason: 'near-duplicate' }),
+        }),
+        expect.objectContaining({
+          type: 'tool.skipped',
+          payload: expect.objectContaining({ reason: 'duplicate' }),
+        }),
+      ]),
+    )
+  })
+
+  it('skips normalized duplicate fetch URLs within one run', async () => {
+    const fetches: string[] = []
+    let request = 0
+    const provider: Provider = {
+      async request() {
+        request++
+        if (request === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: 'fetch-1',
+                name: 'fetch_page',
+                arguments: { url: 'https://EXAMPLE.com:443/article?utm_source=news#section' },
+              },
+            ],
+          }
+        }
+        if (request === 2) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: 'fetch-2',
+                name: 'fetch_page',
+                arguments: { url: 'https://example.com/article' },
+              },
+            ],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const loop = createRunLoop([createFetchFixtureTool((url) => fetches.push(url))], provider)
+    const result = await loop.run(createSession('dedupe-fetch'), 'fetch', {
+      runId: 'dedupe-fetch-run',
+    })
+
+    expect(result.status).toBe('completed')
+    expect(fetches).toHaveLength(1)
+    expect(result.toolCalls[1]?.result).toMatchObject({ duplicate: 'exact' })
+    expect(result.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'tool.skipped',
+          payload: expect.objectContaining({ reason: 'duplicate' }),
+        }),
+      ]),
+    )
+  })
+
+  it('records the resolved profile in events and supports profile overrides', async () => {
+    const balanced = resolveRunBudget('balanced')
+    const highRecall = resolveRunBudget('high-recall')
+    for (const key of [
+      'maxSearches',
+      'maxFetches',
+      'maxRedirects',
+      'maxContextBytes',
+      'maxContextTokens',
+      'maxRetrievalRounds',
+      'maxWallTimeMs',
+      'maxParallelReadOnlyCalls',
+    ] as const) {
+      expect(highRecall.limits[key]).toBeGreaterThan(balanced.limits[key])
+    }
+
+    const provider: Provider = {
+      async request() {
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const result = await createRunLoop([], provider).run(createSession('budget-profile'), 'run', {
+      runId: 'budget-profile-run',
+      budgetProfile: 'high-recall',
+      budgetOverride: { maxSearches: 3 },
+      budget: { maxFetches: 2 },
+    })
+
+    const started = result.events?.find((event) => event.type === 'agent.started')
+    expect(started?.payload).toEqual(
+      expect.objectContaining({
+        budget: {
+          profile: 'high-recall',
+          limits: { ...highRecall.limits, maxSearches: 3, maxFetches: 2 },
+        },
+      }),
+    )
+  })
+
+  it('stops the run when maxSearches is exhausted', async () => {
+    let requests = 0
+    const searches: string[] = []
+    const provider: Provider = {
+      async request() {
+        requests++
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `search-${requests}`,
+              name: 'websearch',
+              arguments: { query: `query ${requests}` },
+            },
+          ],
+        }
+      },
+    }
+    const result = await createRunLoop(
+      [createSearchFixtureTool((query) => searches.push(query))],
+      provider,
+    ).run(createSession('search-budget'), 'search', {
+      runId: 'search-budget-run',
+      maxSteps: 5,
+      budgetOverride: { maxSearches: 1 },
+    })
+
+    expect(requests).toBe(3)
+    expect(searches).toEqual(['query 1'])
+    expect(result.toolCalls[1]?.result).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+    })
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'resource-limit',
+        completionReason: 'budget-exhausted',
+        partial: true,
+      }),
+    )
+    expect(result.status === 'failed' ? result.error : '').toContain('maxSearches')
+    expect(result.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'tool.skipped',
+          payload: expect.objectContaining({ reason: 'budget-exhausted' }),
+        }),
+      ]),
+    )
+  })
+
+  it('stops the run when maxFetches is exhausted', async () => {
+    let requests = 0
+    const fetches: string[] = []
+    const provider: Provider = {
+      async request() {
+        requests++
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `fetch-${requests}`,
+              name: 'fetch_page',
+              arguments: { url: `https://example.com/${requests}` },
+            },
+          ],
+        }
+      },
+    }
+    const result = await createRunLoop(
+      [createFetchFixtureTool((url) => fetches.push(url))],
+      provider,
+    ).run(createSession('fetch-budget'), 'fetch', {
+      runId: 'fetch-budget-run',
+      maxSteps: 5,
+      budgetOverride: { maxFetches: 0 },
+    })
+
+    expect(requests).toBe(1)
+    expect(fetches).toEqual([])
+    expect(result.toolCalls[0]?.result).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+    })
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'resource-limit',
+        completionReason: 'budget-exhausted',
+      }),
+    )
+    expect(result.status === 'failed' ? result.error : '').toContain('maxFetches')
+  })
+
+  it('stops the run when redirect hops exceed maxRedirects', async () => {
+    let requests = 0
+    const fetches: string[] = []
+    const provider: Provider = {
+      async request() {
+        requests++
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `fetch-${requests}`,
+              name: 'fetch_page',
+              arguments: { url: `https://example.com/page-${requests}` },
+            },
+          ],
+        }
+      },
+    }
+    const result = await createRunLoop(
+      [
+        createFetchFixtureTool(
+          (url) => fetches.push(url),
+          () => 1,
+        ),
+      ],
+      provider,
+    ).run(createSession('redirect-budget'), 'fetch', {
+      runId: 'redirect-budget-run',
+      maxSteps: 5,
+      budgetOverride: { maxRedirects: 1 },
+    })
+
+    expect(fetches).toEqual(['https://example.com/page-1'])
+    expect(result.toolCalls[1]?.result).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+    })
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'resource-limit',
+        completionReason: 'budget-exhausted',
+      }),
+    )
+    expect(result.status === 'failed' ? result.error : '').toContain('maxRedirects')
+  })
+
+  it('truncates the result and stops when maxContextBytes is exhausted', async () => {
+    let requests = 0
+    const provider: Provider = {
+      async request() {
+        requests++
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: 'echo-1', name: 'echo', arguments: { value: 'abcdefgh' } }],
+        }
+      },
+    }
+    const largeTool: ToolDefinition = {
+      name: 'echo',
+      description: 'Return a bounded test payload.',
+      parameters: { type: 'object' },
+      execute() {
+        return { content: 'abcdefgh' }
+      },
+    }
+    const result = await createRunLoop([largeTool], provider).run(
+      createSession('context-budget'),
+      'run',
+      {
+        runId: 'context-budget-run',
+        maxSteps: 5,
+        budgetOverride: { maxContextBytes: 4 },
+      },
+    )
+
+    expect(requests).toBe(1)
+    expect(result.toolCalls[0]?.result).toMatchObject({
+      content: 'abcd',
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+      truncated: true,
+    })
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'resource-limit',
+        completionReason: 'budget-exhausted',
+      }),
+    )
+    expect(result.status === 'failed' ? result.error : '').toContain('maxContextBytes')
+  })
+
+  it('clamps tool execution to maxWallTimeMs and reports budget-exhausted', async () => {
+    let requests = 0
+    const provider: Provider = {
+      async request() {
+        requests++
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: 'slow-1', name: 'slow-tool', arguments: {} }],
+        }
+      },
+    }
+    const slowTool: ToolDefinition = {
+      name: 'slow-tool',
+      description: 'Wait longer than the run wall budget.',
+      parameters: { type: 'object' },
+      async execute() {
+        await new Promise((resolve) => setTimeout(resolve, 200))
+        return { content: 'late' }
+      },
+    }
+    const result = await createRunLoop([slowTool], provider).run(
+      createSession('wall-budget'),
+      'run',
+      {
+        runId: 'wall-budget-run',
+        maxSteps: 5,
+        budgetOverride: { maxWallTimeMs: 10 },
+      },
+    )
+
+    expect(requests).toBe(1)
+    expect(result.toolCalls[0]?.result).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+    })
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'resource-limit',
+        completionReason: 'budget-exhausted',
+      }),
+    )
+    expect(result.status === 'failed' ? result.error : '').toContain('maxWallTimeMs')
+  })
+
+  it('bounds parallel-safe read-only calls, serializes barriers, and preserves call order', async () => {
+    let activeParallel = 0
+    let maxActiveParallel = 0
+    let activeSerial = 0
+    let maxActiveSerial = 0
+    let serialOverlapped = false
+
+    const parallelTool = (name: string, delayMs: number): ToolDefinition => ({
+      name,
+      description: `Parallel read-only fixture ${name}.`,
+      readOnly: true,
+      parallelSafe: true,
+      parameters: { type: 'object' },
+      async execute() {
+        activeParallel++
+        maxActiveParallel = Math.max(maxActiveParallel, activeParallel)
+        await new Promise((resolve) => setTimeout(resolve, delayMs))
+        activeParallel--
+        return { content: `done:${name}` }
+      },
+    })
+    const serialTool: ToolDefinition = {
+      name: 'serial-tool',
+      description: 'Serial barrier fixture.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      async execute() {
+        if (activeParallel > 0 || activeSerial > 0) serialOverlapped = true
+        activeSerial++
+        maxActiveSerial = Math.max(maxActiveSerial, activeSerial)
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        activeSerial--
+        return { content: 'done:serial' }
+      },
+    }
+    let requests = 0
+    const provider: Provider = {
+      async request() {
+        requests++
+        if (requests === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              { id: 'call-1', name: 'parallel-a', arguments: {} },
+              { id: 'call-2', name: 'parallel-b', arguments: {} },
+              { id: 'call-3', name: 'parallel-a', arguments: {} },
+              { id: 'call-4', name: 'serial-tool', arguments: {} },
+              { id: 'call-5', name: 'parallel-b', arguments: {} },
+            ],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const registry = createToolRegistry()
+    registry.register(parallelTool('parallel-a', 30))
+    registry.register(parallelTool('parallel-b', 5))
+    registry.register(serialTool)
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const session = createSession('parallel-order')
+    const result = await loop.run(session, 'parallel', {
+      runId: 'parallel-order-run',
+      budgetOverride: { maxParallelReadOnlyCalls: 2 },
+    })
+
+    expect(result.status).toBe('completed')
+    expect(maxActiveParallel).toBeLessThanOrEqual(2)
+    expect(maxActiveParallel).toBe(2)
+    expect(maxActiveSerial).toBe(1)
+    expect(serialOverlapped).toBe(false)
+    const expectedIds = ['call-1', 'call-2', 'call-3', 'call-4', 'call-5']
+    expect(result.toolCalls.map((record) => record.call.id)).toEqual(expectedIds)
+    expect(
+      session
+        .messages()
+        .filter((message) => message.role === 'tool')
+        .map((message) => message.toolCallId),
+    ).toEqual(expectedIds)
+    expect(
+      result.events
+        ?.filter((event) => event.type === 'tool.completed')
+        .map((event) => (event.payload as { callId?: string }).callId),
+    ).toEqual(expectedIds)
+  })
+
+  it('serializes parallel-safe calls that target the same host', async () => {
+    let sameHostActive = 0
+    let maxSameHostActive = 0
+    const tool: ToolDefinition = {
+      name: 'parallel-fetch',
+      description: 'Parallel read-only host fixture.',
+      readOnly: true,
+      parallelSafe: true,
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string' } },
+        required: ['url'],
+      },
+      async execute(input) {
+        const host = new URL(String(input.url)).host
+        if (host === 'same.example') {
+          sameHostActive++
+          maxSameHostActive = Math.max(maxSameHostActive, sameHostActive)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10))
+        if (host === 'same.example') sameHostActive--
+        return { content: `fetched:${String(input.url)}` }
+      },
+    }
+    let requests = 0
+    const provider: Provider = {
+      async request() {
+        requests++
+        if (requests === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: 'same-1',
+                name: 'parallel-fetch',
+                arguments: { url: 'https://same.example/a' },
+              },
+              {
+                id: 'same-2',
+                name: 'parallel-fetch',
+                arguments: { url: 'https://same.example/b' },
+              },
+              {
+                id: 'other-1',
+                name: 'parallel-fetch',
+                arguments: { url: 'https://other.example/c' },
+              },
+            ],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const loop = createRunLoop([tool], provider)
+    const result = await loop.run(createSession('same-host'), 'fetch', {
+      runId: 'same-host-run',
+      budgetOverride: { maxParallelReadOnlyCalls: 2 },
+    })
+
+    expect(result.status).toBe('completed')
+    expect(maxSameHostActive).toBe(1)
+  })
+
+  it('does not share dedupe or budget state across runs using the same tool instance', async () => {
+    const searches: string[] = []
+    const tool = createSearchFixtureTool((query) => searches.push(query))
+    let request = 0
+    const provider: Provider = {
+      async request() {
+        request++
+        if (request % 2 === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              { id: `search-${request}`, name: 'websearch', arguments: { query: 'shared' } },
+            ],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const loop = createRunLoop([tool], provider)
+
+    const first = await loop.run(createSession('run-a'), 'search', {
+      runId: 'run-a',
+      budgetOverride: { maxSearches: 1 },
+    })
+    const second = await loop.run(createSession('run-b'), 'search', {
+      runId: 'run-b',
+      budgetOverride: { maxSearches: 1 },
+    })
+
+    expect(first.status).toBe('completed')
+    expect(second.status).toBe('completed')
+    expect(searches).toEqual(['shared', 'shared'])
+  })
+})
+
+describe('bounded retrieval and partial finalization', () => {
+  function createSearchFixtureTool(
+    onSearch: (query: string) => void,
+    padding = '',
+  ): ToolDefinition {
+    return {
+      name: 'websearch',
+      description: 'Search fixture with source metadata.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute(input, context) {
+        const query = typeof input.query === 'string' ? input.query : ''
+        if (context?.runState !== undefined) {
+          const claim = context.runState.claimSearch(query)
+          if (claim.status === 'duplicate') {
+            return createDuplicateToolResult(claim)
+          }
+          if (claim.status === 'budget-exhausted') {
+            return createBudgetExhaustedToolResult(claim)
+          }
+        }
+        onSearch(query)
+        const url = `https://evidence.example/${encodeURIComponent(query)}`
+        const content = JSON.stringify({
+          results: [{ title: `Result ${query}`, url }],
+          ...(padding.length > 0 ? { padding } : {}),
+        })
+        const bytes = Buffer.byteLength(content, 'utf8')
+        return {
+          content,
+          rawResultBytes: bytes,
+          providerContextBytes: bytes,
+          estimatedTokens: Math.ceil(bytes / 4),
+          truncated: false,
+          terminationReason: 'completed',
+          artifactRefs: [],
+          contentSummary: `Evidence for ${query}`,
+          sources: [{ sourceId: `source:${query}`, title: `Result ${query}`, url }],
+        }
+      },
+    }
+  }
+
+  function createFetchFixtureTool(onFetch: (url: string) => void): ToolDefinition {
+    return {
+      name: 'fetch_page',
+      description: 'Fetch fixture that exposes a discovered link.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute(input) {
+        const url = typeof input.url === 'string' ? input.url : ''
+        onFetch(url)
+        const content = JSON.stringify({
+          finalUrl: url,
+          links: [{ text: 'Next page', href: 'https://example.com/third' }],
+        })
+        const bytes = Buffer.byteLength(content, 'utf8')
+        return {
+          content,
+          rawResultBytes: bytes,
+          providerContextBytes: bytes,
+          estimatedTokens: Math.ceil(bytes / 4),
+          truncated: false,
+          terminationReason: 'completed',
+          artifactRefs: [],
+          contentSummary: `Fetched ${url}`,
+        }
+      },
+    }
+  }
+
+  function createRetrievalLoop(tools: readonly ToolDefinition[], provider: Provider) {
+    const registry = createToolRegistry()
+    for (const tool of tools) {
+      registry.register(tool)
+    }
+    return createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+  }
+
+  it('stops immediately when the provider answers from the first evidence result', async () => {
+    let providerCalls = 0
+    let searchCalls = 0
+    const provider: Provider = {
+      async request() {
+        providerCalls++
+        if (providerCalls === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'search-1', name: 'websearch', arguments: { query: 'alpha' } }],
+          }
+        }
+        return { type: 'final', content: 'answered early' }
+      },
+    }
+    const result = await createRetrievalLoop(
+      [
+        createSearchFixtureTool(() => {
+          searchCalls++
+        }),
+      ],
+      provider,
+    ).run(createSession('early-finish'), 'search', {
+      runId: 'early-finish-run',
+      maxRetrievalRounds: 3,
+    })
+
+    expect(providerCalls).toBe(2)
+    expect(searchCalls).toBe(1)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('answered early')
+    expect(result.partial).not.toBe(true)
+  })
+
+  it('allows a follow-up retrieval round only within maxRetrievalRounds', async () => {
+    let providerCalls = 0
+    let searchCalls = 0
+    let fetchCalls = 0
+    const toolCounts: number[] = []
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        toolCounts.push(request.tools.length)
+        if (request.tools.length === 0) {
+          return { type: 'final', content: 'bounded final answer' }
+        }
+        if (providerCalls === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'search-1', name: 'websearch', arguments: { query: 'first' } }],
+          }
+        }
+        if (providerCalls === 2) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: 'fetch-1',
+                name: 'fetch_page',
+                arguments: { url: 'https://evidence.example/first' },
+              },
+            ],
+          }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: 'search-2', name: 'websearch', arguments: { query: 'third' } }],
+        }
+      },
+    }
+
+    const result = await createRetrievalLoop(
+      [
+        createSearchFixtureTool(() => {
+          searchCalls++
+        }),
+        createFetchFixtureTool(() => {
+          fetchCalls++
+        }),
+      ],
+      provider,
+    ).run(createSession('bounded-rounds'), 'research', {
+      runId: 'bounded-rounds-run',
+      maxRetrievalRounds: 2,
+      maxSteps: 10,
+    })
+
+    expect(providerCalls).toBe(4)
+    expect(toolCounts).toEqual([expect.any(Number), expect.any(Number), expect.any(Number), 0])
+    expect(searchCalls).toBe(1)
+    expect(fetchCalls).toBe(1)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('bounded final answer')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('budget-exhausted')
+  })
+
+  it('attempts exactly one tool-free final synthesis after retrieval budget exhaustion', async () => {
+    let providerCalls = 0
+    const finalRequestToolCounts: number[] = []
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          finalRequestToolCounts.push(0)
+          return { type: 'final', content: 'best effort from available evidence' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `search-${providerCalls}`,
+              name: 'websearch',
+              arguments: { query: `query-${providerCalls}` },
+            },
+          ],
+        }
+      },
+    }
+
+    const result = await createRetrievalLoop(
+      [createSearchFixtureTool(() => undefined)],
+      provider,
+    ).run(createSession('budget-finalization'), 'search', {
+      runId: 'budget-finalization-run',
+      maxSteps: 10,
+      budgetOverride: { maxSearches: 1, maxContextBytes: 5000, maxContextTokens: 10_000 },
+    })
+
+    expect(providerCalls).toBe(3)
+    expect(finalRequestToolCounts).toEqual([0])
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('best effort from available evidence')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('budget-exhausted')
+    expect(result.evidence).toEqual(
+      expect.objectContaining({
+        sources: expect.arrayContaining([
+          expect.objectContaining({
+            sourceId: 'source:query-1',
+            url: 'https://evidence.example/query-1',
+          }),
+        ]),
+        omitted: expect.objectContaining({
+          toolCalls: expect.any(Number),
+          segments: expect.any(Number),
+          bytes: expect.any(Number),
+        }),
+      }),
+    )
+    expect(result.events).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          type: 'agent.completed',
+          payload: expect.objectContaining({
+            partial: true,
+            completionReason: 'budget-exhausted',
+          }),
+        }),
+      ]),
+    )
+  })
+
+  it('preserves budget error, evidence, and omissions when final synthesis fails', async () => {
+    let providerCalls = 0
+    const padding = 'projection-omission-padding-'.repeat(70)
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          throw new ProviderRequestError('final synthesis unavailable', {
+            code: 'server-error',
+            retryable: false,
+          })
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `search-${providerCalls}`,
+              name: 'websearch',
+              arguments: { query: `query-${providerCalls}` },
+            },
+          ],
+        }
+      },
+    }
+
+    const result = await createRetrievalLoop(
+      [createSearchFixtureTool(() => undefined, padding)],
+      provider,
+    ).run(createSession('finalization-failure'), 'search', {
+      runId: 'finalization-failure-run',
+      maxSteps: 10,
+      budgetOverride: { maxSearches: 1, maxContextBytes: 2200, maxContextTokens: 20_000 },
+    })
+
+    expect(providerCalls).toBe(3)
+    expect(result.status).toBe('failed')
+    expect(result).not.toHaveProperty('answer')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('budget-exhausted')
+    expect(result.status === 'failed' ? result.error : '').toContain('maxSearches')
+    expect(result.status === 'failed' ? result.error : '').toContain('final synthesis unavailable')
+    expect(result.evidence).toEqual(
+      expect.objectContaining({
+        sources: expect.arrayContaining([expect.objectContaining({ sourceId: 'source:query-1' })]),
+        omitted: expect.objectContaining({
+          bytes: expect.any(Number),
+        }),
+      }),
+    )
+    expect((result.evidence?.omitted.bytes ?? 0) > 0).toBe(true)
   })
 })

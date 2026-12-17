@@ -20,6 +20,7 @@ export interface CrawlerPolicy {
   readonly requestTimeoutMs: number
   readonly maxDurationMs: number
   readonly maxContentCharsPerPage: number
+  readonly maxRedirects?: number
 }
 
 export interface CrawlPageResult {
@@ -35,7 +36,8 @@ export interface CrawlPageResult {
   readonly error?: string
 }
 
-export type CrawlStopReason = 'queue-empty' | 'max-pages' | 'max-duration' | 'invalid-task'
+export type CrawlStopReason =
+  'queue-empty' | 'max-pages' | 'max-duration' | 'max-redirects' | 'invalid-task'
 
 export interface CrawlReport {
   readonly goal: string
@@ -49,6 +51,7 @@ export interface CrawlReport {
   readonly linksSkippedDuplicate: number
   readonly linksSkippedOutOfScope: number
   readonly linksSkippedMaxDepth: number
+  readonly redirectsFollowed?: number
   readonly durationMs: number
   readonly pages: readonly CrawlPageResult[]
 }

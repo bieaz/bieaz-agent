@@ -75,6 +75,9 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
   const unsubscribeToolCancelled = options.events.on('tool.cancelled', (event) => {
     activeTools.get(event.runId)?.delete(event.callId)
   })
+  const unsubscribeToolSkipped = options.events.on('tool.skipped', (event) => {
+    activeTools.get(event.runId)?.delete(event.callId)
+  })
 
   function notifyIdle(): void {
     if (queue.length > 0 || active.size > 0) {
@@ -381,6 +384,7 @@ export function createTaskScheduler(options: TaskSchedulerOptions): TaskSchedule
       unsubscribeToolCompleted()
       unsubscribeToolFailed()
       unsubscribeToolCancelled()
+      unsubscribeToolSkipped()
       notifyIdle()
     },
   }

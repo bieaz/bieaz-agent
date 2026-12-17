@@ -2,6 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import {
   createToolExecutor,
   createToolRegistry,
+  createToolRunState,
+  resolveRunBudget,
   toolRegistryToken,
   type ToolArtifactStore,
   type ToolExecutionOptions,
@@ -433,4 +435,110 @@ describe('webfetch tools', () => {
       expect(Object.keys(payload.recall.fetch.droppedReasons).length).toBeGreaterThan(0)
     },
   )
+})
+
+describe('fetch_page run-scoped dedupe and budgets', () => {
+  it('skips normalized duplicate URLs within one run', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(htmlResponse('<html><body><main><p>Hello run</p></main></body></html>'))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache()
+    const tool = createFetchPageTool(client, { snapshotCache: cache })
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+    const context = {
+      signal: new AbortController().signal,
+      timeoutMs: 5000,
+      runState,
+    }
+
+    const first = await tool.execute(
+      { url: 'https://example.com/article?utm_source=news#section' },
+      context,
+    )
+    const second = await tool.execute({ url: 'https://example.com/article' }, context)
+
+    expect(first.duplicate).toBeUndefined()
+    expect(second).toMatchObject({
+      duplicate: 'exact',
+      duplicateOf: expect.any(String),
+      duplicateSimilarity: 1,
+    })
+    expect(second.content).not.toContain('Hello run')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns structured budget-exhausted when maxFetches is exhausted', async () => {
+    const fetchImpl = vi.fn().mockResolvedValue(htmlResponse('<html><body>Hello</body></html>'))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const tool = createFetchPageTool(client)
+    const runState = createToolRunState(resolveRunBudget({ profile: 'balanced', maxFetches: 0 }))
+
+    const result = await tool.execute(
+      { url: 'https://example.com/article' },
+      { signal: new AbortController().signal, timeoutMs: 5000, runState },
+    )
+
+    expect(result).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+      diagnostics: {
+        budgetExhausted: {
+          resource: 'maxFetches',
+          limit: 0,
+          used: 0,
+        },
+      },
+    })
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('enforces the run redirect budget before fetching or following more hops', async () => {
+    const fetchImpl = vi.fn(async (url: URL) => {
+      if (url.pathname === '/redirect') {
+        return new Response(null, {
+          status: 302,
+          headers: { location: '/final' },
+        })
+      }
+      return htmlResponse('<html><body><main><p>Final page</p></main></body></html>')
+    })
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache()
+    const tool = createFetchPageTool(client, { snapshotCache: cache })
+
+    const noRedirectBudget = createToolRunState(
+      resolveRunBudget({ profile: 'balanced', maxRedirects: 0 }),
+    )
+    const blocked = await tool.execute(
+      { url: 'https://example.com/redirect' },
+      { signal: new AbortController().signal, timeoutMs: 5000, runState: noRedirectBudget },
+    )
+    expect(blocked).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+    })
+    expect(fetchImpl).not.toHaveBeenCalled()
+
+    const runState = createToolRunState(resolveRunBudget({ profile: 'balanced', maxRedirects: 1 }))
+    const context = { signal: new AbortController().signal, timeoutMs: 5000, runState }
+    const first = await tool.execute({ url: 'https://example.com/redirect' }, context)
+    const second = await tool.execute({ url: 'https://example.com/other-redirect' }, context)
+
+    expect(first.terminationReason).toBe('completed')
+    expect(second).toMatchObject({
+      isError: true,
+      errorCode: 'budget-exhausted',
+      terminationReason: 'budget-exhausted',
+      diagnostics: {
+        budgetExhausted: {
+          resource: 'maxRedirects',
+          limit: 1,
+        },
+      },
+    })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
 })

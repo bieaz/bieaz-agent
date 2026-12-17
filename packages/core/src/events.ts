@@ -1,12 +1,23 @@
 import type { EventDispatcher } from '@crawler-agent/runtime/index.js'
 import type { AgentErrorCode } from './llm.js'
 import type {
+  ContextProjectionProfile,
+  ProjectedArtifactReference,
+  ProjectedSegmentReference,
+} from './context/projector.js'
+import type {
   ContextComposition,
   TimingBreakdown,
   UsageObservation,
 } from './observability/index.js'
-import type { RunCancelReason } from './session/index.js'
-import type { ToolResultObservation } from './tools/types.js'
+import type { RunCancelReason, RunCompletionReason, RunEvidenceSummary } from './session/index.js'
+import type {
+  RunBudgetLimits,
+  RunBudgetProfileName,
+  RunBudgetResource,
+  ToolResultObservation,
+  ToolSkipReason,
+} from './tools/types.js'
 
 export interface ToolOutcomeEvent extends ToolResultObservation {
   readonly taskId?: string
@@ -19,6 +30,25 @@ export interface ToolOutcomeEvent extends ToolResultObservation {
   readonly durationMs: number
 }
 
+export interface ProviderContextProjection {
+  readonly profile: ContextProjectionProfile
+  readonly beforeBytes: number
+  readonly afterBytes: number
+  readonly estimatedTokens: number
+  readonly omittedMessages: number
+  readonly omittedToolCalls: number
+  readonly omittedSegments: number
+  readonly artifacts: readonly ProjectedArtifactReference[]
+  readonly segments: readonly ProjectedSegmentReference[]
+}
+
+export interface ToolSkippedEvent extends ToolOutcomeEvent {
+  readonly reason: ToolSkipReason
+  readonly budgetResource?: RunBudgetResource
+  readonly budgetLimit?: number
+  readonly budgetUsed?: number
+}
+
 export interface AgentEventMap {
   readonly [type: string]: unknown
   readonly 'agent.started': {
@@ -26,6 +56,10 @@ export interface AgentEventMap {
     readonly runId: string
     readonly sessionId: string
     readonly input: string
+    readonly budget?: {
+      readonly profile: RunBudgetProfileName
+      readonly limits: RunBudgetLimits
+    }
   }
   readonly 'agent.step': {
     readonly taskId?: string
@@ -47,6 +81,9 @@ export interface AgentEventMap {
     readonly sessionId: string
     readonly steps: number
     readonly answer: string
+    readonly partial?: boolean
+    readonly completionReason?: RunCompletionReason
+    readonly evidence?: RunEvidenceSummary
   }
   readonly 'agent.failed': {
     readonly taskId?: string
@@ -56,6 +93,9 @@ export interface AgentEventMap {
     readonly errorCode: AgentErrorCode
     readonly retryable: boolean
     readonly attempts: number
+    readonly partial?: boolean
+    readonly completionReason?: RunCompletionReason
+    readonly evidence?: RunEvidenceSummary
   }
   readonly 'agent.cancelled': {
     readonly taskId?: string
@@ -79,6 +119,7 @@ export interface AgentEventMap {
     readonly attemptId: string
     readonly maxAttempts: number
     readonly contextComposition: ContextComposition
+    readonly contextProjection?: ProviderContextProjection
   }
   readonly 'provider.attempt.usage': {
     readonly taskId?: string
@@ -140,6 +181,7 @@ export interface AgentEventMap {
   }
   readonly 'tool.completed': ToolOutcomeEvent
   readonly 'tool.failed': ToolOutcomeEvent
+  readonly 'tool.skipped': ToolSkippedEvent
   readonly 'tool.cancelled': {
     readonly taskId?: string
     readonly runId: string

@@ -17,6 +17,7 @@ export interface PageSnapshotFetchRequest {
   readonly url: string
   readonly maxBytes?: number
   readonly timeoutMs?: number
+  readonly maxRedirects?: number
 }
 
 export type PageSnapshotLoader = (request: PageSnapshotFetchRequest) => Promise<FetchedPage>
@@ -244,6 +245,7 @@ function normalizeRequest(request: PageSnapshotFetchRequest): PageSnapshotFetchR
     url: normalizeSnapshotUrl(request.url),
     ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
     ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
+    ...(request.maxRedirects === undefined ? {} : { maxRedirects: request.maxRedirects }),
   }
 }
 
@@ -260,7 +262,12 @@ function normalizeSnapshotUrl(rawUrl: string): string {
 }
 
 function snapshotKey(request: PageSnapshotFetchRequest): string {
-  return JSON.stringify([request.url, request.maxBytes ?? null, request.timeoutMs ?? null])
+  return JSON.stringify([
+    request.url,
+    request.maxBytes ?? null,
+    request.timeoutMs ?? null,
+    request.maxRedirects ?? null,
+  ])
 }
 
 function snapshotIdForKey(key: string): string {

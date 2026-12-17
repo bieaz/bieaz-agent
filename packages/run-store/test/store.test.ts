@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   createAgentLoop,
+  createDuplicateToolResult,
   createSession,
   createToolRegistry,
   createToolResult,
@@ -913,3 +914,91 @@ describe('artifact-backed tool result persistence', () => {
     expect(loaded.trace.steps[0]?.sourceIds).toContain('source:truncated')
   })
 })
+
+describe('run trace budget and skipped tool records', () => {
+  it('records the resolved budget profile and duplicate skips in the derived trace', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-budget`, sessionId: `${sessionId}-budget` }
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    let request = 0
+    const searchTool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Search fixture.',
+      readOnly: true,
+      parameters: {
+        type: 'object',
+        properties: { query: { type: 'string' } },
+        required: ['query'],
+      },
+      execute(input, context) {
+        const claim = context?.runState?.claimSearch(String(input.query))
+        if (claim?.status === 'duplicate') {
+          return createDuplicateToolResult(claim)
+        }
+        return { content: `results:${String(input.query)}` }
+      },
+    }
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          request++
+          if (request <= 2) {
+            return {
+              type: 'tool-calls',
+              toolCalls: [
+                {
+                  id: `search-${request}`,
+                  name: 'websearch',
+                  arguments: { query: 'node.js fetch' },
+                },
+              ],
+            }
+          }
+          return { type: 'final', content: 'done' }
+        },
+      },
+      runtime: createToolRuntime(createToolRegistryWith(searchTool)),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const result = await loop.run(session, 'trace budget', {
+      ...ids,
+      budgetProfile: 'high-recall',
+      budgetOverride: { maxSearches: 3 },
+    })
+    await writer.commit(result)
+    const loaded = await store.loadRun(ids.runId)
+
+    expect(loaded.trace.completionReason).toBe('completed')
+    expect(loaded.trace.budget).toEqual({
+      profile: 'high-recall',
+      limits: {
+        maxSearches: 3,
+        maxFetches: 16,
+        maxRedirects: 24,
+        maxContextBytes: 65_536,
+        maxContextTokens: 16_384,
+        maxRetrievalRounds: 3,
+        maxWallTimeMs: 120_000,
+        maxParallelReadOnlyCalls: 3,
+      },
+    })
+    expect(loaded.trace.toolCalls.map((call) => call.status)).toEqual(['completed', 'skipped'])
+    expect(loaded.trace.toolCalls[1]).toEqual(
+      expect.objectContaining({
+        status: 'skipped',
+        skipReason: 'duplicate',
+        duplicate: 'exact',
+        duplicateOf: expect.any(String),
+        duplicateSimilarity: 1,
+      }),
+    )
+  })
+})
+
+function createToolRegistryWith(tool: ToolDefinition) {
+  const registry = createToolRegistry()
+  registry.register(tool)
+  return registry
+}
