@@ -31,6 +31,7 @@ export interface MiniHarnessOptions {
   readonly plugins?: readonly Plugin[]
   readonly systemPrompt?: string
   readonly maxSteps?: number
+  readonly toolTimeoutMs?: number
 }
 
 export interface MiniHarnessRunOptions {
@@ -59,7 +60,7 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
   const events = createEventDispatcher<AgentEventMap>()
   const context = createContext(events)
   const registry = createToolRegistry()
-  const runtime = createToolRuntime(registry)
+  const runtime = createToolRuntime(registry, options.toolTimeoutMs)
   const loop = createAgentLoop({
     provider: options.provider,
     runtime,

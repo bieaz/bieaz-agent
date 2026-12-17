@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { toolRegistryToken } from '@crawler-agent/core/index.js'
 import type { AgentCheckpoint, LlmRequest, ToolDefinition } from '@crawler-agent/core/index.js'
+import { createMockProvider } from '@crawler-agent/llm/index.js'
 import type { Plugin } from '@crawler-agent/runtime/index.js'
 import { createMiniHarness } from '../src/index.js'
 
@@ -109,6 +110,43 @@ describe('mini harness run controls', () => {
           retryable: false,
         }),
       )
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  it('uses the configured tool execution timeout for each tool call', async () => {
+    const slowTool: ToolDefinition = {
+      name: 'slow',
+      description: 'Wait long enough to exceed the configured test timeout.',
+      parameters: { type: 'object' },
+      async execute() {
+        await new Promise((resolve) => setTimeout(resolve, 30))
+        return { content: 'finished' }
+      },
+    }
+    const slowPlugin: Plugin = {
+      name: 'slow-test',
+      install(context) {
+        context.require(toolRegistryToken).register(slowTool)
+      },
+    }
+    const harness = await createMiniHarness({
+      provider: createMockProvider({
+        toolCall: { id: 'slow-1', name: 'slow', arguments: {} },
+        finalAnswer: () => 'done',
+      }),
+      plugins: [slowPlugin],
+      toolTimeoutMs: 5,
+    })
+
+    try {
+      const result = await harness.run('run a slow tool')
+      expect(result.status).toBe('completed')
+      expect(result.toolCalls[0]?.result).toMatchObject({
+        isError: true,
+        errorCode: 'timeout',
+      })
     } finally {
       await harness.dispose()
     }
