@@ -152,8 +152,12 @@ export interface ToolResultSource {
   readonly title?: string
   readonly url?: string
   readonly finalUrl?: string
+  readonly canonicalUrl?: string
+  readonly redirectChain?: readonly string[]
+  readonly contentDigest?: string
   readonly domain?: string
   readonly publishedAt?: string
+  readonly updatedAt?: string
   readonly snippet?: string
   readonly provider?: string
   readonly score?: number

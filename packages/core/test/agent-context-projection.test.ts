@@ -11,6 +11,50 @@ import type { AgentEventMap, LlmRequest, Provider, ToolDefinition } from '../src
 const LARGE_BODY_MARKER = 'large-provider-body-marker-'.repeat(35)
 
 describe('agent context projection', () => {
+  it('uses conservative token estimates for non-ASCII tool results in request composition', async () => {
+    let step = 0
+    const provider: Provider = {
+      async request() {
+        step++
+        if (step === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'cjk-1', name: 'websearch', arguments: { query: '中文' } }],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const searchTool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Return non-ASCII evidence.',
+      parameters: { type: 'object' },
+      execute() {
+        return { content: JSON.stringify({ text: '中文'.repeat(200) }) }
+      },
+    }
+    const registry = createToolRegistry()
+    registry.register(searchTool)
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+
+    const result = await loop.run(createSession('cjk-composition'), 'query', {
+      runId: 'cjk-composition-run',
+    })
+    const attempts =
+      result.events?.filter((event) => event.type === 'provider.attempt.started') ?? []
+    const composition = attempts[1]?.payload as
+      | { contextComposition?: { toolResults?: { bytes: number; estimatedTokens: number } } }
+      | undefined
+    const toolResults = composition?.contextComposition?.toolResults
+
+    expect(toolResults).toBeDefined()
+    expect(toolResults!.estimatedTokens).toBeGreaterThan(Math.ceil(toolResults!.bytes / 4))
+  })
+
   it('sends a budgeted deterministic projection while preserving the full session', async () => {
     const requests: LlmRequest[] = []
     let step = 0

@@ -1,4 +1,5 @@
 import type { Message, ToolMessage } from '../session/types.js'
+import { estimateTextTokens } from './token-estimate.js'
 
 export type ContextProjectionProfile = 'balanced' | 'high-recall'
 
@@ -105,7 +106,8 @@ export function projectContext(
 ): ContextProjection {
   validateOptions(options)
   const profile = options.profile ?? 'balanced'
-  const byteLimit = resolveByteLimit(options)
+  const maxBytes = options.maxBytes
+  const maxEstimatedTokens = options.maxEstimatedTokens
   const context: ProjectionContext = {
     messages,
     analyses: messages.map((message) =>
@@ -133,7 +135,7 @@ export function projectContext(
       }
       const candidate = new Map(selected)
       candidate.set(index, false)
-      if (jsonBytes(assemble(candidate, groups, projectedGroups)) <= byteLimit) {
+      if (fitsBudget(assemble(candidate, groups, projectedGroups), maxBytes, maxEstimatedTokens)) {
         selected.clear()
         for (const entry of candidate) {
           selected.set(entry[0], entry[1])
@@ -156,7 +158,7 @@ export function projectContext(
     }
     const candidate = new Map(selected)
     candidate.set(index, true)
-    if (jsonBytes(assemble(candidate, groups, projectedGroups)) <= byteLimit) {
+    if (fitsBudget(assemble(candidate, groups, projectedGroups), maxBytes, maxEstimatedTokens)) {
       selected.clear()
       for (const entry of candidate) {
         selected.set(entry[0], entry[1])
@@ -192,7 +194,7 @@ export function projectContext(
     contextComposition: {
       beforeBytes,
       afterBytes,
-      estimatedTokens: Math.ceil(afterBytes / 4),
+      estimatedTokens: estimateTextTokens(JSON.stringify(projectedMessages) ?? ''),
       omittedMessages: messages.length - projectedMessages.length,
       omittedToolCalls,
       omittedSegments,
@@ -213,14 +215,6 @@ function validateOptions(options: ContextProjectionOptions): void {
   ) {
     throw new RangeError('maxEstimatedTokens must be a positive finite number')
   }
-}
-
-function resolveByteLimit(options: ContextProjectionOptions): number {
-  const tokenBytes =
-    options.maxEstimatedTokens === undefined
-      ? Number.POSITIVE_INFINITY
-      : options.maxEstimatedTokens * 4
-  return Math.min(options.maxBytes, tokenBytes)
 }
 
 function buildGroups(context: ProjectionContext): readonly MessageGroup[] {
@@ -686,6 +680,18 @@ function truncateUtf8(input: string, maxBytes: number): string {
     bytes += characterBytes
   }
   return output
+}
+
+function fitsBudget(
+  value: unknown,
+  maxBytes: number,
+  maxEstimatedTokens: number | undefined,
+): boolean {
+  const serialized = JSON.stringify(value) ?? ''
+  if (Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+    return false
+  }
+  return maxEstimatedTokens === undefined || estimateTextTokens(serialized) <= maxEstimatedTokens
 }
 
 function jsonBytes(value: unknown): number {

@@ -410,6 +410,32 @@ describe('multi websearch backend health fan-out', () => {
     expect(third.diagnostics?.backends.map((backend) => backend.name)).toEqual(['fast', 'slow'])
   })
 
+  it('applies a per-search timeout to backend execution', async () => {
+    const slow: WebSearchClient = {
+      async search(input) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        return {
+          provider: 'slow',
+          query: input.query,
+          results: [result('https://slow.example/1')],
+        }
+      },
+    }
+    const client = new MultiWebSearchClient({
+      backends: [{ name: 'slow', client: slow, timeoutMs: 1_000 }],
+      failurePolicy: 'ignore',
+    })
+
+    const output = await client.search({ query: 'slow', timeoutMs: 5 })
+
+    expect(output.results).toEqual([])
+    expect(output.diagnostics?.backends[0]).toMatchObject({
+      name: 'slow',
+      status: 'timeout',
+      errorCode: 'timeout',
+    })
+  })
+
   it('does not turn backend latency into source credibility', async () => {
     const fast = countingBackend('fast', [result('https://fast.example/1')])
     const slow = countingBackend('slow', [result('https://slow.example/1')], 40)
@@ -434,6 +460,47 @@ describe('multi websearch backend health fan-out', () => {
       }),
     )
     expect(slowResult?.score).toBeCloseTo(1 / 61, 10)
+  })
+})
+
+describe('multi websearch source identity passthrough', () => {
+  it('normalizes canonical identity and preserves redirect, digest, and freshness metadata', async () => {
+    const digest = `sha256:${'d'.repeat(64)}`
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'identity',
+          client: backend('identity', [
+            {
+              title: 'Identity result',
+              url: 'https://EXAMPLE.com:443/article?utm_source=news',
+              redirectChain: ['https://short.example/article'],
+              contentDigest: digest,
+              domain: 'example.com',
+              publishedAt: '2025-01-01T00:00:00.000Z',
+              updatedAt: '2026-12-16T00:00:00.000Z',
+            },
+          ]),
+        },
+      ],
+      strategy: 'order',
+      freshnessWeight: 1,
+      freshnessReferenceTimeMs: Date.UTC(2026, 11, 17),
+    })
+
+    const output = await client.search({ query: 'identity' })
+
+    expect(output.results[0]).toEqual(
+      expect.objectContaining({
+        canonicalUrl: 'https://example.com/article',
+        redirectChain: ['https://short.example/article'],
+        contentDigest: digest,
+        domain: 'example.com',
+        publishedAt: '2025-01-01T00:00:00.000Z',
+        updatedAt: '2026-12-16T00:00:00.000Z',
+        freshness: expect.any(Number),
+      }),
+    )
   })
 })
 

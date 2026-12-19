@@ -38,6 +38,61 @@ describe('web search clients', () => {
     })
     expect(result.results[0]?.snippet).toBe('snippet')
   })
+
+  it('aborts DuckDuckGo requests when the configured timeout expires', async () => {
+    let observedSignal: AbortSignal | undefined
+    const fetchImpl = vi.fn((_input: URL | RequestInfo, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(
+          () => resolve(new Response('{}', { headers: { 'content-type': 'application/json' } })),
+          50,
+        )
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer)
+            reject(new DOMException('aborted', 'AbortError'))
+          },
+          { once: true },
+        )
+      })
+    })
+    const client = new DuckDuckGoClient({ fetchImpl, timeoutMs: 5 })
+
+    await expect(client.search({ query: 'slow' })).rejects.toThrow(/timed out|abort/i)
+    expect(observedSignal?.aborted).toBe(true)
+  })
+
+  it('aborts Tavily requests when the configured timeout expires', async () => {
+    let observedSignal: AbortSignal | undefined
+    const fetchImpl = vi.fn((_input: URL | RequestInfo, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined
+      return new Promise<Response>((resolve, reject) => {
+        const timer = setTimeout(
+          () =>
+            resolve(
+              new Response(JSON.stringify({ results: [] }), {
+                headers: { 'content-type': 'application/json' },
+              }),
+            ),
+          50,
+        )
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            clearTimeout(timer)
+            reject(new DOMException('aborted', 'AbortError'))
+          },
+          { once: true },
+        )
+      })
+    })
+    const client = new TavilyClient({ apiKey: 'test-key', fetchImpl, timeoutMs: 5 })
+
+    await expect(client.search({ query: 'slow' })).rejects.toThrow(/timed out|abort/i)
+    expect(observedSignal?.aborted).toBe(true)
+  })
 })
 
 describe('websearch tool', () => {
@@ -46,6 +101,7 @@ describe('websearch tool', () => {
       provider: 'multi',
       query: 'example',
       results: [{ title: 'Example', url: 'https://example.com/' }],
+      failures: ['backend down'],
       diagnostics: {
         backends: [
           {
@@ -70,10 +126,21 @@ describe('websearch tool', () => {
 
     const result = await tool.execute({ query: 'example' })
 
+    const payload = JSON.parse(result.content) as Record<string, unknown>
     expect(result).toMatchObject({
-      content: expect.stringContaining('"diagnostics"'),
-      diagnostics: output.diagnostics,
+      diagnostics: expect.objectContaining({
+        ...output.diagnostics,
+        failures: ['backend down'],
+      }),
       terminationReason: 'completed',
+    })
+    expect(payload).not.toHaveProperty('diagnostics')
+    expect(payload).not.toHaveProperty('failures')
+    expect(payload).toMatchObject({
+      provider: 'multi',
+      query: 'example',
+      results: [{ title: 'Example', url: 'https://example.com/' }],
+      recovery: { truncated: false },
     })
   })
 
@@ -155,5 +222,244 @@ describe('websearch run-scoped dedupe and budgets', () => {
       },
     })
     expect(client.search).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('websearch payload budgets and source identity', () => {
+  const digestPattern = /^sha256:[0-9a-f]{64}$/
+
+  function sampleResult(index: number, snippet: string) {
+    return {
+      title: `Result ${index}`,
+      url: `https://${index}.example/article`,
+      snippet,
+      provider: 'fake',
+      rank: index,
+    }
+  }
+
+  function artifactStore() {
+    const stored: string[] = []
+    return {
+      stored,
+      store: {
+        async put(content: string) {
+          stored.push(content)
+          return {
+            ref: `.artifacts/test/${stored.length}.txt`,
+            bytes: Buffer.byteLength(content, 'utf8'),
+            estimatedTokens: Math.ceil(Buffer.byteLength(content, 'utf8') / 4),
+            status: 'created' as const,
+            dedupeReason: 'new-content' as const,
+          }
+        },
+        async get(ref: string) {
+          const index = Number(ref.match(/(\d+)\.txt$/u)?.[1] ?? 1) - 1
+          return stored[index] ?? ''
+        },
+      },
+    }
+  }
+
+  it('declares read-only parallel-safe metadata and returns unified source identity', async () => {
+    const output = {
+      provider: 'fake',
+      query: 'node',
+      results: [
+        {
+          ...sampleResult(1, '  short\n snippet  '),
+          finalUrl: 'https://1.example/article',
+          canonicalUrl: 'https://1.example/article',
+          redirectChain: ['https://short.example/1'],
+          updatedAt: '2026-12-16T00:00:00.000Z',
+        },
+      ],
+    }
+    const tool = createWebSearchTool({ search: async () => output })
+
+    const result = await tool.execute({ query: 'node', maxResults: 5 })
+
+    expect(tool.readOnly).toBe(true)
+    expect(tool.parallelSafe).toBe(true)
+    expect(result.providerContextBytes).toBeLessThanOrEqual(6_144)
+    expect(result.diagnostics).toEqual(
+      expect.objectContaining({
+        snippetTruncated: false,
+        resultsTruncated: false,
+        recall: expect.objectContaining({ stage: 'search' }),
+      }),
+    )
+    expect(result.sources?.[0]).toEqual(
+      expect.objectContaining({
+        sourceId: expect.any(String),
+        canonicalUrl: 'https://1.example/article',
+        finalUrl: 'https://1.example/article',
+        redirectChain: ['https://short.example/1'],
+        contentDigest: expect.stringMatching(digestPattern),
+        domain: '1.example',
+        updatedAt: '2026-12-16T00:00:00.000Z',
+      }),
+    )
+    expect(result.sources?.[0]).not.toHaveProperty('publishedAt')
+    expect(result.sources?.[0]?.snippet).toBe('short snippet')
+  })
+
+  it('applies profile payload budgets and forwards matching search timeouts', async () => {
+    const output = {
+      provider: 'fake',
+      query: 'profile',
+      results: [1, 2, 3, 4, 5].map((index) => sampleResult(index, 'x'.repeat(800))),
+    }
+    const calls: Array<{ query: string; timeoutMs?: number }> = []
+    const tool = createWebSearchTool({
+      search: async (input) => {
+        calls.push({
+          query: input.query,
+          ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+        })
+        return output
+      },
+    })
+    const balancedState = createToolRunState(resolveRunBudget('balanced'))
+    const highRecallState = createToolRunState(resolveRunBudget('high-recall'))
+    const context = (runState: typeof balancedState) => ({
+      signal: new AbortController().signal,
+      timeoutMs: 10_000,
+      runState,
+    })
+
+    const balanced = await tool.execute({ query: 'profile', maxResults: 5 }, context(balancedState))
+    const highRecall = await tool.execute(
+      { query: 'profile', maxResults: 5 },
+      context(highRecallState),
+    )
+
+    expect(balanced.providerContextBytes).toBeLessThanOrEqual(4_096)
+    expect(highRecall.providerContextBytes).toBeLessThanOrEqual(8_192)
+    expect(highRecall.providerContextBytes).toBeGreaterThan(balanced.providerContextBytes)
+    expect(calls).toEqual([
+      expect.objectContaining({ query: 'profile', timeoutMs: 3_500 }),
+      expect.objectContaining({ query: 'profile', timeoutMs: 5_000 }),
+    ])
+  })
+
+  it('truncates snippets at a UTF-8 boundary without changing URLs or titles', async () => {
+    const output = {
+      provider: 'fake',
+      query: '中文',
+      results: [sampleResult(1, '中文内容ABC')],
+    }
+    const tool = createWebSearchTool(
+      { search: async () => output },
+      { maxSnippetBytes: 10, maxResultBytes: 2_000 },
+    )
+
+    const result = await tool.execute({ query: '中文', maxResults: 1 })
+    const parsed = JSON.parse(result.content) as {
+      results: Array<{ title: string; url: string; snippet: string }>
+    }
+    const transferred = parsed.results[0]
+
+    expect(transferred?.title).toBe('Result 1')
+    expect(transferred?.url).toBe('https://1.example/article')
+    expect(Buffer.byteLength(transferred?.snippet ?? '', 'utf8')).toBeLessThanOrEqual(10)
+    expect(transferred?.snippet).not.toContain('\uFFFD')
+    expect(result.diagnostics).toEqual(
+      expect.objectContaining({
+        snippetTruncated: true,
+        resultsTruncated: false,
+      }),
+    )
+    expect(result.rawResultBytes).toBe(Buffer.byteLength(JSON.stringify(output, null, 2), 'utf8'))
+    expect(result.providerContextBytes).toBe(Buffer.byteLength(result.content, 'utf8'))
+    expect(result.truncated).toBe(true)
+    expect(result.terminationReason).toBe('size-limit')
+  })
+
+  it('bounds total result bytes, records dropped recall, and stores the full result artifact', async () => {
+    const output = {
+      provider: 'fake',
+      query: 'large',
+      results: [1, 2, 3, 4, 5].map((index) =>
+        sampleResult(index, `中文snippet-${index}-`.repeat(30)),
+      ),
+    }
+    const artifacts = artifactStore()
+    const tool = createWebSearchTool(
+      { search: async () => output },
+      { maxSnippetBytes: 60, maxResultBytes: 500 },
+    )
+    const context = {
+      signal: new AbortController().signal,
+      timeoutMs: 5_000,
+      artifactStore: artifacts.store,
+    }
+
+    const result = await tool.execute({ query: 'large', maxResults: 5 }, context)
+    const parsed = JSON.parse(result.content) as {
+      results: Array<{ snippet?: string }>
+      recovery: Record<string, unknown>
+    }
+
+    expect(result.providerContextBytes).toBeLessThanOrEqual(500)
+    expect(Buffer.byteLength(result.content, 'utf8')).toBeLessThanOrEqual(500)
+    expect(parsed).not.toHaveProperty('diagnostics')
+    expect(parsed.recovery).toMatchObject({
+      truncated: true,
+      snippetTruncated: true,
+      artifactRef: '.artifacts/test/1.txt',
+      droppedResults: output.results.length - parsed.results.length,
+    })
+    expect(parsed.results.length).toBeGreaterThan(0)
+    expect(parsed.results.length).toBeLessThan(output.results.length)
+    expect(result.diagnostics).toEqual(
+      expect.objectContaining({
+        snippetTruncated: true,
+        resultsTruncated: true,
+        recall: expect.objectContaining({
+          stage: 'search',
+          droppedReasons: expect.objectContaining({
+            'result-budget': output.results.length - parsed.results.length,
+          }),
+        }),
+        resultEnvelope: expect.objectContaining({
+          artifact: expect.objectContaining({
+            status: 'created',
+            ref: '.artifacts/test/1.txt',
+          }),
+        }),
+      }),
+    )
+    expect(result.artifactRefs).toEqual(['.artifacts/test/1.txt'])
+    expect(artifacts.stored).toHaveLength(1)
+    expect(JSON.parse(artifacts.stored[0] ?? '{}')).toEqual(output)
+    expect(result.sources?.length).toBe(parsed.results.length)
+  })
+
+  it('degrades structurally when a truncated result has no artifact store', async () => {
+    const output = {
+      provider: 'fake',
+      query: 'large',
+      results: [1, 2, 3].map((index) => sampleResult(index, 'x'.repeat(400))),
+    }
+    const tool = createWebSearchTool(
+      { search: async () => output },
+      { maxSnippetBytes: 80, maxResultBytes: 500 },
+    )
+
+    const result = await tool.execute({ query: 'large', maxResults: 3 })
+
+    expect(result.isError).not.toBe(true)
+    expect(result.providerContextBytes).toBeLessThanOrEqual(500)
+    expect(result.truncated).toBe(true)
+    expect(result.diagnostics).toEqual(
+      expect.objectContaining({
+        snippetTruncated: true,
+        resultsTruncated: true,
+        resultEnvelope: expect.objectContaining({
+          artifact: expect.objectContaining({ status: 'unavailable' }),
+        }),
+      }),
+    )
   })
 })

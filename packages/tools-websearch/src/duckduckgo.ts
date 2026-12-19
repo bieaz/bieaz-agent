@@ -3,6 +3,7 @@ import type { WebSearchClient, WebSearchInput, WebSearchOutput } from './types.j
 export interface DuckDuckGoClientOptions {
   readonly fetchImpl?: typeof fetch
   readonly baseUrl?: string
+  readonly timeoutMs?: number
 }
 
 interface DuckDuckGoTopic {
@@ -31,9 +32,26 @@ export class DuckDuckGoClient implements WebSearchClient {
     url.searchParams.set('format', 'json')
     url.searchParams.set('no_html', '1')
     const fetchImpl = this.options.fetchImpl ?? fetch
-    const response = await fetchImpl(url)
-    if (!response.ok) {
-      throw new Error(`DuckDuckGo request failed: HTTP ${response.status}`)
+    const timeoutMs = resolveTimeout(input.timeoutMs, this.options.timeoutMs)
+    const controller = new AbortController()
+    let timedOut = false
+    const timer = setTimeout(() => {
+      timedOut = true
+      controller.abort()
+    }, timeoutMs)
+    let response: Response
+    try {
+      response = await fetchImpl(url, { signal: controller.signal })
+      if (!response.ok) {
+        throw new Error(`DuckDuckGo request failed: HTTP ${response.status}`)
+      }
+    } catch (error) {
+      if (timedOut) {
+        throw new Error(`DuckDuckGo request timed out after ${timeoutMs}ms`, { cause: error })
+      }
+      throw error
+    } finally {
+      clearTimeout(timer)
     }
     const data = (await response.json()) as DuckDuckGoResponse
     const results: WebSearchOutput['results'] = []
@@ -65,4 +83,18 @@ export class DuckDuckGoClient implements WebSearchClient {
       results: results.slice(0, Math.max(1, Math.min(input.maxResults ?? 5, 10))),
     }
   }
+}
+
+function resolveTimeout(
+  inputTimeoutMs: number | undefined,
+  optionTimeoutMs: number | undefined,
+): number {
+  const option =
+    optionTimeoutMs !== undefined && Number.isFinite(optionTimeoutMs) && optionTimeoutMs > 0
+      ? Math.max(1, Math.floor(optionTimeoutMs))
+      : 5_000
+  if (inputTimeoutMs === undefined || !Number.isFinite(inputTimeoutMs) || inputTimeoutMs <= 0) {
+    return option
+  }
+  return Math.min(option, Math.max(1, Math.floor(inputTimeoutMs)))
 }

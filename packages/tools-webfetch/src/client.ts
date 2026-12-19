@@ -6,10 +6,14 @@ import { parse } from 'node-html-parser'
 import { Agent, fetch as undiciFetch, type Response as UndiciResponse } from 'undici'
 import { WebFetchError } from './errors.js'
 import { extractContent } from './extract.js'
+import { classifyWebFetchFailure } from './failure-policy.js'
 import { parseLinks } from './parse.js'
 import { defaultResolveHostname, resolveSafeAddress, type ResolvedAddress } from './security.js'
+import { detectContentKind, projectStructuredContent } from './structured-content.js'
 import type {
+  FetchedLink,
   FetchedPage,
+  StructuredContentSummary,
   WebFetchClientOptions,
   WebFetchDependencies,
   WebFetchDiagnosticStatus,
@@ -21,6 +25,9 @@ import type {
 export interface WebFetchInput {
   readonly url: string
   readonly maxBytes?: number
+  readonly softMaxBytes?: number
+  readonly maxResponseBytes?: number
+  readonly allowPartial?: boolean
   readonly timeoutMs?: number
   readonly maxRedirects?: number
   readonly requestGuard?: WebFetchRequestGuard
@@ -29,8 +36,17 @@ export interface WebFetchInput {
 const DEFAULT_USER_AGENT = 'crawler-agent/0.1'
 const DEFAULT_MAX_REDIRECTS = 5
 const DEFAULT_MAX_BYTES = 1_000_000
+const DEFAULT_MAX_RESPONSE_BYTES = 2_000_000
 const DEFAULT_TIMEOUT_MS = 5000
-const DEFAULT_ALLOWED_CONTENT_TYPES = ['text/html', 'application/xhtml+xml']
+const DEFAULT_ALLOWED_CONTENT_TYPES = [
+  'text/html',
+  'application/xhtml+xml',
+  'application/json',
+  'text/plain',
+  'text/csv',
+  'application/xml',
+  'text/xml',
+]
 
 export class WebFetchClient {
   private readonly fetchImpl: WebFetchFunction
@@ -39,6 +55,7 @@ export class WebFetchClient {
   private readonly timeoutMs: number
   private readonly maxRedirects: number
   private readonly maxBytes: number
+  private readonly maxResponseBytes: number
   private readonly allowedContentTypes: readonly string[]
 
   constructor(options: WebFetchClientOptions = {}) {
@@ -48,11 +65,18 @@ export class WebFetchClient {
     this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     this.maxRedirects = options.maxRedirects ?? DEFAULT_MAX_REDIRECTS
     this.maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES
+    this.maxResponseBytes =
+      options.maxResponseBytes ??
+      (options.maxBytes !== undefined ? options.maxBytes : DEFAULT_MAX_RESPONSE_BYTES)
     this.allowedContentTypes = options.allowedContentTypes ?? DEFAULT_ALLOWED_CONTENT_TYPES
   }
 
   async fetchPage(input: WebFetchInput): Promise<FetchedPage> {
-    const maxBytes = input.maxBytes ?? this.maxBytes
+    const allowPartial = input.allowPartial === true
+    const softMaxBytes = allowPartial ? normalizeOptionalLimit(input.softMaxBytes) : undefined
+    const maxBytes = allowPartial
+      ? (normalizeOptionalLimit(input.maxResponseBytes) ?? this.maxResponseBytes)
+      : (normalizeOptionalLimit(input.maxBytes) ?? this.maxBytes)
     const timeoutMs = input.timeoutMs ?? this.timeoutMs
     const maxRedirects =
       input.maxRedirects === undefined || !Number.isFinite(input.maxRedirects)
@@ -65,6 +89,7 @@ export class WebFetchClient {
     let rawBytes = 0
     let parseInputBytes = 0
     let parsedBytes = 0
+    let hardLimitExceeded = false
     let current = ''
     const controller = new AbortController()
     const timer = setTimeout(() => controller.abort(), timeoutMs)
@@ -160,43 +185,105 @@ export class WebFetchClient {
             )
           }
           const declaredLength = Number(response.headers.get('content-length') ?? '0')
+          let declaredLengthExceeded = false
           if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
-            await cancelBody(response)
-            throw new WebFetchError(
-              'response-too-large',
-              `response exceeds size limit: ${declaredLength} bytes`,
-            )
+            if (!allowPartial) {
+              await cancelBody(response)
+              throw new WebFetchError(
+                'response-too-large',
+                `response exceeds size limit: ${declaredLength} bytes`,
+              )
+            }
+            declaredLengthExceeded = true
           }
 
           const downloadStartedAt = performance.now()
-          const bodyBytes = await readBodyWithLimit(response, maxBytes, controller.signal)
+          const readResult = await readBodyWithLimit(
+            response,
+            maxBytes,
+            controller.signal,
+            allowPartial,
+          )
           durations.download += Math.max(0, performance.now() - downloadStartedAt)
-          rawBytes = bodyBytes.byteLength
+          const bodyBytes = readResult.bytes
+          hardLimitExceeded = declaredLengthExceeded || readResult.exceeded
+          rawBytes = readResult.totalBytes
           parseInputBytes = bodyBytes.byteLength
 
           const parseStartedAt = performance.now()
           const body = decodeBody(bodyBytes, contentType)
-          const metadata = extractMetadata(body)
-          const text = extractContent({ html: body })
-          const links = parseLinks({ html: body, baseUrl: url.toString() })
+          const contentKind = detectContentKind(contentType)
+          const softLimitExceeded =
+            softMaxBytes !== undefined &&
+            (bodyBytes.byteLength > softMaxBytes || declaredLength > softMaxBytes)
+          const partial = hardLimitExceeded || softLimitExceeded
+          const truncationReason = hardLimitExceeded
+            ? 'hard-size-limit'
+            : softLimitExceeded
+              ? 'soft-size-limit'
+              : undefined
+          let metadata: ExtractedMetadata = {}
+          let text = ''
+          let links: readonly FetchedLink[] = []
+          let structuredSummary: StructuredContentSummary | undefined
+          if (contentKind === 'html') {
+            const parseLimit = Math.max(1_000_000, body.length)
+            metadata = extractMetadata(body)
+            text = extractContent({ html: body, maxHtmlLength: parseLimit })
+            links = parseLinks({
+              html: body,
+              baseUrl: url.toString(),
+              maxHtmlLength: parseLimit,
+            })
+          } else {
+            const projection = projectStructuredContent(contentKind, body)
+            if (!projection.valid) {
+              if (!hardLimitExceeded) {
+                throw new WebFetchError(
+                  'parse-error',
+                  `failed to parse ${contentKind} content: ${projection.parseError ?? 'invalid content'}`,
+                )
+              }
+              text = body
+              structuredSummary = { kind: contentKind }
+            } else {
+              text = projection.text
+              structuredSummary = projection.summary
+            }
+          }
           durations.parse += Math.max(0, performance.now() - parseStartedAt)
           parsedBytes = Buffer.byteLength(text, 'utf8')
 
-          const status: WebFetchDiagnosticStatus = !isSuccessful
-            ? 'http-error'
-            : bodyBytes.byteLength === 0
-              ? 'empty-body'
-              : 'succeeded'
+          const status: WebFetchDiagnosticStatus = hardLimitExceeded
+            ? 'response-too-large'
+            : !isSuccessful
+              ? 'http-error'
+              : bodyBytes.byteLength === 0
+                ? 'empty-body'
+                : 'succeeded'
+          const failure =
+            status === 'succeeded' ? undefined : classifyWebFetchFailure(status, response.status)
+          const contentDigest = createContentDigest(bodyBytes)
           const page: FetchedPage = {
             finalUrl: url.toString(),
             status: response.status,
             ...(contentType !== undefined ? { contentType } : {}),
             contentLength: bodyBytes.byteLength,
             body,
-            html: body,
+            ...(contentKind === 'html' ? { html: body } : {}),
             text,
             links,
-            artifactRef: createArtifactRef(bodyBytes),
+            artifactRef: `webfetch:${contentDigest}`,
+            contentDigest,
+            contentKind,
+            ...(partial
+              ? {
+                  partial: true,
+                  truncated: true,
+                  ...(truncationReason === undefined ? {} : { truncationReason }),
+                }
+              : {}),
+            ...(structuredSummary === undefined ? {} : { structuredSummary }),
             ...metadata,
             redirects: visited.slice(0, -1),
             diagnostics: createWebFetchDiagnostics({
@@ -204,6 +291,21 @@ export class WebFetchClient {
               ...(status === 'succeeded' ? {} : { errorCode: status }),
               statusCode: response.status,
               ...(contentType === undefined ? {} : { contentType }),
+              contentKind,
+              ...(failure === undefined
+                ? {}
+                : {
+                    failureKind: failure.failureKind,
+                    retryable: failure.retryable,
+                    actionHint: failure.actionHint,
+                  }),
+              ...(partial
+                ? {
+                    partial: true,
+                    truncated: true,
+                    ...(truncationReason === undefined ? {} : { truncationReason }),
+                  }
+                : {}),
               redirectCount: Math.max(0, visited.length - 1),
               rawBytes,
               parseInputBytes,
@@ -230,13 +332,21 @@ export class WebFetchClient {
           ? createTimeoutError(timeoutMs, error)
           : error
       if (normalized instanceof WebFetchError) {
+        const statusCode = normalized.diagnostics?.statusCode ?? latestStatusCode
+        const failure = classifyWebFetchFailure(normalized.code, statusCode)
         throw withDiagnostics(
           normalized,
           createWebFetchDiagnostics({
             status: normalized.code,
             errorCode: normalized.code,
-            ...(latestStatusCode === undefined ? {} : { statusCode: latestStatusCode }),
+            ...(statusCode === undefined ? {} : { statusCode }),
             ...(latestContentType === undefined ? {} : { contentType: latestContentType }),
+            ...(latestContentType === undefined
+              ? {}
+              : { contentKind: detectContentKind(latestContentType) }),
+            failureKind: failure.failureKind,
+            retryable: failure.retryable,
+            actionHint: failure.actionHint,
             redirectCount: Math.max(0, visited.length - 1),
             rawBytes,
             parseInputBytes,
@@ -245,11 +355,15 @@ export class WebFetchClient {
           }),
         )
       }
+      const failure = classifyWebFetchFailure('network-error')
       throw withDiagnostics(
         new WebFetchError('network-error', errorMessage(normalized), { cause: normalized }),
         createWebFetchDiagnostics({
           status: 'network-error',
           errorCode: 'network-error',
+          failureKind: failure.failureKind,
+          retryable: failure.retryable,
+          actionHint: failure.actionHint,
           redirectCount: Math.max(0, visited.length - 1),
           rawBytes,
           parseInputBytes,
@@ -295,19 +409,28 @@ async function cancelBody(response: UndiciResponse): Promise<void> {
   }
 }
 
+interface LimitedBodyRead {
+  readonly bytes: Uint8Array
+  readonly exceeded: boolean
+  readonly totalBytes: number
+}
+
 async function readBodyWithLimit(
   response: UndiciResponse,
   maxBytes: number,
   signal: AbortSignal,
-): Promise<Uint8Array> {
+  allowPartial: boolean,
+): Promise<LimitedBodyRead> {
   if (!response.body) {
     if (signal.aborted) throw new Error('request aborted')
-    return new Uint8Array()
+    return { bytes: new Uint8Array(), exceeded: false, totalBytes: 0 }
   }
 
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
   let totalBytes = 0
+  let keptBytes = 0
+  let exceeded = false
   const onAbort = (): void => {
     void reader.cancel().catch(() => undefined)
   }
@@ -323,14 +446,26 @@ async function readBodyWithLimit(
       const { done, value } = await reader.read()
       if (done) break
       totalBytes += value.byteLength
-      if (totalBytes > maxBytes) {
+      const remaining = maxBytes - keptBytes
+      if (value.byteLength <= remaining) {
+        chunks.push(value)
+        keptBytes += value.byteLength
+        continue
+      }
+      if (remaining > 0) {
+        chunks.push(value.subarray(0, remaining))
+        keptBytes += remaining
+      }
+      if (!allowPartial) {
         await reader.cancel().catch(() => undefined)
         throw new WebFetchError(
           'response-too-large',
           `response exceeds size limit: ${totalBytes} bytes`,
         )
       }
-      chunks.push(value)
+      exceeded = true
+      await reader.cancel().catch(() => undefined)
+      break
     }
   } finally {
     signal.removeEventListener('abort', onAbort)
@@ -340,13 +475,13 @@ async function readBodyWithLimit(
     throw new Error('request aborted')
   }
 
-  const body = new Uint8Array(totalBytes)
+  const body = new Uint8Array(keptBytes)
   let offset = 0
   for (const chunk of chunks) {
     body.set(chunk, offset)
     offset += chunk.byteLength
   }
-  return body
+  return { bytes: body, exceeded, totalBytes }
 }
 
 function normalizeUrl(rawUrl: string): string {
@@ -401,6 +536,13 @@ function createWebFetchDiagnostics(input: {
   readonly errorCode?: WebFetchDiagnosticStatus
   readonly statusCode?: number
   readonly contentType?: string
+  readonly contentKind?: WebFetchDiagnostics['contentKind']
+  readonly failureKind?: WebFetchDiagnostics['failureKind']
+  readonly retryable?: boolean
+  readonly actionHint?: string
+  readonly partial?: boolean
+  readonly truncated?: boolean
+  readonly truncationReason?: string
   readonly redirectCount: number
   readonly rawBytes: number
   readonly parseInputBytes: number
@@ -419,6 +561,13 @@ function createWebFetchDiagnostics(input: {
     ...(input.errorCode === undefined ? {} : { errorCode: input.errorCode }),
     ...(input.statusCode === undefined ? {} : { statusCode: input.statusCode }),
     ...(input.contentType === undefined ? {} : { contentType: input.contentType }),
+    ...(input.contentKind === undefined ? {} : { contentKind: input.contentKind }),
+    ...(input.failureKind === undefined ? {} : { failureKind: input.failureKind }),
+    ...(input.retryable === undefined ? {} : { retryable: input.retryable }),
+    ...(input.actionHint === undefined ? {} : { actionHint: input.actionHint }),
+    ...(input.partial === undefined ? {} : { partial: input.partial }),
+    ...(input.truncated === undefined ? {} : { truncated: input.truncated }),
+    ...(input.truncationReason === undefined ? {} : { truncationReason: input.truncationReason }),
     redirectCount: input.redirectCount,
     rawBytes: input.rawBytes,
     parseInputBytes: input.parseInputBytes,
@@ -437,8 +586,15 @@ function withDiagnostics(error: WebFetchError, diagnostics: WebFetchDiagnostics)
   })
 }
 
-function createArtifactRef(bytes: Uint8Array): string {
-  return `webfetch:sha256:${createHash('sha256').update(bytes).digest('hex')}`
+function createContentDigest(bytes: Uint8Array): string {
+  return `sha256:${createHash('sha256').update(bytes).digest('hex')}`
+}
+
+function normalizeOptionalLimit(value: number | undefined): number | undefined {
+  if (value === undefined || !Number.isFinite(value)) {
+    return undefined
+  }
+  return Math.max(0, Math.floor(value))
 }
 
 function throwIfTimedOut(signal: AbortSignal, timeoutMs: number): void {

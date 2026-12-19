@@ -11,7 +11,7 @@ import type {
 } from '@crawler-agent/core/index.js'
 import { getArtifact, listArtifactRefs, putArtifact, removeArtifact } from './artifacts.js'
 import { RunStoreError } from './errors.js'
-import { createRunTrace, isRunTrace, serializeRunTrace } from './trace.js'
+import { createLegacyRunTrace, createRunTrace, isRunTrace, serializeRunTrace } from './trace.js'
 import type {
   ArtifactCleanupResult,
   JsonlRunStore,
@@ -287,7 +287,14 @@ async function loadRun(runsRoot: string, runId: string): Promise<StoredRun> {
   assertConsistentRun(runId, session.id, sessionRecords, events, result)
 
   const expectedTrace = createRunTrace({ runId, sessionRecords, result })
-  const trace = await loadTraceFile(paths.trace, runId, result.sessionId, expectedTrace)
+  const legacyExpectedTrace = createLegacyRunTrace({ runId, sessionRecords, result })
+  const trace = await loadTraceFile(
+    paths.trace,
+    runId,
+    result.sessionId,
+    expectedTrace,
+    legacyExpectedTrace,
+  )
 
   return {
     runId,
@@ -304,6 +311,7 @@ async function loadTraceFile(
   runId: string,
   sessionId: string,
   expectedTrace: RunTrace,
+  legacyExpectedTrace: RunTrace,
 ): Promise<RunTrace> {
   let traceText: string
   try {
@@ -322,7 +330,10 @@ async function loadTraceFile(
     throw new RunStoreError('invalid-record', `trace.json for run ${runId} is malformed`, { cause })
   }
 
-  if (!isRunTrace(trace, runId, sessionId) || !isDeepStrictEqual(trace, expectedTrace)) {
+  if (
+    !isRunTrace(trace, runId, sessionId) ||
+    (!isDeepStrictEqual(trace, expectedTrace) && !isDeepStrictEqual(trace, legacyExpectedTrace))
+  ) {
     throw new RunStoreError(
       'invalid-record',
       `trace.json for run ${runId} is not a faithful derivation of authoritative files`,
@@ -606,10 +617,31 @@ function isToolResultSource(value: unknown): boolean {
   ) {
     return false
   }
+  if (
+    (value.canonicalUrl !== undefined && !isHttpUrl(value.canonicalUrl)) ||
+    (value.redirectChain !== undefined &&
+      (!Array.isArray(value.redirectChain) || !value.redirectChain.every(isHttpUrl))) ||
+    (value.contentDigest !== undefined && !isContentDigest(value.contentDigest)) ||
+    (value.updatedAt !== undefined && !isTimestamp(value.updatedAt))
+  ) {
+    return false
+  }
   return (
     (value.score === undefined || isFiniteNumber(value.score)) &&
     (value.rank === undefined || isNonNegativeInteger(value.rank))
   )
+}
+
+function isHttpUrl(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    return false
+  }
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:'
+  } catch {
+    return false
+  }
 }
 
 function isStringArray(value: unknown): value is readonly string[] {

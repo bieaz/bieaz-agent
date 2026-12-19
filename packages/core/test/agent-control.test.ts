@@ -9,8 +9,15 @@ import {
   createToolRuntime,
   ProviderRequestError,
   resolveRunBudget,
+  resolveToolProfileBudget,
 } from '../src/index.js'
-import type { AgentCheckpoint, AgentEventMap, Provider, ToolDefinition } from '../src/index.js'
+import type {
+  AgentCheckpoint,
+  AgentEventMap,
+  LlmRequest,
+  Provider,
+  ToolDefinition,
+} from '../src/index.js'
 
 const echoTool: ToolDefinition = {
   name: 'echo',
@@ -420,6 +427,7 @@ describe('agent run budgets, dedupe, and read-only parallelism', () => {
         budget: {
           profile: 'high-recall',
           limits: { ...highRecall.limits, maxSearches: 3, maxFetches: 2 },
+          toolProfile: resolveToolProfileBudget('high-recall'),
         },
       }),
     )
@@ -1033,11 +1041,13 @@ describe('bounded retrieval and partial finalization', () => {
   it('attempts exactly one tool-free final synthesis after retrieval budget exhaustion', async () => {
     let providerCalls = 0
     const finalRequestToolCounts: number[] = []
+    const finalRequests: LlmRequest[] = []
     const provider: Provider = {
       async request(request) {
         providerCalls++
         if (request.tools.length === 0) {
           finalRequestToolCounts.push(0)
+          finalRequests.push(request)
           return { type: 'final', content: 'best effort from available evidence' }
         }
         return {
@@ -1064,6 +1074,11 @@ describe('bounded retrieval and partial finalization', () => {
 
     expect(providerCalls).toBe(3)
     expect(finalRequestToolCounts).toEqual([0])
+    expect(finalRequests).toHaveLength(1)
+    expect(finalRequests[0]?.messages.at(-1)).toMatchObject({
+      role: 'system',
+      content: expect.stringContaining('Do not call any tools'),
+    })
     expect(result.status).toBe('completed')
     expect(result.answer).toBe('best effort from available evidence')
     expect(result.partial).toBe(true)
@@ -1146,5 +1161,302 @@ describe('bounded retrieval and partial finalization', () => {
       }),
     )
     expect((result.evidence?.omitted.bytes ?? 0) > 0).toBe(true)
+  })
+
+  it('does not spend retrieval rounds on parse or extract operations on existing snapshots', async () => {
+    let providerCalls = 0
+    let extractCalls = 0
+    const extractTool: ToolDefinition = {
+      name: 'extract_content',
+      description: 'Extract from an existing snapshot.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        extractCalls++
+        return { content: JSON.stringify({ matched: true, text: 'snapshot evidence' }) }
+      },
+    }
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          return { type: 'final', content: 'unexpected tool-free finalization' }
+        }
+        if (providerCalls === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'search-1', name: 'websearch', arguments: { query: 'alpha' } }],
+          }
+        }
+        if (providerCalls === 2) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: 'fetch-1',
+                name: 'fetch_page',
+                arguments: { url: 'https://evidence.example/alpha' },
+              },
+            ],
+          }
+        }
+        if (providerCalls === 3) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: 'extract-1',
+                name: 'extract_content',
+                arguments: { snapshotId: 'snap-1', selector: 'body' },
+              },
+            ],
+          }
+        }
+        return { type: 'final', content: 'done after extraction' }
+      },
+    }
+
+    const result = await createRetrievalLoop(
+      [
+        createSearchFixtureTool(() => undefined),
+        createFetchFixtureTool(() => undefined),
+        extractTool,
+      ],
+      provider,
+    ).run(createSession('extract-round'), 'research', {
+      runId: 'extract-round-run',
+      maxRetrievalRounds: 2,
+      maxSteps: 10,
+    })
+
+    expect(providerCalls).toBe(4)
+    expect(extractCalls).toBe(1)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('done after extraction')
+    expect(result.partial).not.toBe(true)
+  })
+})
+
+describe('task 14 mixed read-only parallelism and evidence identity', () => {
+  it('runs websearch alongside fetch_page while serializing same-host fetches', async () => {
+    let active = 0
+    let maxActive = 0
+    let sameHostActive = 0
+    let maxSameHostActive = 0
+    const websearch: ToolDefinition = {
+      name: 'websearch',
+      description: 'Search fixture.',
+      readOnly: true,
+      parallelSafe: true,
+      parameters: { type: 'object' },
+      async execute() {
+        active++
+        maxActive = Math.max(maxActive, active)
+        await new Promise((resolve) => setTimeout(resolve, 25))
+        active--
+        return { content: 'search result' }
+      },
+    }
+    const fetchPage: ToolDefinition = {
+      name: 'fetch_page',
+      description: 'Fetch fixture.',
+      readOnly: true,
+      parallelSafe: true,
+      parameters: {
+        type: 'object',
+        properties: { url: { type: 'string' } },
+        required: ['url'],
+      },
+      async execute(input) {
+        const host = new URL(String(input.url)).host
+        active++
+        maxActive = Math.max(maxActive, active)
+        if (host === 'same.example') {
+          sameHostActive++
+          maxSameHostActive = Math.max(maxSameHostActive, sameHostActive)
+        }
+        await new Promise((resolve) => setTimeout(resolve, host === 'same.example' ? 20 : 5))
+        if (host === 'same.example') {
+          sameHostActive--
+        }
+        active--
+        return { content: `fetched:${String(input.url)}` }
+      },
+    }
+    const provider: Provider = {
+      async request() {
+        if (providerCalls++ === 0) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              { id: 'search-1', name: 'websearch', arguments: { query: 'topic' } },
+              {
+                id: 'fetch-same-1',
+                name: 'fetch_page',
+                arguments: { url: 'https://same.example/a' },
+              },
+              {
+                id: 'fetch-same-2',
+                name: 'fetch_page',
+                arguments: { url: 'https://same.example/b' },
+              },
+              {
+                id: 'fetch-other',
+                name: 'fetch_page',
+                arguments: { url: 'https://other.example/c' },
+              },
+            ],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    let providerCalls = 0
+
+    const result = await createRunLoop([websearch, fetchPage], provider).run(
+      createSession('mixed-parallel'),
+      'research',
+      {
+        runId: 'mixed-parallel-run',
+        budgetOverride: { maxParallelReadOnlyCalls: 2 },
+      },
+    )
+
+    expect(result.status).toBe('completed')
+    expect(maxActive).toBe(2)
+    expect(maxSameHostActive).toBe(1)
+    expect(result.toolCalls.map((record) => record.call.id)).toEqual([
+      'search-1',
+      'fetch-same-1',
+      'fetch-same-2',
+      'fetch-other',
+    ])
+  })
+
+  it('uses ToolResult.contentDigest when a fetch payload omits it', async () => {
+    const digest = `sha256:${'e'.repeat(64)}`
+    const url = 'https://fallback.example/article'
+    const fetchPage: ToolDefinition = {
+      name: 'fetch_page',
+      description: 'Fetch fixture with result metadata digest.',
+      readOnly: true,
+      parallelSafe: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: JSON.stringify({ finalUrl: url, title: 'Fallback page' }),
+          contentDigest: digest,
+        }
+      },
+    }
+    let requests = 0
+    const provider: Provider = {
+      async request() {
+        requests++
+        if (requests === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'fetch-1', name: 'fetch_page', arguments: { url } }],
+          }
+        }
+        return { type: 'final', content: 'digest evidence' }
+      },
+    }
+
+    const result = await createRunLoop([fetchPage], provider).run(
+      createSession('digest-fallback'),
+      'fetch',
+      { runId: 'digest-fallback-run' },
+    )
+
+    expect(result.evidence?.sources).toEqual([
+      expect.objectContaining({
+        url,
+        finalUrl: url,
+        canonicalUrl: url,
+        contentDigest: digest,
+      }),
+    ])
+  })
+
+  it('merges search and fetch evidence across canonical, final, URL, and digest identity', async () => {
+    const digest = `sha256:${'c'.repeat(64)}`
+    const searchUrl = 'https://EXAMPLE.com:443/article?utm_source=news'
+    const finalUrl = 'https://example.com/article'
+    const websearch: ToolDefinition = {
+      name: 'websearch',
+      description: 'Search fixture with structured source metadata.',
+      readOnly: true,
+      parallelSafe: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: JSON.stringify({
+            provider: 'fixture',
+            query: 'alpha',
+            results: [{ title: 'Search article', url: searchUrl }],
+          }),
+          sources: [
+            {
+              sourceId: 'search:article',
+              title: 'Search article',
+              url: searchUrl,
+              publishedAt: '2026-12-01T00:00:00.000Z',
+            },
+          ],
+        }
+      },
+    }
+    const fetchPage: ToolDefinition = {
+      name: 'fetch_page',
+      description: 'Fetch fixture with unified identity fields.',
+      readOnly: true,
+      parallelSafe: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: JSON.stringify({
+            finalUrl,
+            title: 'Fetched article',
+            contentDigest: digest,
+            redirects: ['https://short.example/x', finalUrl],
+          }),
+        }
+      },
+    }
+    let requests = 0
+    const provider: Provider = {
+      async request() {
+        requests++
+        if (requests === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              { id: 'search-1', name: 'websearch', arguments: { query: 'alpha' } },
+              { id: 'fetch-1', name: 'fetch_page', arguments: { url: searchUrl } },
+            ],
+          }
+        }
+        return { type: 'final', content: 'merged evidence' }
+      },
+    }
+
+    const result = await createRunLoop([websearch, fetchPage], provider).run(
+      createSession('source-merge'),
+      'research',
+      { runId: 'source-merge-run' },
+    )
+
+    expect(result.evidence?.sources).toHaveLength(1)
+    expect(result.evidence?.sources[0]).toMatchObject({
+      sourceId: 'search:article',
+      title: 'Search article',
+      finalUrl,
+      canonicalUrl: finalUrl,
+      redirectChain: ['https://short.example/x', finalUrl],
+      contentDigest: digest,
+      domain: 'example.com',
+      publishedAt: '2026-12-01T00:00:00.000Z',
+    })
   })
 })

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { estimateTextTokens, fitTextToTokenBudget } from '../context/token-estimate.js'
 import type {
   CreateToolResultOptions,
   ProcessToolResultOptions,
@@ -36,7 +37,10 @@ export function createToolResult(
   const duplicateMatch = options.deduplicator?.classify(input.content, digest)
   const maxBytes = effectiveLimit(options.maxBytes, duplicateMatch)
   const maxEstimatedTokens = effectiveLimit(options.maxEstimatedTokens, duplicateMatch)
-  const byteLimit = combinedByteLimit(maxBytes, maxEstimatedTokens)
+  const fitted = fitTextToTokenBudget(input.content, {
+    ...(maxBytes === undefined ? {} : { maxBytes }),
+    ...(maxEstimatedTokens === undefined ? {} : { maxEstimatedTokens }),
+  })
   const timeLimit = normalizeLimit(options.maxTimeMs)
   const timeLimitReached =
     timeLimit !== undefined && normalizeElapsed(options.elapsedMs ?? 0) >= timeLimit
@@ -49,8 +53,8 @@ export function createToolResult(
     content = ''
     truncated = true
     terminationReason = 'time-limit'
-  } else if (byteLimit !== undefined && rawResultBytes > byteLimit) {
-    content = truncateUtf8(input.content, byteLimit)
+  } else if (fitted.truncated) {
+    content = fitted.text
     truncated = true
     terminationReason = 'size-limit'
   } else {
@@ -60,7 +64,7 @@ export function createToolResult(
   }
 
   const providerContextBytes = Buffer.byteLength(content, 'utf8')
-  const estimatedTokens = Math.ceil(providerContextBytes / 4)
+  const estimatedTokens = estimateTextTokens(content)
   const contentSummary = summarizeContent(
     normalizedContent,
     options.maxSummaryBytes ?? DEFAULT_SUMMARY_BYTES,
@@ -254,20 +258,6 @@ function effectiveLimit(
     return limit
   }
   return Math.floor(limit / 2)
-}
-
-function combinedByteLimit(
-  maxBytes: number | undefined,
-  maxEstimatedTokens: number | undefined,
-): number | undefined {
-  const tokenByteLimit = maxEstimatedTokens === undefined ? undefined : maxEstimatedTokens * 4
-  if (maxBytes === undefined) {
-    return tokenByteLimit
-  }
-  if (tokenByteLimit === undefined) {
-    return maxBytes
-  }
-  return Math.min(maxBytes, tokenByteLimit)
 }
 
 function truncateUtf8(content: string, maxBytes: number): string {

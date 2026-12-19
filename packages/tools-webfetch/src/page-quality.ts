@@ -1,4 +1,5 @@
 import { parse, NodeType, type HTMLElement, type Node } from 'node-html-parser'
+import type { WebFetchContentKind } from './types.js'
 
 export type PageQualityStatus =
   'ok' | 'empty' | 'captcha' | 'anti-bot' | 'login-required' | 'http-error'
@@ -26,6 +27,29 @@ const ANTI_BOT_PATTERNS = [
 
 const SHORT_PAGE_TEXT_LIMIT = 1_500
 const SHORT_LOGIN_TEXT_LIMIT = 1_200
+
+export function classifyStructuredContentQuality(input: {
+  readonly status: number
+  readonly text: string
+  readonly kind: WebFetchContentKind
+}): PageQuality {
+  if (!Number.isFinite(input.status) || input.status < 200 || input.status >= 300) {
+    return {
+      status: 'http-error',
+      reason: `HTTP status ${String(input.status)}`,
+    }
+  }
+  if (input.text.trim().length === 0) {
+    return {
+      status: 'empty',
+      reason: `Empty ${input.kind} content`,
+    }
+  }
+  return {
+    status: 'ok',
+    reason: `Structured ${input.kind} content`,
+  }
+}
 
 export function classifyPageQuality(input: ClassifyPageQualityInput): PageQuality {
   if (!Number.isFinite(input.status) || input.status < 200 || input.status >= 300) {

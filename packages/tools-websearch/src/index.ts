@@ -11,9 +11,16 @@ export type {
   WebSearchFallbackReason,
   WebSearchInput,
   WebSearchOutput,
+  WebSearchResultEnvelope,
+  WebSearchResultEnvelopeArtifact,
   WebSearchResultItem,
+  WebSearchToolOptions,
 } from './types.js'
-export { createWebSearchTool } from './tool.js'
+export {
+  createWebSearchTool,
+  DEFAULT_WEBSEARCH_MAX_RESULT_BYTES,
+  DEFAULT_WEBSEARCH_MAX_SNIPPET_BYTES,
+} from './tool.js'
 export type {
   MultiWebSearchClientOptions,
   WebSearchBackend,

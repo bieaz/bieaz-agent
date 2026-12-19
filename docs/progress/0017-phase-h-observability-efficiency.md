@@ -1,7 +1,8 @@
 # 阶段 H：可观测性与执行质量
 
-> 日期：2026-12-17
-> 状态：H1 产品主路径已完成；H2 进行中（Task 7–11 已完成；Task 13–14 已补入计划，准备并行开发）；Runner/Bench 适配已跳过并留待真实接入时恢复
+> 日期：2026-12-19
+> 状态：H1 产品主路径已完成；H2 进行中（Task 7–11、13–16 已完成；Task 12 正式对照待执行）；
+> Runner/Bench 适配已恢复
 > 计划：
 > [`docs/superpowers/plans/2026-12-14-phase-h-observability-efficiency.md`](../superpowers/plans/2026-12-14-phase-h-observability-efficiency.md)
 
@@ -10,10 +11,10 @@
 
 ## 进度总览
 
-| 分步 | 名称               | 状态                                            |
-| ---- | ------------------ | ----------------------------------------------- |
-| H1   | 可观测性与运行证据 | 产品主路径完成                                  |
-| H2   | 执行效率与检索质量 | 进行中（Task 7–11 完成；Task 13–14 扩展已补入） |
+| 分步 | 名称               | 状态                                                    |
+| ---- | ------------------ | ------------------------------------------------------- |
+| H1   | 可观测性与运行证据 | 产品主路径完成                                          |
+| H2   | 执行效率与检索质量 | 进行中（Task 7–11、13–16 完成；Task 12 正式对照待执行） |
 
 ## 开始前决策记录
 
@@ -46,11 +47,17 @@
 15. Runner 适配器只服务外部 harness-bench 的进程、协议和输出格式转换，不属于产品运行路径；用户已
     决定跳过 Task 5，不安装、不合并该分支。跳过不影响搜索、工具调用、Task/Run 执行、
     Session/Events/Result 持久化或 RunStore trace；后续确实需要跑 Harness Bench 时再恢复。
+16. 用户后续为运行 `benchmarks/harness-bench` 和 `benchmarks/README.md` 要求恢复 Task 5；Runner
+    适配已在工作区恢复，后续以 Task 12 准备记录为准（覆盖第 15 条的初始跳过决定）。
+17. 2026-12-19 先补齐本阶段当前日志并把 Task 15–16 写入实施计划，不据此宣称两项完成；待
+    Task 15–16 实现和验证完成后，再补写本进度日志。
+18. 2026-12-19 Task 15–16 已完成并通过全量检查；本日志已补写两项收口记录，下一步进入 Task 12
+    正式对照。
 
 ## H1：可观测性与运行证据
 
-状态：产品主路径已完成。Task 1–4 和 Task 6 的非 Runner 验收已完成；Task 5（Runner 适配器）按用户
-决定跳过，留待真实 Harness Bench 接入时恢复。
+状态：产品主路径已完成。Task 1–4 和 Task 6 的非 Runner 验收已完成；Task 5（Runner 适配器）初始按
+用户决定跳过，后为 Harness Bench 接入在工作区恢复，详见 Task 12 前置开发记录。
 
 ### 目标
 
@@ -346,7 +353,7 @@ packages/core/test/agent-loop.test.ts` 通过（1 个测试文件、23 个测试
 ### H2 扩展：Task 13–14（2026-12-17 依据测试报告补入）
 
 2026-12-17 的 8 场景真实测试暴露出 Task 7–11 未覆盖或仍不充分的缺口。经核对，以下问题已补入
-实施计划，但尚未实现：
+实施计划并完成实现：
 
 - Task 13（P0，`packages/tools-webfetch/**`）：大页面可恢复抓取（软/硬预算、部分快照、artifact 与
   章节定向提取）、`application/json`/文本/CSV/XML 安全读取、确定性失败与可重试失败区分、`extract_content`
@@ -363,20 +370,184 @@ packages/core/test/agent-loop.test.ts` 通过（1 个测试文件、23 个测试
 不属于 H2 扩展的事项：来源冲突判定、引用验证、claim ledger、研究记忆仍属于独立 Research 方案；TUI
 非交互 EOF 退出码属于测试基础设施/阶段 I，不在 H2 修改 `apps/tui`。
 
+**Task 13/14 收口记录（2026-12-17）**
+
+- Task 13 已完成：`fetch_page` 支持软/硬预算、部分快照、artifact、JSON/XML/CSV/文本结构化读取和
+  `parallelSafe`；`extract_content` 支持定向提取并在无匹配时返回结构化失败，确定性/可重试失败语义
+  已区分。`packages/tools-webfetch/test` 8 个测试文件、126 个测试通过，类型检查和格式检查通过。
+- Task 14 已完成：`ToolResultSource` 已扩展 canonical/final/redirect/contentDigest/updatedAt 身份字段；
+  Agent 证据与 RunStore trace 统一合并搜索和抓取来源，并保留旧记录和旧版 trace 的加载兼容；`websearch`
+  默认使用 480 字节 snippet 与 6,144 字节结果预算，超预算写入完整 artifact，并声明
+  `readOnly`/`parallelSafe`，支持可选新鲜度权重。
+- 收口验证：全量 `npm run check` 通过（Prettier、14 个 workspace 类型检查、51 个测试文件/483 个测试、
+  14 个 workspace 构建全部通过）；离线 T1/T5–T7/T8 机制诊断通过，覆盖真实 `websearch` + `fetch_page`
+  并行、规范化 URL 去重、大页面恢复、结构化内容、载荷预算和 `extract_content` 无匹配失败。
+- Task 12 的正式同 Bench、同模型、同网络前后对照及 30% 降幅门槛尚未执行；当前结果仅作为机制诊断，
+  不能替代正式验收结论；Runner/harness-bench 接口、baseline worktree 和本地工具准备已完成。
+
+### H2 扩展：Task 15–16（2026-12-19 补入并完成）
+
+2026-12-18 的 `phase-h-v1` optimized/balanced 本地结果和本轮复核显示，Task 13–14 之后仍有五类通用
+效率问题：Provider 可见工具内容仍重复携带 diagnostics/recall 等审计元数据；`balanced` 与
+`high-recall` 尚未真正改变搜索/抓取载荷预算；空 `?` URL 去重键不一致；Token 估算和非 ASCII 预算
+偏乐观；以及大 JSON/文本/CSV/XML 已抓取后缺少按路径/范围恢复的定向提取。Task 15 和 Task 16 已按计划
+完成实现、回归测试和全量检查；Task 12 仍保持为二者完成后的最终对照门。
+
+**Task 15：H2 检索载荷与上下文效率收口（已完成）**
+
+- 新增 `packages/core/src/context/token-estimate.ts` 与 `tool-profile-budget.ts`：实现保守 Token 估算
+  （ASCII 4 字节/Token、非 ASCII 码点 1 Token）、UTF-8 安全预算截断，以及 `balanced` / `high-recall`
+  的搜索、抓取、segment/navigation 和超时配置；未提供 profile 的直接调用保留兼容默认值；
+- `websearch` 的 Provider `content` 已移除 diagnostics、backends、sourceIds、recall 和 resultEnvelope，
+  只保留有界 results（标题/URL/snippet）与紧凑 recovery（截断、artifactRef、droppedResults）；完整
+  审计信息继续写入 `ToolResult.diagnostics`，来源身份仍保留在 `ToolResult.sources`；
+- `fetch_page` 的 Provider `content` 已移除 diagnostics、recall、redirects、contentLength、contentType、
+  og 字段等审计元数据，只保留 `pageQuality.status`、snapshot/artifact/segment/navigation 恢复信息、
+  有界正文与结构化摘要；总内容受 `maxFetchPayloadBytes` 限制，segment/navigation 数量受 profile 控制；
+  `ToolResult.diagnostics` 保留完整 pageQuality、redirects、内容类型和 `recalls`（同时保留兼容的
+  `recall` 字段供 trace 解析）；
+- 修复 `canonicalizeToolUrl` 对空 `?` 的规范化：空查询分隔符与无 `?` URL 使用同一去重 key，非空 query
+  和签名参数保持不变；
+- Token 估算已统一接入上下文投影、工具结果预算、ToolExecutor、Agent 请求组成和搜索/抓取结果输出；
+  Provider 报告 usage 仍是权威值，未知 usage 不伪装为 0；
+- 搜索与抓取请求超时已落到真实 Abort 路径（DuckDuckGo、Tavily、Bing RSS、MultiWebSearch 及 Runner
+  后端），`balanced` profile 的抓取超时上限会真正约束 fetch_page；
+- `MiniHarness` / Runner 增加 `toolNames` 与 `CRAWLER_AGENT_TOOL_NAMES` 白名单，默认保留全部工具；
+  `agent.started` 与 RunStore trace 记录解析后的 `toolProfile`，旧记录缺少该字段仍可加载；本轮未对
+  benchmark 数据、评分器或 harness-bench 二进制做任何特判或修改；
+- 验证：Token/URL/context/tool/agent/search/fetch/TUI/Runner 相关测试全部通过；具体全量结果见下方
+  收口验证。
+
+**Task 16：大 JSON/文本/CSV/XML 定向提取与范围恢复（已完成）**
+
+- 新增 `packages/tools-webfetch/src/range-extraction.ts`：支持 JSON `$`、`.key`、`['key']`、`[index]` 路径
+  与数组 item 范围恢复；文本 1-based 行范围、0-based UTF-8 字节范围、关键词窗口；CSV 逻辑记录行范围
+  （支持引号内换行与表头）；XML 简单元素路径（0-based 同名索引）；
+- 字节边界会向合法 UTF-8 边界调整并标记 `adjusted`，输出受 `maxBytes` 约束；成功结果提供 `range`、
+  `truncated`、`hasMore`、`nextRange`、`recoveryRef` 和 `nextRecoveryRef`，未命中/越界/非法路径/空提取
+  返回结构化失败，不静默返回空成功；
+- `PageSnapshotCache` 增加 `getRawContent`（`getRawHtml` 保持兼容别名）；`extract_content` 从已有
+  `snapshotId` 或 `artifactRef` + `contentKind` 读取原始内容，不重新发起网络请求；缓存淘汰后可通过
+  artifact 恢复，缺少 artifact store/类型/内容时返回结构化错误；
+- `extract_content` 新参数覆盖 JSON/文本/CSV/XML 定向提取、`maxBytes` 与 continuation 字段；定向结果
+  使用有界 JSON 信封，完整 diagnostics/匹配元数据保留在 `ToolResult.diagnostics`；未指定定向参数的
+  非 HTML 调用仍保持有界全文提取兼容行为；
+- 测试覆盖 Node.js release index 形状的 JSON 路径与分页、Unicode 文本行/字节/关键词窗口、CSV 引号内
+  换行与表头、XML 路径、缺失路径结构化失败、artifactRef 回退无重新抓取和输出预算；
+- 验证：`packages/tools-webfetch/test` 9 个测试文件、138 个测试通过；全量检查结果见下。
+
+**Task 15–16 收口验证与边界**
+
+- 全量 `npm run check` 通过：Prettier、14 个 workspace 类型检查、56 个测试文件/522 个测试、14 个
+  workspace 构建全部通过；
+- 本轮完成的是代码、单元/集成测试和全量回归；未重新执行真实模型 `phase-h-v1`、未运行官方
+  `benchmarks/harness-bench` 的 baseline/optimized 对照，也未运行 `websearch-bench@v2`，因此尚未宣称
+  实际 Token/耗时降幅或 30% 门槛达成；
+- 当前修改仍未提交、未推送、未合并；下一步先进入 Task 12 的机制诊断和正式前后对照，再根据原始
+  trace 审核 Token、耗时、召回、正确率、`output_error === 0` 和未知 usage。
+
+### Task 12：H2 前后对照与阶段验收（准备阶段完成，正式跑分待执行）
+
+**Task 12 前置开发与准备（2026-12-17）**
+
+- Runner Task 5 适配已恢复并落地到 `apps/runner/**`：
+  - 增加 `parseRunnerResult` / `output_error` 协议解析，按 `benchmarks/README.md` 允许 `<hb_result>`
+    标记外普通日志，同时拒绝重复、不成对标记和标记内混入日志；
+  - Runner 通过 `DeepSeekProvider` 的非流式 `request` 路径调用 `/chat/completions`，不启用 SSE，兼容
+    Harness Bench 模型网关；临时 `--key` 只作为请求凭据，不写入 stdout、stderr、trace 或结果文件；
+  - 通过一次性临时 RunStore 取得 H1 公开 `RunTrace`，Runner trace 每行带 `schemaVersion: 1`，并用
+    `context` 记录保留 `providerAttempts`、`contextComposition`、`recall` 等字段及原始类型；JSONL 的
+    `seq`、`turn`、`time`、`role`、工具记录按本地 Harness Bench README 与二进制校验规则构造，正式
+    preflight 仍待执行；
+  - Runner 搜索已改为组合产品 `MultiWebSearchClient`（Tavily 有 Key 时启用，Bing RSS / DuckDuckGo
+    作为后端），不再绕过 Task 9/11/14 的后端健康、融合、来源排序和 snippet 预算路径；
+  - Runner 通过 `CRAWLER_AGENT_BUDGET_PROFILE=balanced|high-recall` 选择通用预算档位，六参数 CLI 协议
+    不变；`RunnerHarnessOptions` 同时保留 `budgetProfile` / `budgetOverride` 透传；
+  - 新增 `apps/runner/package.json` 并纳入 workspace，`@crawler-agent/run-store` 依赖与 TS project
+    reference 已补齐；Runner 文档记录非流式网关、代理/CA 环境继承、搜索组合和预算档位配置；
+- 为 Task 12 建立独立 baseline worktree：
+  - 路径 `/home/bieaz/crawler-agent-baseline`；
+  - HEAD 为 `e44fbed`（H1 + H2 Task 7–8），仅额外应用 Runner `feat/runner-bench-adapter` 基础、
+    `toolTimeoutMs` 和同一份 Runner Task 5 协议/trace 适配，不带入 Task 9–14 产品改动；
+  - baseline worktree 已完成 `npm ci`、workspace build 和 Runner typecheck，关键搜索/协议/trace/harness
+    测试抽样通过；其 Runner 改动仍未提交，正式跑分前需记录 dirty 文件或 patch hash；
+- 新增本地通用评测工具 `benchmarks/local-bench/`（`evaluate.ts`、`run-local.ts` 及测试），用于按 `--dataset` 逐题调用
+  `benchmarks/phase-h-v1/cases.jsonl`、保存 trace/stdout/stderr、计算 `must_include_groups` /
+  `must_not_include` 机械结果和 Token/耗时汇总；不修改 `cases.jsonl`、`gold.jsonl`、`manifest.json`。
+  工具单元测试通过，fake-runner 协议 smoke 通过；随后已完成一次真实模型的 optimized/balanced 本地运行，结果见下方
+  `phase-h-v1` 运行记录；
+- 已核对本地 `benchmarks/harness-bench` 主测试接口：
+  - 实际二进制为 `benchmarks/harness-bench`，版本 `3e6b2dd06eeb99f8`，SHA-256
+    `823d5f13ef1b7b6187fded49047f3a2604dbea98489e2085c78955de80c22342`；
+  - 使用 `HARNESS_BENCH_HOME=/home/bieaz/.harness-bench/runner` 执行 `list` 成功，当前可见
+    `websearch-bench@v2`（15 题）和 `websearch-bench@v1`（5 题）；
+  - 该二进制保持未跟踪、不提交 Git；正式跑分前只记录路径、版本或 hash；
+- Task 12 计划已更新：baseline 固定为 `e44fbed` + 同一 Runner 适配层；官方 Harness Bench 负责正式
+  性能与 `output_error` 门槛，`phase-h-v1` 作为产品专项/回归测试集；指标口径明确为同题配对、错误率、
+  unknown usage 和重复运行方差分别记录；
+- 验证：当前主工作区 Runner 测试 **7 个测试文件、25 个测试通过**；全量 `npm run check` 通过（14 个
+  workspace 类型检查、53 个测试文件/490 个测试、14 个 workspace 构建）；baseline worktree build/typecheck
+  通过；未发现 `benchmarks/harness-bench` 被加入 Git。
+
+**`phase-h-v1` 真实模型运行记录（2026-12-18，optimized / balanced）**
+
+- 运行入口：`benchmarks/local-bench/run-local.ts`（`--dataset benchmarks/phase-h-v1`）；
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2026-12-18-optimized-balanced-r2`；
+- Runner：`apps/runner/bin/crawler-agent-runner`；
+- 模型配置：本地 `.env` 的 DeepSeek 兼容端点，`deepseek-chat`，`CRAWLER_AGENT_BUDGET_PROFILE=balanced`；
+- 首轮诊断（已完成但未作为验收数据）：
+  - 20/20 completed、`output_error=0`，但 12/20 的最终答案直接包含 `<｜｜DSML｜｜ calls>` 工具调用文本；
+  - DSML 文本被 AgentLoop 当成最终答案，机械规则仅 6/20；
+  - 同时发现严格 Harness trace 不能携带额外 H1 字段，因此本地工具改为从 Runner 临时 `run-store/<runId>/trace.json`
+    读取 H1 `providerAttempts`、`usage`、`toolCalls` 和 `recall`，不污染 Harness trace；
+- 已完成的代码修复：
+  - `DeepSeekProvider` 在缺少原生 `tool_calls` 时，将完整的 DSML calls 块解析为 `ToolCall[]`，并解码参数类型/实体；
+  - `parse_links` / `extract_content` 不再消耗 `maxRetrievalRounds`，它们只处理已获取快照；
+  - 无工具最终请求追加临时的系统指令，明确禁止再次调用工具；该指令不写入 Session；
+  - 上述行为均补充了失败先行的单元/集成测试；
+- 修复后有效结果：
+  - **20/20 completed，0 failed，0 cancelled，0 max-steps-reached，0 `output_error`**；
+  - 机械规则通过 **12/20**（首轮 6/20），`must_not_include` 违规 **0**；
+  - unknown usage **0**；总 Token **292,440**，中位 Token **15,360.5**（输入中位 14,568，输出中位 728）；
+  - 中位墙钟 **9,812ms**，总墙钟 **227,231ms**；工具调用 **65** 次，Provider attempts **70** 次；
+  - 分类机械通过：chinese-internet 4/5、internet-folklore 3/6、registry 2/3、structured-data 1/3、web-spec 2/3；
+  - 剩余 8 个机械未通过题（`h2-v1-01/02/05/07/10/13/14/19`）均已完成且无协议错误；其中包括
+    结构化内容截断/定向提取受限、搜索结果召回不足、时间敏感快照漂移和机械词面匹配差异，不能仅凭
+    mechanical hint 判定语义失败，需按 `gold.jsonl` rubric 做人工/LLM 评分；
+- 当前边界：该结果只是 **optimized balanced 的本地专项运行**，不是官方 `harness-bench` 对照，也不是
+  baseline/high-recall 结果；尚未据此宣称 30% 性能降幅或最终准确率结论。
+
+**当前未完成项**
+
+- 尚未执行 `benchmarks/harness-bench` 的正式 `run`/preflight，因此没有新的官方 baseline/optimized
+  `run_id`、原始 trace、Token/耗时对照或 `output_error === 0` 结论；
+- 尚未执行官方 `harness-bench` 的 baseline/optimized 对照；`websearch-bench@v2` 等用户确认后再跑，
+  当前也未宣称 30% 降幅；
+- `phase-h-v1` 尚未执行 baseline 和 optimized `high-recall` 对照；当前已有的 optimized/balanced 结果
+  早于 Task 15–16，不能作为本轮优化后的验收数据；
+- baseline worktree 与当前主工作区均保留未提交 Runner/产品改动，正式跑分前必须记录两侧
+  `git rev-parse HEAD`、dirty 文件或 patch hash；Task 15 的 Runner-only 变更也必须同步到 baseline，
+  不能把脏工作区当成可复现基线。
+
 ### 未包含内容与下一步
 
-- H2 的 Task 7–11 已全部完成；Task 13–14 扩展已补入计划，尚未实现；Task 12 的正式前后对照与 Bench
-  验收需在 Task 13–14 完成且 Runner Task 5 恢复后补齐；
-- H2 效果验收仍需使用 H1 trace 建立同环境基线，再验证 Token、耗时、召回和正确率变化；
-- 当前修改仍未提交、未推送、未合并，是否提交由用户明确决定。
+- H2 的 Task 7–11、13–16 已完成并记录；Task 12 的正式 baseline/optimized、高召回和官方
+  `harness-bench` 对照待执行；
+- Runner 与 `benchmarks/harness-bench` 接口已恢复，baseline worktree 已建立，本地
+  `benchmarks/local-bench/` 已备好；Task 15–16 后的性能收益仍需通过 Task 12 的原始 trace 和答案评分验证；
+- 正式验收仍需使用同 Bench、同模型、同网络，并分别记录 `balanced` / `high-recall`、Token、耗时、
+  召回、正确率、unknown usage、失败样本和重复运行方差；
+- 当前修改仍未提交、未推送、未合并，是否提交由用户明确决定；`benchmarks/harness-bench` 保持未跟踪、
+  不提交，`websearch-bench@v2` 仍需用户确认后再运行。
 
 ## 下一步
 
 1. 保持当前 H1/H2 未提交改动；是否提交由用户明确决定，不执行合并或推送；
-2. 按计划并行开发 Task 13 和 Task 14：Task 13 负责 `packages/tools-webfetch/**`，Task 14 负责
-   Core/RunStore/WebSearch 域；Task 14 先落共享 `ToolResultSource` 契约，双方按文件所有权避免冲突；
-3. Task 13/14 完成后，先运行全量 `npm run check` 和 T1–T8 机制诊断复测，再恢复 Runner Task 5 并执行
-   Task 12 的同 Bench/同模型/同网络正式前后对照；
-4. 阶段 H 关闭前更新 `docs/current-status.md`、路线图、架构和 release checklist 记录；
+2. 进入 Task 12：先同步 baseline worktree 的 Runner-only Task 15 适配并记录两侧提交/dirty 状态，
+   再按用户确认执行 `phase-h-v1` baseline/high-recall 和官方 `benchmarks/harness-bench` 的
+   baseline/optimized 对照（`websearch-bench@v2` 未经确认不运行）；
+3. 按同题配对口径审核 30% 门槛、`output_error === 0`、正确率和召回，保留每题原始 trace、错误分类
+   和评分数据；不能把 unknown usage 当成 0；
+4. 通过 H2 硬门槛后再更新 `docs/current-status.md`、路线图、架构和 release checklist，并关闭阶段 H；
 5. 后续优化必须先用同模型、同网络、同 Bench 的前后 trace 验证 Token、耗时和正确率变化，不引入 Bench
    特判。

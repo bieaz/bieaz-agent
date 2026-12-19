@@ -270,7 +270,7 @@ function toLlmResponse(data: DeepSeekResponse): LlmResponse {
   if (message.tool_calls !== undefined && !Array.isArray(message.tool_calls)) {
     throw invalidResponse('DeepSeek response contained invalid tool calls')
   }
-  const calls = (message.tool_calls ?? []).map((call, index) => {
+  const nativeCalls = (message.tool_calls ?? []).map((call, index) => {
     if (
       !isObject(call) ||
       !isObject(call.function) ||
@@ -285,20 +285,92 @@ function toLlmResponse(data: DeepSeekResponse): LlmResponse {
       arguments: safeJson(call.function.arguments),
     }
   })
+  const dsmlCalls =
+    nativeCalls.length === 0 && typeof message.content === 'string'
+      ? parseDsmlToolCalls(message.content)
+      : undefined
+  const calls = dsmlCalls ?? nativeCalls
+  const content =
+    dsmlCalls !== undefined ? '' : typeof message.content === 'string' ? message.content : ''
   const usage = parseUsage(data.usage)
   if (calls.length > 0) {
     return {
       type: 'tool-calls',
-      content: typeof message.content === 'string' ? message.content : '',
+      content,
       toolCalls: calls,
       ...(usage === undefined ? {} : { usage }),
     }
   }
   return {
     type: 'final',
-    content: typeof message.content === 'string' ? message.content : '',
+    content,
     ...(usage === undefined ? {} : { usage }),
   }
+}
+
+let dsmlCallSequence = 0
+
+function parseDsmlToolCalls(content: string): LlmResponseToolCall[] | undefined {
+  const trimmed = content.trim()
+  const block = /^<｜｜DSML｜｜ calls>\s*([\s\S]*?)\s*<\/｜｜DSML｜｜ calls>$/u.exec(trimmed)
+  if (block === null) {
+    return undefined
+  }
+  const calls: LlmResponseToolCall[] = []
+  for (const invoke of (block[1] ?? '').matchAll(
+    /<｜｜DSML｜｜ invoke name="([^"]+)">([\s\S]*?)<\/｜｜DSML｜｜ invoke>/gu,
+  )) {
+    const name = invoke[1]?.trim() ?? ''
+    if (name.length === 0) {
+      continue
+    }
+    const args: Record<string, unknown> = {}
+    for (const parameter of (invoke[2] ?? '').matchAll(
+      /<｜｜DSML｜｜ parameter name="([^"]+)"(?: string="(true|false)")?>([\s\S]*?)<\/｜｜DSML｜｜ parameter>/gu,
+    )) {
+      const parameterName = parameter[1]?.trim() ?? ''
+      if (parameterName.length === 0) {
+        continue
+      }
+      const rawValue = decodeXmlEntities(parameter[3] ?? '').trim()
+      args[parameterName] = parameter[2] === 'false' ? parseJsonValue(rawValue) : rawValue
+    }
+    calls.push({
+      id: `call_dsml_${++dsmlCallSequence}`,
+      name,
+      arguments: args,
+    })
+  }
+  return calls.length === 0 ? undefined : calls
+}
+
+interface LlmResponseToolCall {
+  readonly id: string
+  readonly name: string
+  readonly arguments: Record<string, unknown>
+}
+
+function parseJsonValue(value: string): unknown {
+  try {
+    return JSON.parse(value) as unknown
+  } catch {
+    return value
+  }
+}
+
+function decodeXmlEntities(value: string): string {
+  return value
+    .replace(/&#x([0-9a-f]+);/giu, (_match, hex: string) =>
+      String.fromCodePoint(Number.parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/gu, (_match, decimal: string) =>
+      String.fromCodePoint(Number.parseInt(decimal, 10)),
+    )
+    .replace(/&quot;/gu, '"')
+    .replace(/&apos;/gu, "'")
+    .replace(/&lt;/gu, '<')
+    .replace(/&gt;/gu, '>')
+    .replace(/&amp;/gu, '&')
 }
 
 interface DeepSeekStreamChunk {

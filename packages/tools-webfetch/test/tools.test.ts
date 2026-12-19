@@ -228,15 +228,14 @@ describe('webfetch tools', () => {
       expect(payload.segmentIndex.byKind[kind]).toBeGreaterThan(0)
     }
     expect(payload.artifactRef).toMatch(/^webfetch:sha256:/)
-    expect(payload.pageQuality).toMatchObject({ status: 'ok' })
-    expect(payload.recall.fetch).toMatchObject({
-      stage: 'fetch',
-      discoveredCount: 1,
-      retainedCount: 1,
-    })
-    expect(payload.recall.extract).toMatchObject({ stage: 'extract' })
-    expect(payload.recall.context).toMatchObject({ stage: 'context' })
-    expect(payload.recall.fetch.droppedReasons).toEqual({})
+    expect(payload.pageQuality).toEqual({ status: 'ok' })
+    expect(payload).not.toHaveProperty('diagnostics')
+    expect(payload).not.toHaveProperty('recall')
+    expect(payload).not.toHaveProperty('redirects')
+    expect(payload).not.toHaveProperty('contentLength')
+    expect(payload).not.toHaveProperty('contentType')
+    expect(payload).not.toHaveProperty('ogTitle')
+    expect(payload).not.toHaveProperty('ogImage')
     expect(payload.truncated).toBe(false)
     expect(payload).not.toHaveProperty('html')
     expect(payload).not.toHaveProperty('body')
@@ -247,10 +246,106 @@ describe('webfetch tools', () => {
     expect(execution.result.segmentRefs?.length).toBeGreaterThan(0)
     expect(execution.result.diagnostics).toMatchObject({
       snapshotId: payload.snapshotId,
-      recall: expect.objectContaining({ stage: 'fetch' }),
+      pageQuality: { status: 'ok' },
+      recall: expect.objectContaining({
+        stage: 'fetch',
+        discoveredCount: 1,
+        retainedCount: 1,
+      }),
+      recalls: {
+        fetch: expect.objectContaining({ stage: 'fetch' }),
+        extract: expect.objectContaining({ stage: 'extract' }),
+        context: expect.objectContaining({ stage: 'context' }),
+      },
     })
     expect(execution.result.truncated).toBe(false)
     expect(execution.result.terminationReason).toBe('completed')
+  })
+
+  it('applies balanced and high-recall payload budgets to fetch_page content', async () => {
+    const links = Array.from(
+      { length: 20 },
+      (_, index) => `<a href="/link-${index}">Link ${index}</a>`,
+    ).join('')
+    const sections = Array.from(
+      { length: 30 },
+      (_, index) =>
+        `<section id="section-${index}"><h2>Heading ${index}</h2><p>${'中文内容'.repeat(160)}</p></section>`,
+    ).join('')
+    const html = `<html><head><title>Profile page</title></head><body><nav>${links}</nav><main><h1>Profile</h1>${sections}</main></body></html>`
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn(async () => htmlResponse(html)),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache({ maxEntries: 2, maxBytes: 2_000_000 })
+    const tool = createFetchPageTool(client, { snapshotCache: cache })
+    const executor = createToolExecutor(
+      (() => {
+        const registry = createToolRegistry()
+        registry.register(tool)
+        return registry
+      })(),
+    )
+
+    const balancedState = createToolRunState(resolveRunBudget('balanced'))
+    const highRecallState = createToolRunState(resolveRunBudget('high-recall'))
+    const balancedExecution = await executor.execute(
+      {
+        id: 'fetch-balanced',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/profile-page' },
+      },
+      { runState: balancedState },
+    )
+    const highExecution = await executor.execute(
+      {
+        id: 'fetch-high',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/profile-page' },
+      },
+      { runState: highRecallState },
+    )
+    const balanced = JSON.parse(balancedExecution.result.content) as Record<string, any>
+    const high = JSON.parse(highExecution.result.content) as Record<string, any>
+
+    expect(balancedExecution.result.providerContextBytes).toBeLessThanOrEqual(8_192)
+    expect(highExecution.result.providerContextBytes).toBeLessThanOrEqual(16_384)
+    expect(highExecution.result.providerContextBytes).toBeGreaterThan(
+      balancedExecution.result.providerContextBytes,
+    )
+    expect(balanced.segmentIndex.returnedSegments).toBeLessThanOrEqual(12)
+    expect(high.segmentIndex.returnedSegments).toBeGreaterThan(
+      balanced.segmentIndex.returnedSegments,
+    )
+    expect(balanced.navigation.links.length).toBeLessThanOrEqual(8)
+    expect(high.navigation.links.length).toBeGreaterThan(balanced.navigation.links.length)
+    expect(balanced).not.toHaveProperty('diagnostics')
+    expect(balanced).not.toHaveProperty('recall')
+  })
+
+  it('caps fetch requests to the profile timeout budget', async () => {
+    const timeouts: Array<number | undefined> = []
+    const client = {
+      async fetchPage(input: { readonly timeoutMs?: number }) {
+        timeouts.push(input.timeoutMs)
+        return {
+          finalUrl: 'https://example.com/profile-timeout',
+          status: 200,
+          contentType: 'text/html',
+          body: '<html><body><main><p>ok</p></main></body></html>',
+          redirects: [],
+        }
+      },
+    } as unknown as WebFetchClient
+    const tool = createFetchPageTool(client)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    await tool.execute(
+      { url: 'https://example.com/profile-timeout' },
+      { signal: new AbortController().signal, timeoutMs: 20_000, runState },
+    )
+
+    expect(timeouts).toEqual([7_500])
   })
 
   it('shares one snapshot across preset fetch, link parsing, and content extraction', async () => {
@@ -351,10 +446,9 @@ describe('webfetch tools', () => {
     })
     const payload = JSON.parse(execution.result.content) as Record<string, any>
 
-    expect(payload.recall.context.discoveredCount).toBe(Buffer.byteLength(bodyText, 'utf8'))
-    expect(payload.recall.context.retainedCount).toBeLessThan(
-      payload.recall.context.discoveredCount,
-    )
+    const recall = (execution.result.diagnostics as Record<string, any>).recalls.context
+    expect(recall.discoveredCount).toBe(Buffer.byteLength(bodyText, 'utf8'))
+    expect(recall.retainedCount).toBeLessThan(recall.discoveredCount)
     expect(payload.textTruncated).toBe(true)
   })
 
@@ -381,10 +475,9 @@ describe('webfetch tools', () => {
     expect(Buffer.byteLength(payload.text, 'utf8')).toBeLessThanOrEqual(80)
     expect(payload.textTruncated).toBe(true)
     expect(payload.truncated).toBe(true)
-    expect(payload.recall.context.discoveredCount).toBeGreaterThan(
-      payload.recall.context.retainedCount,
-    )
-    expect(payload.recall.context.droppedReasons).toHaveProperty('content-budget')
+    const recall = (execution.result.diagnostics as Record<string, any>).recalls.context
+    expect(recall.discoveredCount).toBeGreaterThan(recall.retainedCount)
+    expect(recall.droppedReasons).toHaveProperty('content-budget')
     expect(execution.result.content).not.toContain('secretsecret')
     expect(Buffer.byteLength(execution.result.content, 'utf8')).toBeLessThan(5_000)
     expect(execution.result.truncated).toBe(true)
@@ -427,12 +520,14 @@ describe('webfetch tools', () => {
       })
       const payload = JSON.parse(execution.result.content) as Record<string, any>
 
-      expect(payload.pageQuality).toMatchObject({
+      expect(payload.pageQuality).toEqual({ status: expectedStatus })
+      const diagnostics = execution.result.diagnostics as Record<string, any>
+      expect(diagnostics.pageQuality).toMatchObject({
         status: expectedStatus,
         reason: expect.any(String),
       })
-      expect(payload.recall.fetch.retainedCount).toBe(0)
-      expect(Object.keys(payload.recall.fetch.droppedReasons).length).toBeGreaterThan(0)
+      expect(diagnostics.recall.retainedCount).toBe(0)
+      expect(Object.keys(diagnostics.recall.droppedReasons).length).toBeGreaterThan(0)
     },
   )
 })

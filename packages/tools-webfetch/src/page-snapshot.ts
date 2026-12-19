@@ -1,14 +1,26 @@
 import { createHash } from 'node:crypto'
-import { classifyPageQuality, type PageQuality } from './page-quality.js'
+import {
+  classifyPageQuality,
+  classifyStructuredContentQuality,
+  type PageQuality,
+} from './page-quality.js'
 import { extractContent } from './extract.js'
 import { parseLinks } from './parse.js'
 import {
   buildSegmentIndex,
+  emptySegmentIndex,
   recoverSegmentHtml,
   type Segment,
   type SegmentIndex,
 } from './segment-index.js'
-import type { FetchedLink, FetchedPage, WebFetchDiagnostics } from './types.js'
+import { detectContentKind, projectStructuredContent } from './structured-content.js'
+import type {
+  FetchedLink,
+  FetchedPage,
+  StructuredContentSummary,
+  WebFetchContentKind,
+  WebFetchDiagnostics,
+} from './types.js'
 
 const DEFAULT_MAX_ENTRIES = 4
 const DEFAULT_MAX_BYTES = 4_000_000
@@ -18,6 +30,7 @@ export interface PageSnapshotFetchRequest {
   readonly maxBytes?: number
   readonly timeoutMs?: number
   readonly maxRedirects?: number
+  readonly allowPartial?: boolean
 }
 
 export type PageSnapshotLoader = (request: PageSnapshotFetchRequest) => Promise<FetchedPage>
@@ -35,6 +48,12 @@ export interface PageSnapshot {
   readonly text: string
   readonly links: readonly FetchedLink[]
   readonly artifactRef?: string
+  readonly contentDigest?: string
+  readonly contentKind: WebFetchContentKind
+  readonly partial?: boolean
+  readonly truncated?: boolean
+  readonly truncationReason?: string
+  readonly structuredSummary?: StructuredContentSummary
   readonly redirects: readonly string[]
   readonly diagnostics?: WebFetchDiagnostics
   readonly pageQuality: PageQuality
@@ -104,9 +123,20 @@ export class PageSnapshotCache {
     const loadPromise = (async () => {
       const page = await loader(normalizedRequest)
       const rawHtml = page.html ?? page.body
+      const contentKind = page.contentKind ?? detectContentKind(page.contentType)
       const snapshotId = snapshotIdForKey(key)
-      const segmentIndex = buildSegmentIndex({ html: rawHtml, snapshotId })
-      const snapshot = createSnapshot(page, normalizedRequest, snapshotId, rawHtml, segmentIndex)
+      const segmentIndex =
+        contentKind === 'html'
+          ? buildSegmentIndex({ html: rawHtml, snapshotId })
+          : emptySegmentIndex()
+      const snapshot = createSnapshot(
+        page,
+        normalizedRequest,
+        snapshotId,
+        rawHtml,
+        contentKind,
+        segmentIndex,
+      )
       if (this.generation === generation) {
         this.store(key, snapshot, rawHtml)
       }
@@ -132,13 +162,17 @@ export class PageSnapshotCache {
     return entry.snapshot
   }
 
-  getRawHtml(snapshotId: string): string | undefined {
+  getRawContent(snapshotId: string): string | undefined {
     const entry = this.findBySnapshotId(snapshotId)
     if (entry === undefined) {
       return undefined
     }
     this.refresh(entry.key, entry)
     return entry.rawHtml
+  }
+
+  getRawHtml(snapshotId: string): string | undefined {
+    return this.getRawContent(snapshotId)
   }
 
   resolveRecoveryRef(recoveryRef: string): PageSnapshotRecovery | undefined {
@@ -246,6 +280,7 @@ function normalizeRequest(request: PageSnapshotFetchRequest): PageSnapshotFetchR
     ...(request.maxBytes === undefined ? {} : { maxBytes: request.maxBytes }),
     ...(request.timeoutMs === undefined ? {} : { timeoutMs: request.timeoutMs }),
     ...(request.maxRedirects === undefined ? {} : { maxRedirects: request.maxRedirects }),
+    ...(request.allowPartial === undefined ? {} : { allowPartial: request.allowPartial }),
   }
 }
 
@@ -267,6 +302,7 @@ function snapshotKey(request: PageSnapshotFetchRequest): string {
     request.maxBytes ?? null,
     request.timeoutMs ?? null,
     request.maxRedirects ?? null,
+    request.allowPartial ?? null,
   ])
 }
 
@@ -279,11 +315,26 @@ function createSnapshot(
   request: PageSnapshotFetchRequest,
   snapshotId: string,
   rawHtml: string,
+  contentKind: WebFetchContentKind,
   segmentIndex: SegmentIndex,
 ): PageSnapshot {
   const finalUrl = normalizeSnapshotUrl(page.finalUrl || request.url)
-  const text = page.text ?? extractContent({ html: rawHtml })
-  const links = page.links ?? parseLinks({ html: rawHtml, baseUrl: finalUrl })
+  const maxParseLength = Math.max(1_000_000, rawHtml.length)
+  const text =
+    page.text ??
+    (contentKind === 'html'
+      ? extractContent({ html: rawHtml, maxHtmlLength: maxParseLength })
+      : projectStructuredContent(contentKind, rawHtml).text)
+  const links =
+    contentKind === 'html'
+      ? (page.links ??
+        parseLinks({ html: rawHtml, baseUrl: finalUrl, maxHtmlLength: maxParseLength }))
+      : []
+  const pageQuality =
+    contentKind === 'html'
+      ? classifyPageQuality({ html: rawHtml, status: page.status })
+      : classifyStructuredContentQuality({ status: page.status, text, kind: contentKind })
+  const effectiveSegmentIndex = contentKind === 'html' ? segmentIndex : emptySegmentIndex()
   return {
     snapshotId,
     finalUrl,
@@ -297,10 +348,16 @@ function createSnapshot(
     text,
     links,
     ...(page.artifactRef === undefined ? {} : { artifactRef: page.artifactRef }),
+    ...(page.contentDigest === undefined ? {} : { contentDigest: page.contentDigest }),
+    contentKind,
+    ...(page.partial === true ? { partial: true } : {}),
+    ...(page.truncated === true ? { truncated: true } : {}),
+    ...(page.truncationReason === undefined ? {} : { truncationReason: page.truncationReason }),
+    ...(page.structuredSummary === undefined ? {} : { structuredSummary: page.structuredSummary }),
     redirects: page.redirects,
     ...(page.diagnostics === undefined ? {} : { diagnostics: page.diagnostics }),
-    pageQuality: classifyPageQuality({ html: rawHtml, status: page.status }),
-    segmentIndex,
+    pageQuality,
+    segmentIndex: effectiveSegmentIndex,
   }
 }
 

@@ -11,6 +11,7 @@ import type {
   UsageObservation,
 } from './observability/index.js'
 import type { RunCancelReason, RunCompletionReason, RunEvidenceSummary } from './session/index.js'
+import type { ToolProfileBudget } from './context/tool-profile-budget.js'
 import type {
   RunBudgetLimits,
   RunBudgetProfileName,
@@ -59,6 +60,7 @@ export interface AgentEventMap {
     readonly budget?: {
       readonly profile: RunBudgetProfileName
       readonly limits: RunBudgetLimits
+      readonly toolProfile?: ToolProfileBudget
     }
   }
   readonly 'agent.step': {

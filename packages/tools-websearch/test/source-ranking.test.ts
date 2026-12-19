@@ -93,3 +93,46 @@ describe('source ranking', () => {
     expect(rankSearchSources(input)).toEqual(rankSearchSources(input))
   })
 })
+
+describe('source freshness ranking', () => {
+  it('applies freshness only when configured and does not treat missing dates as stale', () => {
+    const now = Date.UTC(2026, 11, 17)
+    const candidates = [
+      candidate('https://recent.example/article', {
+        rank: 1,
+        updatedAt: '2026-12-16T00:00:00.000Z',
+        publishedAt: '2020-01-01T00:00:00.000Z',
+      }),
+      candidate('https://missing.example/article', { rank: 1 }),
+      candidate('https://old.example/article', {
+        rank: 1,
+        publishedAt: '2020-01-01T00:00:00.000Z',
+      }),
+    ]
+
+    const defaultRanked = rankSearchSources(candidates, {
+      freshnessReferenceTimeMs: now,
+    })
+    const weighted = rankSearchSources(candidates, {
+      freshnessWeight: 1,
+      freshnessReferenceTimeMs: now,
+    })
+
+    expect(defaultRanked.map((item) => item.url)).toEqual(candidates.map((item) => item.url))
+    expect(defaultRanked[0]?.score).toBe(defaultRanked[1]?.score)
+    expect(defaultRanked[1]?.score).toBe(defaultRanked[2]?.score)
+
+    const recent = weighted.find((item) => item.domain === 'recent.example')
+    const missing = weighted.find((item) => item.domain === 'missing.example')
+    const old = weighted.find((item) => item.domain === 'old.example')
+    expect(recent).toBeDefined()
+    expect(missing).toBeDefined()
+    expect(old).toBeDefined()
+    expect(recent!.score).toBeGreaterThan(missing!.score)
+    expect(missing!.score).toBeGreaterThan(old!.score)
+    expect(missing!.reasons).not.toContain('freshness-old')
+    expect(old!.reasons).toContain('freshness-old')
+    expect(recent!.publishedAt).toBe('2020-01-01T00:00:00.000Z')
+    expect(recent!.updatedAt).toBe('2026-12-16T00:00:00.000Z')
+  })
+})

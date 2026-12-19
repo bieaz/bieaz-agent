@@ -102,6 +102,28 @@ describe('PageSnapshotCache', () => {
     expect(cache.statistics()).toMatchObject({ entries: 0, bytes: 0 })
   })
 
+  it('exposes raw content for structured snapshots without changing raw HTML compatibility', async () => {
+    const cache = new PageSnapshotCache({ maxEntries: 2, maxBytes: 10_000 })
+    const raw = JSON.stringify({ version: 'v22.0.0' })
+    const page: FetchedPage = {
+      finalUrl: 'https://nodejs.org/dist/index.json',
+      status: 200,
+      contentType: 'application/json; charset=utf-8',
+      contentLength: Buffer.byteLength(raw, 'utf8'),
+      body: raw,
+      text: JSON.stringify({ version: 'v22.0.0' }, null, 2),
+      links: [],
+      redirects: [],
+    }
+    const snapshot = await cache.getOrFetch(
+      { url: 'https://nodejs.org/dist/index.json' },
+      async () => page,
+    )
+
+    expect(cache.getRawContent(snapshot.snapshotId)).toBe(raw)
+    expect(cache.getRawHtml(snapshot.snapshotId)).toBe(raw)
+  })
+
   it('resolves the snapshot index recovery reference', async () => {
     const cache = new PageSnapshotCache({ maxEntries: 2, maxBytes: 10_000 })
     const snapshot = await cache.getOrFetch({ url: 'https://example.com/article' }, async () =>

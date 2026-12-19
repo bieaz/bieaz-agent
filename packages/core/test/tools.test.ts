@@ -324,6 +324,12 @@ describe('run budget profiles and tool run state', () => {
     expect(canonicalizeToolUrl('https://example.com/a?fbclid=1&gclid=2')).toBe(
       'https://example.com/a',
     )
+    expect(canonicalizeToolUrl('https://nodejs.org/dist/index.json?')).toBe(
+      canonicalizeToolUrl('https://nodejs.org/dist/index.json'),
+    )
+    expect(canonicalizeToolUrl('https://nodejs.org/dist/index.json?#section')).toBe(
+      'https://nodejs.org/dist/index.json',
+    )
 
     const signed = canonicalizeToolUrl(
       'https://example.com/a?X-Amz-Signature=sig1&X-Amz-Credential=cred',
@@ -459,6 +465,27 @@ describe('run budget profiles and tool run state', () => {
     expect(execute).toHaveBeenCalledWith(
       {},
       { signal: expect.any(AbortSignal), timeoutMs: 5000, runState: state },
+    )
+  })
+
+  it('caps tool execution timeout by the resolved profile budget', async () => {
+    const execute = vi.fn(() => ({ content: 'ok' }))
+    const tool: ToolDefinition = {
+      name: 'profile-timeout-tool',
+      description: 'Observe profile timeout cap.',
+      parameters: { type: 'object' },
+      execute,
+    }
+    const state = createToolRunState(resolveRunBudget('balanced'))
+
+    await createToolExecutor(createToolRegistryWith(tool), 20_000).execute(
+      { id: 'profile-timeout-call', name: 'profile-timeout-tool', arguments: {} },
+      { runState: state },
+    )
+
+    expect(execute).toHaveBeenCalledWith(
+      {},
+      { signal: expect.any(AbortSignal), timeoutMs: 9_000, runState: state },
     )
   })
 

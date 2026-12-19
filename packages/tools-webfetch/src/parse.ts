@@ -7,6 +7,7 @@ export interface ParseLinksInput {
   readonly html: string
   readonly baseUrl?: string
   readonly dedupe?: boolean
+  readonly maxHtmlLength?: number
 }
 
 export function parseLinks(input: ParseLinksInput): FetchedLink[] {
@@ -14,8 +15,9 @@ export function parseLinks(input: ParseLinksInput): FetchedLink[] {
   if (!html) {
     return []
   }
-  if (html.length > MAX_HTML_LENGTH) {
-    throw new Error(`html exceeds input limit: ${MAX_HTML_LENGTH} characters`)
+  const maxLength = input.maxHtmlLength ?? MAX_HTML_LENGTH
+  if (html.length > maxLength) {
+    throw new Error(`html exceeds input limit: ${maxLength} characters`)
   }
 
   const root = parse(html)

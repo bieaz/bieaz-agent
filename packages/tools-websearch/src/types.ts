@@ -4,6 +4,7 @@ import type { SearchSourceQualityInput } from './source-ranking.js'
 export interface WebSearchInput {
   readonly query: string
   readonly maxResults?: number
+  readonly timeoutMs?: number
 }
 
 export interface WebSearchResultItem {
@@ -19,11 +20,14 @@ export interface WebSearchResultItem {
   readonly redirectChain?: readonly string[]
   readonly contentDigest?: string
   readonly domain?: string
+  readonly publishedAt?: string
+  readonly updatedAt?: string
   readonly quality?: SearchSourceQualityInput
   readonly sourceIndependence?: number
   readonly sourceIndependenceGroup?: string
   readonly rankingScore?: number
   readonly rankingReasons?: readonly string[]
+  readonly freshness?: number
 }
 
 export type WebSearchBackendStatus = 'succeeded' | 'empty' | 'timeout' | 'failed' | 'skipped'
@@ -47,10 +51,28 @@ export interface WebSearchBackendDiagnostic {
 
 export type WebSearchFallbackReason = 'partial-results' | 'empty-results' | 'all-backends-failed'
 
+export interface WebSearchResultEnvelopeArtifact {
+  readonly status: 'created' | 'deduped' | 'unavailable' | 'failed'
+  readonly ref?: string
+  readonly bytes?: number
+  readonly estimatedTokens?: number
+  readonly message?: string
+}
+
+export interface WebSearchResultEnvelope {
+  readonly artifact?: WebSearchResultEnvelopeArtifact
+  readonly droppedSnippetBytes?: number
+  readonly droppedResults?: number
+}
+
 export interface WebSearchDiagnostics {
   readonly backends: readonly WebSearchBackendDiagnostic[]
   readonly recall: RecallObservation
+  readonly failures?: readonly string[]
   readonly fallback?: WebSearchFallbackReason
+  readonly snippetTruncated?: boolean
+  readonly resultsTruncated?: boolean
+  readonly resultEnvelope?: WebSearchResultEnvelope
 }
 
 export interface WebSearchOutput {
@@ -63,4 +85,9 @@ export interface WebSearchOutput {
 
 export interface WebSearchClient {
   search(input: WebSearchInput): Promise<WebSearchOutput>
+}
+
+export interface WebSearchToolOptions {
+  readonly maxSnippetBytes?: number
+  readonly maxResultBytes?: number
 }

@@ -15,6 +15,7 @@ import type {
 import {
   canonicalizeToolUrl,
   createToolRunState,
+  mergeToolResultSources,
   normalizeToolSearchQuery,
   processToolResult,
   resolveRunBudget,
@@ -35,6 +36,12 @@ import type {
   ToolSkipReason,
 } from '../tools/index.js'
 import { projectContext } from '../context/projector.js'
+import {
+  estimateSerializedTokens,
+  estimateTextTokens,
+  fitTextToTokenBudget,
+} from '../context/token-estimate.js'
+import { resolveToolProfileBudget } from '../context/tool-profile-budget.js'
 import type { ContextProjection } from '../context/projector.js'
 import type { AgentEventDispatcher, AgentEventMap, ProviderContextProjection } from '../events.js'
 import {
@@ -56,6 +63,9 @@ import type {
 } from '../session/index.js'
 
 export const DEFAULT_SYSTEM_PROMPT = 'You are a helpful agent.'
+
+const FINALIZATION_INSTRUCTION =
+  'The retrieval budget is exhausted. Do not call any tools. Answer using only the evidence already gathered and explicitly state any remaining uncertainty.'
 
 export type AgentCheckpointReason = 'initial-input' | 'tool-batch' | 'before-provider-request'
 
@@ -228,7 +238,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             ? rawResult
             : await processToolResult(rawResult, resultOptions)
         const resultBytes = Buffer.byteLength(processed.content, 'utf8')
-        const resultTokens = Math.ceil(resultBytes / 4)
+        const resultTokens = estimateTextTokens(processed.content)
         const reportedBudget = budgetExhaustedDetails(processed)
         if (processed.terminationReason === 'budget-exhausted' || reportedBudget !== undefined) {
           const consumed = runState.consumeContext(resultBytes, resultTokens)
@@ -247,10 +257,13 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           const resource: RunBudgetResource =
             resultBytes > remaining.bytes ? 'maxContextBytes' : 'maxContextTokens'
           const limit = resolvedBudget.limits[resource]
-          const byteLimit = Math.min(remaining.bytes, remaining.tokens * 4)
-          const content = truncateUtf8(processed.content, byteLimit)
-          const contentBytes = Buffer.byteLength(content, 'utf8')
-          const contentTokens = Math.ceil(contentBytes / 4)
+          const fitted = fitTextToTokenBudget(processed.content, {
+            maxBytes: remaining.bytes,
+            maxEstimatedTokens: remaining.tokens,
+          })
+          const content = fitted.text
+          const contentBytes = fitted.bytes
+          const contentTokens = fitted.estimatedTokens
           const exceeded: ToolBudgetExhausted = {
             status: 'budget-exhausted',
             resource,
@@ -560,6 +573,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           budget: {
             profile: resolvedBudget.profile,
             limits: resolvedBudget.limits,
+            toolProfile: resolveToolProfileBudget(resolvedBudget.profile),
           },
         })
         throwIfCancelled(runController.signal)
@@ -605,7 +619,10 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           })
           throwIfCancelled(runController.signal)
           currentProviderAttempts = 0
-          const rawMessages = session.messages()
+          const sessionMessages = session.messages()
+          const rawMessages = finalizingWithoutTools
+            ? [...sessionMessages, { role: 'system' as const, content: FINALIZATION_INSTRUCTION }]
+            : sessionMessages
           const requestTools = finalizingWithoutTools ? [] : dependencies.runtime.list()
           const projection = projectRequestContext(
             rawMessages,
@@ -963,13 +980,7 @@ class RunBudgetExhaustedError extends Error {
   }
 }
 
-const RETRIEVAL_TOOL_NAMES = new Set([
-  'websearch',
-  'fetch_page',
-  'parse_links',
-  'extract_content',
-  'crawl_site',
-])
+const RETRIEVAL_TOOL_NAMES = new Set(['websearch', 'fetch_page', 'crawl_site'])
 
 function isRetrievalToolName(name: string): boolean {
   return RETRIEVAL_TOOL_NAMES.has(name)
@@ -1770,8 +1781,10 @@ function estimateSize(value: unknown): SizeEstimate {
     return { bytes: 0, estimatedTokens: 0 }
   }
   const serialized = JSON.stringify(value) ?? ''
-  const bytes = Buffer.byteLength(serialized, 'utf8')
-  return { bytes, estimatedTokens: Math.ceil(bytes / 4) }
+  return {
+    bytes: Buffer.byteLength(serialized, 'utf8'),
+    estimatedTokens: estimateSerializedTokens(value),
+  }
 }
 
 function toolMessage(call: ToolCall, result: ToolResult): ToolMessage {
@@ -1864,18 +1877,13 @@ function buildRunEvidence(
 function collectEvidenceSources(
   recordedToolCalls: readonly RecordedToolCall[],
 ): readonly ToolResultSource[] {
-  const sources = new Map<string, ToolResultSource>()
-  const addSource = (source: ToolResultSource): void => {
-    const key = source.sourceId.trim() || source.url?.trim() || source.title?.trim() || ''
-    if (key.length > 0 && !sources.has(key)) {
-      sources.set(key, source)
-    }
-  }
+  const candidates: ToolResultSource[] = []
 
   for (const recorded of recordedToolCalls) {
     for (const source of recorded.result.sources ?? []) {
-      addSource(source)
+      candidates.push(source)
     }
+
     let parsed: unknown
     try {
       parsed = JSON.parse(recorded.result.content)
@@ -1885,29 +1893,137 @@ function collectEvidenceSources(
     if (!isRecord(parsed)) {
       continue
     }
-    if (typeof parsed.finalUrl === 'string' && parsed.finalUrl.length > 0) {
-      addSource({
-        sourceId: parsed.finalUrl,
-        url: parsed.finalUrl,
-        ...(typeof parsed.title === 'string' ? { title: parsed.title } : {}),
-      })
+
+    if (Array.isArray(parsed.sources)) {
+      for (const source of parsed.sources) {
+        if (!isRecord(source)) continue
+        const normalized = sourceFromRecord(source, recorded.call.id)
+        if (normalized !== undefined) candidates.push(normalized)
+      }
     }
     if (Array.isArray(parsed.results)) {
-      for (const item of parsed.results) {
-        if (!isRecord(item) || typeof item.url !== 'string' || item.url.length === 0) {
-          continue
-        }
-        addSource({
-          sourceId: item.url,
-          url: item.url,
-          ...(typeof item.title === 'string' ? { title: item.title } : {}),
-          ...(typeof item.provider === 'string' ? { provider: item.provider } : {}),
-        })
+      for (const result of parsed.results) {
+        if (!isRecord(result)) continue
+        const normalized = sourceFromRecord(result, recorded.call.id)
+        if (normalized !== undefined) candidates.push(normalized)
+      }
+    }
+
+    const requestUrl =
+      typeof recorded.call.arguments.url === 'string'
+        ? readOptionalString(recorded.call.arguments.url)
+        : undefined
+    const finalUrl = readOptionalString(parsed.finalUrl)
+    const redirectChain = readStringList(parsed.redirects) ?? readStringList(parsed.redirectChain)
+    const contentDigest =
+      readOptionalString(parsed.contentDigest) ?? readOptionalString(recorded.result.contentDigest)
+    if (
+      recorded.call.name === 'fetch_page' ||
+      finalUrl !== undefined ||
+      (redirectChain !== undefined && redirectChain.length > 0)
+    ) {
+      const fetchSource = sourceFromRecord(
+        {
+          ...(requestUrl === undefined ? {} : { url: requestUrl }),
+          ...(finalUrl === undefined ? {} : { finalUrl }),
+          ...(readOptionalString(parsed.canonicalUrl) === undefined
+            ? {}
+            : { canonicalUrl: readOptionalString(parsed.canonicalUrl) }),
+          ...(redirectChain === undefined ? {} : { redirectChain }),
+          ...(contentDigest === undefined ? {} : { contentDigest }),
+          ...(readOptionalString(parsed.title) === undefined
+            ? {}
+            : { title: readOptionalString(parsed.title) }),
+          ...(readOptionalString(parsed.domain) === undefined
+            ? {}
+            : { domain: readOptionalString(parsed.domain) }),
+          ...(readOptionalString(parsed.publishedAt) === undefined
+            ? {}
+            : { publishedAt: readOptionalString(parsed.publishedAt) }),
+          ...(readOptionalString(parsed.updatedAt) === undefined
+            ? {}
+            : { updatedAt: readOptionalString(parsed.updatedAt) }),
+        },
+        recorded.call.id,
+      )
+      if (fetchSource !== undefined) {
+        candidates.push(fetchSource)
       }
     }
   }
 
-  return [...sources.values()]
+  return mergeToolResultSources(candidates)
+}
+
+function sourceFromRecord(
+  candidate: Record<string, unknown>,
+  fallbackId: string,
+): ToolResultSource | undefined {
+  const url =
+    readOptionalString(candidate.url) ??
+    readOptionalString(candidate.link) ??
+    readOptionalString(candidate.href)
+  const finalUrl = readOptionalString(candidate.finalUrl)
+  const canonicalUrl = readOptionalString(candidate.canonicalUrl)
+  const contentDigest = readOptionalString(candidate.contentDigest)
+  const identityUrl = canonicalizeToolUrl(canonicalUrl ?? finalUrl ?? url ?? '')
+  const sourceId =
+    readOptionalString(candidate.sourceId) ??
+    (identityUrl.length > 0 ? identityUrl : undefined) ??
+    contentDigest
+  if (sourceId === undefined) {
+    return undefined
+  }
+
+  const redirectChain =
+    readStringList(candidate.redirectChain) ?? readStringList(candidate.redirects)
+  const title = readOptionalString(candidate.title) ?? readOptionalString(candidate.name)
+  const domain = readOptionalString(candidate.domain)
+  const publishedAt = readOptionalString(candidate.publishedAt)
+  const updatedAt = readOptionalString(candidate.updatedAt)
+  const snippet = readOptionalString(candidate.snippet)
+  const provider = readOptionalString(candidate.provider)
+  const score = readOptionalNumber(candidate.rankingScore) ?? readOptionalNumber(candidate.score)
+  const rank = readOptionalNumber(candidate.rank)
+
+  return {
+    sourceId: sourceId || fallbackId,
+    ...(title === undefined ? {} : { title }),
+    ...(url === undefined ? {} : { url }),
+    ...(finalUrl === undefined ? {} : { finalUrl }),
+    ...(canonicalUrl === undefined ? {} : { canonicalUrl }),
+    ...(redirectChain === undefined || redirectChain.length === 0 ? {} : { redirectChain }),
+    ...(contentDigest === undefined ? {} : { contentDigest }),
+    ...(domain === undefined ? {} : { domain }),
+    ...(publishedAt === undefined ? {} : { publishedAt }),
+    ...(updatedAt === undefined ? {} : { updatedAt }),
+    ...(snippet === undefined ? {} : { snippet }),
+    ...(provider === undefined ? {} : { provider }),
+    ...(score === undefined ? {} : { score }),
+    ...(rank === undefined ? {} : { rank }),
+  }
+}
+
+function readOptionalString(value: unknown): string | undefined {
+  if (typeof value !== 'string') {
+    return undefined
+  }
+  const trimmed = value.trim()
+  return trimmed.length === 0 ? undefined : trimmed
+}
+
+function readOptionalNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function readStringList(value: unknown): readonly string[] | undefined {
+  if (!Array.isArray(value)) {
+    return undefined
+  }
+  const values = value
+    .map((item) => readOptionalString(item))
+    .filter((item): item is string => item !== undefined)
+  return values.length === 0 ? undefined : values
 }
 
 function resolveToolResultOptions(options: AgentRunOptions): ProcessToolResultOptions | undefined {
@@ -2010,26 +2126,6 @@ function isRunBudgetResource(value: unknown): value is RunBudgetResource {
     value === 'maxRetrievalRounds' ||
     value === 'maxWallTimeMs'
   )
-}
-
-function truncateUtf8(value: string, maxBytes: number): string {
-  if (maxBytes <= 0) {
-    return ''
-  }
-  if (Buffer.byteLength(value, 'utf8') <= maxBytes) {
-    return value
-  }
-  let bytes = 0
-  let output = ''
-  for (const character of value) {
-    const characterBytes = Buffer.byteLength(character, 'utf8')
-    if (bytes + characterBytes > maxBytes) {
-      break
-    }
-    output += character
-    bytes += characterBytes
-  }
-  return output
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

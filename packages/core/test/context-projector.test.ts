@@ -125,6 +125,35 @@ describe('context projector', () => {
     expect(messages).toEqual(original)
   })
 
+  it('enforces estimated token budgets with conservative non-ASCII estimates', () => {
+    const oldText = '中'.repeat(400)
+    const messages: Message[] = [
+      { role: 'system', content: 'system' },
+      { role: 'user', content: 'question' },
+      {
+        role: 'assistant',
+        content: 'calling tool',
+        toolCalls: [{ id: 'old-call', name: 'fetch_page', arguments: {} }],
+      },
+      {
+        role: 'tool',
+        toolCallId: 'old-call',
+        name: 'fetch_page',
+        content: JSON.stringify({ text: oldText }),
+        contentSummary: 'old page',
+      },
+      { role: 'assistant', content: 'final' },
+    ]
+
+    const projection = projectContext(messages, {
+      maxBytes: 10_000,
+      maxEstimatedTokens: 400,
+    })
+
+    expect(projection.contextComposition.estimatedTokens).toBeLessThanOrEqual(400)
+    expect(JSON.stringify(projection.messages)).not.toContain(oldText)
+  })
+
   it('keeps source urls and recoverable references while compressing older tool bodies', () => {
     const messages = buildBudgetScenario()
     const projection = projectContext(messages, { maxBytes: 5000, profile: 'balanced' })

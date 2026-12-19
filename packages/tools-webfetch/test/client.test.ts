@@ -278,15 +278,15 @@ describe('WebFetchClient', () => {
 
   it('rejects unsupported content types', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(
-      new Response('{}', {
+      new Response('binary', {
         status: 200,
-        headers: { 'content-type': 'application/json' },
+        headers: { 'content-type': 'application/octet-stream' },
       }),
     )
     const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
 
     await expect(client.fetchPage({ url: 'https://example.com/' })).rejects.toThrow(
-      'unsupported content type: application/json',
+      'unsupported content type: application/octet-stream',
     )
   })
 
@@ -548,9 +548,9 @@ describe('WebFetchClient', () => {
   it('classifies unsupported content types', async () => {
     const client = new WebFetchClient({
       fetchImpl: vi.fn().mockResolvedValue(
-        new Response('{}', {
+        new Response('binary', {
           status: 200,
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/octet-stream' },
         }),
       ),
       resolveHostname: publicDns,

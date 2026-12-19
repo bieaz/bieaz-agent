@@ -2,6 +2,8 @@ import {
   classifyUsage,
   createRecallObservation,
   createTimingBreakdown,
+  groupSourcesByIdentity,
+  mergeSourceIdentityFields,
   TRACE_SCHEMA_VERSION,
 } from '@crawler-agent/core/index.js'
 import type {
@@ -14,6 +16,8 @@ import type {
   RunEventRecord,
   SessionRecord,
   TimingBreakdown,
+  ToolProfileBudget,
+  ToolResultSource,
   UsageObservation,
 } from '@crawler-agent/core/index.js'
 import type {
@@ -76,6 +80,17 @@ export interface CreateRunTraceInput {
 }
 
 export function createRunTrace(input: CreateRunTraceInput): RunTrace {
+  return createRunTraceWithMode(input, false)
+}
+
+export function createLegacyRunTrace(input: CreateRunTraceInput): RunTrace {
+  return createRunTraceWithMode(input, true)
+}
+
+function createRunTraceWithMode(
+  input: CreateRunTraceInput,
+  legacySourceIdentity: boolean,
+): RunTrace {
   const events = input.result.events ?? []
   const attempts = new Map<string, MutableProviderAttempt>()
   const attemptOrder: string[] = []
@@ -225,13 +240,15 @@ export function createRunTrace(input: CreateRunTraceInput): RunTrace {
     const attempt = attempts.get(attemptId)
     return attempt === undefined ? [] : [finalizeAttempt(attempt)]
   })
-  const sources = collectSources(input.result, tools)
+  const sources = legacySourceIdentity
+    ? collectLegacySources(input.result, tools)
+    : collectSources(input.result, tools)
   const toolCalls = toolOrder.flatMap((callId) => {
     const tool = tools.get(callId)
     return tool === undefined ? [] : [finalizeToolCall(tool)]
   })
   const recall = collectRecall(providerAttempts, toolCalls)
-  const steps = collectSteps(events, providerAttempts, toolCalls, sources)
+  const steps = collectSteps(events, providerAttempts, toolCalls, sources, legacySourceIdentity)
   const artifactBytes = 0
   let trace: RunTrace = {
     schemaVersion: TRACE_SCHEMA_VERSION,
@@ -429,7 +446,112 @@ function finalizeToolCall(tool: MutableToolCall): RunTraceToolCall {
   }
 }
 
+interface TraceSourceCandidate extends ToolResultSource {
+  readonly tool: MutableToolCall
+}
+
 function collectSources(
+  result: AgentRunResult,
+  tools: ReadonlyMap<string, MutableToolCall>,
+): readonly RunTraceSource[] {
+  const candidates: TraceSourceCandidate[] = []
+
+  for (const recorded of result.toolCalls ?? []) {
+    const tool = tools.get(recorded.call.id)
+    if (tool === undefined) {
+      continue
+    }
+    for (const source of recorded.result.sources ?? []) {
+      const candidate = asRecord(source)
+      if (candidate !== undefined) {
+        candidates.push(
+          createTraceSourceCandidate(
+            candidate,
+            tool,
+            recorded.call.arguments,
+            recorded.result.contentDigest,
+          ),
+        )
+      }
+    }
+    const parsed = parseJson(recorded.result.content)
+    for (const candidate of sourceCandidates(tool.name, parsed)) {
+      candidates.push(
+        createTraceSourceCandidate(
+          candidate,
+          tool,
+          recorded.call.arguments,
+          recorded.result.contentDigest,
+        ),
+      )
+    }
+  }
+
+  const sources = new Map<string, RunTraceSource>()
+  const aliasToSourceId = new Map<string, string>()
+  for (const group of groupSourcesByIdentity(candidates)) {
+    const first = group[0]
+    if (first === undefined) continue
+    const merged = mergeSourceIdentityFields(group)
+    const resolvedSourceId = uniqueTraceSourceId(merged, sources)
+    const resolved =
+      resolvedSourceId === merged.sourceId ? merged : { ...merged, sourceId: resolvedSourceId }
+    const traceSource = toRunTraceSource(resolved, first)
+    sources.set(resolvedSourceId, traceSource)
+    aliasToSourceId.set(resolvedSourceId, resolvedSourceId)
+    for (const candidate of group) {
+      appendUnique(candidate.tool.sourceIds, resolvedSourceId)
+      aliasToSourceId.set(candidate.sourceId, resolvedSourceId)
+    }
+  }
+
+  for (const recorded of result.toolCalls ?? []) {
+    const tool = tools.get(recorded.call.id)
+    if (tool === undefined) {
+      continue
+    }
+    for (const sourceId of diagnosticSourceIds(tool.diagnostics)) {
+      const mapped = aliasToSourceId.get(sourceId) ?? sourceId
+      appendUnique(tool.sourceIds, mapped)
+      if (!sources.has(mapped)) {
+        sources.set(mapped, {
+          sourceId: mapped,
+          tool: tool.name,
+          step: tool.step,
+          callId: tool.callId,
+        })
+      }
+    }
+  }
+
+  return [...sources.values()]
+}
+
+function uniqueTraceSourceId(
+  source: ToolResultSource,
+  existing: ReadonlyMap<string, RunTraceSource>,
+): string {
+  if (!existing.has(source.sourceId)) {
+    return source.sourceId
+  }
+  for (const candidate of [
+    source.canonicalUrl,
+    source.finalUrl,
+    source.url,
+    source.contentDigest,
+  ]) {
+    if (candidate !== undefined && !existing.has(candidate)) {
+      return candidate
+    }
+  }
+  let suffix = 2
+  while (existing.has(`${source.sourceId}#${suffix}`)) {
+    suffix++
+  }
+  return `${source.sourceId}#${suffix}`
+}
+
+function collectLegacySources(
   result: AgentRunResult,
   tools: ReadonlyMap<string, MutableToolCall>,
 ): readonly RunTraceSource[] {
@@ -445,14 +567,13 @@ function collectSources(
       for (const source of structuredSources) {
         const candidate = asRecord(source)
         if (candidate !== undefined) {
-          addSource(sources, candidate, tool)
+          addLegacySource(sources, candidate, tool)
         }
       }
     } else {
       const parsed = parseJson(recorded.result.content)
-      const candidates = sourceCandidates(tool.name, parsed)
-      for (const candidate of candidates) {
-        addSource(sources, candidate, tool)
+      for (const candidate of legacySourceCandidates(tool.name, parsed)) {
+        addLegacySource(sources, candidate, tool)
       }
     }
     for (const sourceId of diagnosticSourceIds(tool.diagnostics)) {
@@ -469,6 +590,74 @@ function collectSources(
   }
 
   return [...sources.values()]
+}
+
+function legacySourceCandidates(
+  toolName: string,
+  parsed: unknown,
+): readonly Record<string, unknown>[] {
+  const root = asRecord(parsed)
+  if (root === undefined) {
+    return []
+  }
+  if (toolName === 'websearch') {
+    return Array.isArray(root.results) ? root.results.flatMap(recordArray) : [root]
+  }
+  const nested = Array.isArray(root.sources)
+    ? root.sources.flatMap(recordArray)
+    : Array.isArray(root.results)
+      ? root.results.flatMap(recordArray)
+      : []
+  return nested.length > 0 ? nested : [root]
+}
+
+function addLegacySource(
+  sources: Map<string, RunTraceSource>,
+  candidate: Record<string, unknown>,
+  tool: MutableToolCall,
+): void {
+  const url = firstString(candidate, ['finalUrl', 'url', 'link', 'href'])
+  const artifactRef = firstString(candidate, ['artifactRef']) ?? tool.artifactRefs[0]
+  const sourceId =
+    firstString(candidate, ['sourceId', 'source_id']) ?? artifactRef ?? url ?? tool.callId
+  appendUnique(tool.sourceIds, sourceId)
+  if (sources.has(sourceId)) {
+    return
+  }
+  const title = firstString(candidate, ['title', 'ogTitle', 'name'])
+  const publishedAt = firstString(candidate, ['publishedAt', 'published_at', 'published', 'date'])
+  const domain = url === undefined ? undefined : domainFromUrl(url)
+  sources.set(sourceId, {
+    sourceId,
+    ...(title === undefined ? {} : { title }),
+    ...(url === undefined ? {} : { url }),
+    ...(domain === undefined ? {} : { domain }),
+    ...(publishedAt === undefined ? {} : { publishedAt }),
+    tool: tool.name,
+    step: tool.step,
+    callId: tool.callId,
+  })
+}
+
+function toRunTraceSource(
+  source: ToolResultSource,
+  candidate: TraceSourceCandidate,
+): RunTraceSource {
+  return {
+    sourceId: source.sourceId,
+    ...(source.title === undefined ? {} : { title: source.title }),
+    ...(source.url === undefined ? {} : { url: source.url }),
+    ...(source.finalUrl === undefined ? {} : { finalUrl: source.finalUrl }),
+    ...(source.canonicalUrl === undefined ? {} : { canonicalUrl: source.canonicalUrl }),
+    ...(source.redirectChain === undefined ? {} : { redirectChain: source.redirectChain }),
+    ...(source.contentDigest === undefined ? {} : { contentDigest: source.contentDigest }),
+    ...(source.domain === undefined ? {} : { domain: source.domain }),
+    ...(source.publishedAt === undefined ? {} : { publishedAt: source.publishedAt }),
+    ...(source.updatedAt === undefined ? {} : { updatedAt: source.updatedAt }),
+    tool: candidate.tool.name,
+    step: candidate.tool.step,
+    callId: candidate.tool.callId,
+  }
 }
 
 function collectRecall(
@@ -524,6 +713,7 @@ function collectSteps(
   attempts: readonly RunTraceProviderAttempt[],
   tools: readonly RunTraceToolCall[],
   sources: readonly RunTraceSource[],
+  legacySourceIdentity: boolean,
 ): readonly RunTraceStep[] {
   const stepNumbers = new Set<number>()
   for (const event of events) {
@@ -536,14 +726,36 @@ function collectSteps(
 
   return [...stepNumbers]
     .sort((left, right) => left - right)
-    .map((step) => ({
-      step,
-      providerAttemptIds: attempts
-        .filter((attempt) => attempt.step === step)
-        .map((attempt) => attempt.attemptId),
-      toolCallIds: tools.filter((tool) => tool.step === step).map((tool) => tool.callId),
-      sourceIds: sources.filter((source) => source.step === step).map((source) => source.sourceId),
-    }))
+    .map((step) => {
+      const sourceIds: string[] = []
+      if (legacySourceIdentity) {
+        for (const source of sources) {
+          if (source.step === step) {
+            appendUnique(sourceIds, source.sourceId)
+          }
+        }
+      } else {
+        for (const tool of tools) {
+          if (tool.step !== step) continue
+          for (const sourceId of tool.sourceIds) {
+            appendUnique(sourceIds, sourceId)
+          }
+        }
+        for (const source of sources) {
+          if (source.step === step) {
+            appendUnique(sourceIds, source.sourceId)
+          }
+        }
+      }
+      return {
+        step,
+        providerAttemptIds: attempts
+          .filter((attempt) => attempt.step === step)
+          .map((attempt) => attempt.attemptId),
+        toolCallIds: tools.filter((tool) => tool.step === step).map((tool) => tool.callId),
+        sourceIds,
+      }
+    })
 }
 
 function sourceCandidates(toolName: string, parsed: unknown): readonly Record<string, unknown>[] {
@@ -554,40 +766,87 @@ function sourceCandidates(toolName: string, parsed: unknown): readonly Record<st
   if (toolName === 'websearch') {
     return Array.isArray(root.results) ? root.results.flatMap(recordArray) : [root]
   }
-  const nested = Array.isArray(root.sources)
-    ? root.sources.flatMap(recordArray)
-    : Array.isArray(root.results)
-      ? root.results.flatMap(recordArray)
-      : []
-  return nested.length > 0 ? nested : [root]
+  const nested = [
+    ...(Array.isArray(root.sources) ? root.sources.flatMap(recordArray) : []),
+    ...(Array.isArray(root.results) ? root.results.flatMap(recordArray) : []),
+  ]
+  const hasRootIdentity =
+    firstString(root, ['sourceId', 'source_id', 'finalUrl', 'url', 'contentDigest']) !==
+      undefined || stringArray(root.redirects).length > 0
+  if (nested.length > 0 && !hasRootIdentity) {
+    return nested
+  }
+  return hasRootIdentity ? [...nested, root] : nested.length > 0 ? nested : [root]
 }
 
-function addSource(
-  sources: Map<string, RunTraceSource>,
+function createTraceSourceCandidate(
   candidate: Record<string, unknown>,
   tool: MutableToolCall,
-): void {
-  const url = firstString(candidate, ['finalUrl', 'url', 'link', 'href'])
+  callArguments: Readonly<Record<string, unknown>>,
+  resultContentDigest: string | undefined,
+): TraceSourceCandidate {
+  const requestedUrl = stringValue(callArguments.url)
+  const explicitUrl = firstString(candidate, ['url', 'link', 'href'])
+  const finalUrl = firstString(candidate, ['finalUrl'])
+  const url = explicitUrl ?? requestedUrl ?? finalUrl
+  const canonicalUrl = firstString(candidate, ['canonicalUrl'])
+  const redirectChain = uniqueStrings([
+    ...stringArray(candidate.redirectChain),
+    ...stringArray(candidate.redirects),
+  ])
   const artifactRef = firstString(candidate, ['artifactRef']) ?? tool.artifactRefs[0]
+  const contentDigest =
+    firstString(candidate, ['contentDigest']) ??
+    (tool.name === 'fetch_page' ? resultContentDigest : undefined)
   const sourceId =
-    firstString(candidate, ['sourceId', 'source_id']) ?? artifactRef ?? url ?? tool.callId
-  appendUnique(tool.sourceIds, sourceId)
-  if (sources.has(sourceId)) {
-    return
-  }
+    firstString(candidate, ['sourceId', 'source_id']) ??
+    canonicalUrl ??
+    finalUrl ??
+    url ??
+    contentDigest ??
+    artifactRef ??
+    tool.callId
   const title = firstString(candidate, ['title', 'ogTitle', 'name'])
+  const domain =
+    firstString(candidate, ['domain']) ??
+    (url === undefined ? undefined : domainFromUrl(url)) ??
+    (finalUrl === undefined ? undefined : domainFromUrl(finalUrl))
   const publishedAt = firstString(candidate, ['publishedAt', 'published_at', 'published', 'date'])
-  const domain = url === undefined ? undefined : domainFromUrl(url)
-  sources.set(sourceId, {
+  const updatedAt = firstString(candidate, ['updatedAt', 'updated_at'])
+  const snippet = firstString(candidate, ['snippet'])
+  const provider = firstString(candidate, ['provider'])
+  const score = finiteNumber(candidate.rankingScore) ?? finiteNumber(candidate.score)
+  const rank = integerValue(candidate.rank)
+
+  return {
     sourceId,
     ...(title === undefined ? {} : { title }),
     ...(url === undefined ? {} : { url }),
+    ...(finalUrl === undefined ? {} : { finalUrl }),
+    ...(canonicalUrl === undefined ? {} : { canonicalUrl }),
+    ...(redirectChain.length === 0 ? {} : { redirectChain }),
+    ...(contentDigest === undefined ? {} : { contentDigest }),
     ...(domain === undefined ? {} : { domain }),
     ...(publishedAt === undefined ? {} : { publishedAt }),
-    tool: tool.name,
-    step: tool.step,
-    callId: tool.callId,
-  })
+    ...(updatedAt === undefined ? {} : { updatedAt }),
+    ...(snippet === undefined ? {} : { snippet }),
+    ...(provider === undefined ? {} : { provider }),
+    ...(score === undefined ? {} : { score }),
+    ...(rank === undefined ? {} : { rank }),
+    tool,
+  }
+}
+
+function uniqueStrings(values: readonly string[]): readonly string[] {
+  const output: string[] = []
+  const seen = new Set<string>()
+  for (const value of values) {
+    if (value.length > 0 && !seen.has(value)) {
+      seen.add(value)
+      output.push(value)
+    }
+  }
+  return output
 }
 
 function appendUnique(values: string[], value: string): void {
@@ -827,8 +1086,45 @@ function parseRunBudget(value: unknown): RunTraceBudget | undefined {
     }
     parsed[key] = number
   }
+  let toolProfile: ToolProfileBudget | undefined
+  if (candidate.toolProfile !== undefined) {
+    toolProfile = parseToolProfileBudget(candidate.toolProfile)
+    if (toolProfile === undefined) {
+      return undefined
+    }
+  }
   return {
     profile: profile as RunBudgetProfileName,
     limits: parsed as RunBudgetLimits,
+    ...(toolProfile === undefined ? {} : { toolProfile }),
   }
+}
+
+function parseToolProfileBudget(value: unknown): ToolProfileBudget | undefined {
+  const record = asRecord(value)
+  if (record === undefined) {
+    return undefined
+  }
+  const keys: readonly (keyof ToolProfileBudget)[] = [
+    'maxSearchSnippetBytes',
+    'maxSearchResultBytes',
+    'maxSearchTimeoutMs',
+    'maxFetchTextBytes',
+    'maxFetchPayloadBytes',
+    'maxFetchSegments',
+    'maxFetchNavigationLinks',
+    'maxFetchNavigationBytes',
+    'maxFetchSegmentPreviewBytes',
+    'maxFetchTimeoutMs',
+    'maxToolTimeoutMs',
+  ]
+  const parsed: Partial<Record<keyof ToolProfileBudget, number>> = {}
+  for (const key of keys) {
+    const number = integerValue(record[key])
+    if (number === undefined || number < 0) {
+      return undefined
+    }
+    parsed[key] = number
+  }
+  return parsed as ToolProfileBudget
 }

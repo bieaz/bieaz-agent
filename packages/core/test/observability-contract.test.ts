@@ -44,6 +44,28 @@ describe('observability contracts', () => {
     expect(JSON.stringify(redacted)).not.toContain('sk-live-123')
   })
 
+  it('preserves recovery metadata while redacting signed evidence URLs', () => {
+    const redacted = redactValue({
+      content: {
+        snapshotId: 'snap-1',
+        finalUrl: 'https://example.com/download?X-Amz-Signature=secret',
+        truncated: true,
+      },
+      diagnostics: {
+        recall: { stage: 'fetch', discoveredCount: 1, retainedCount: 1 },
+      },
+    })
+
+    expect(redacted).toMatchObject({
+      content: {
+        snapshotId: 'snap-1',
+        finalUrl: 'https://example.com/download?X-Amz-Signature=[REDACTED]',
+        truncated: true,
+      },
+    })
+    expect(JSON.stringify(redacted)).not.toContain('secret')
+  })
+
   it('redacts sensitive query parameter names case-insensitively', () => {
     expect(
       redactValue('https://example.com/download?X-Goog-Signature=abc&x-api-key=key&page=1'),

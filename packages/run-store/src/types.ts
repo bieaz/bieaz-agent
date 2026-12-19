@@ -9,6 +9,7 @@ import type {
   RunEventRecord,
   Session,
   TimingBreakdown,
+  ToolProfileBudget,
   TRACE_SCHEMA_VERSION,
   TraceSource,
   UsageObservation,
@@ -84,14 +85,20 @@ export interface RunTraceToolCall {
 export interface RunTraceBudget {
   readonly profile: RunBudgetProfileName
   readonly limits: RunBudgetLimits
+  readonly toolProfile?: ToolProfileBudget
 }
 
 export interface RunTraceSource {
   readonly sourceId: string
   readonly title?: string
   readonly url?: string
+  readonly finalUrl?: string
+  readonly canonicalUrl?: string
+  readonly redirectChain?: readonly string[]
+  readonly contentDigest?: string
   readonly domain?: string
   readonly publishedAt?: string
+  readonly updatedAt?: string
   readonly tool: string
   readonly step: number
   readonly callId: string

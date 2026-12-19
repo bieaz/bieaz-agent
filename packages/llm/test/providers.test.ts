@@ -534,6 +534,51 @@ describe('providers', () => {
     }
   })
 
+  it('DeepSeek provider parses DSML tool-call content when tool_calls is absent', async () => {
+    const dsml = [
+      '<｜｜DSML｜｜ calls>',
+      '<｜｜DSML｜｜ invoke name="websearch">',
+      '<｜｜DSML｜｜ parameter name="query" string="true">"FEFF" BOM</｜｜DSML｜｜ parameter>',
+      '<｜｜DSML｜｜ parameter name="maxResults" string="false">5</｜｜DSML｜｜ parameter>',
+      '</｜｜DSML｜｜ invoke>',
+      '<｜｜DSML｜｜ invoke name="fetch_page">',
+      '<｜｜DSML｜｜ parameter name="url" string="true">https://example.org/a?x=1&amp;y=2</｜｜DSML｜｜ parameter>',
+      '<｜｜DSML｜｜ parameter name="maxBytes" string="false">2000</｜｜DSML｜｜ parameter>',
+      '</｜｜DSML｜｜ invoke>',
+      '</｜｜DSML｜｜ calls>',
+    ].join('\n')
+    const fetchImpl = vi.fn().mockResolvedValue(
+      new Response(
+        JSON.stringify({
+          choices: [{ message: { content: `\n\n${dsml}` } }],
+          usage: { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 },
+        }),
+        { headers: { 'content-type': 'application/json' } },
+      ),
+    )
+    const provider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+
+    const response = await provider.request({ messages: [], tools: [] })
+
+    expect(response).toEqual({
+      type: 'tool-calls',
+      content: '',
+      toolCalls: [
+        {
+          id: expect.stringContaining('dsml'),
+          name: 'websearch',
+          arguments: { query: '"FEFF" BOM', maxResults: 5 },
+        },
+        {
+          id: expect.stringContaining('dsml'),
+          name: 'fetch_page',
+          arguments: { url: 'https://example.org/a?x=1&y=2', maxBytes: 2000 },
+        },
+      ],
+      usage: { inputTokens: 12, outputTokens: 7, totalTokens: 19 },
+    })
+  })
+
   it('DeepSeek provider serializes assistant tool calls and tool results for the wire', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ choices: [{ message: { content: 'final answer' } }] }), {

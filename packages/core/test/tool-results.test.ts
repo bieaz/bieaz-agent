@@ -72,6 +72,19 @@ describe('tool result envelopes', () => {
     expect(result.terminationReason).toBe('size-limit')
   })
 
+  it('enforces estimated-token limits for non-ASCII content conservatively', () => {
+    const result = createToolResult(
+      { content: '中'.repeat(100) },
+      { maxBytes: 1_000, maxEstimatedTokens: 50 },
+    )
+
+    expect(result.truncated).toBe(true)
+    expect(result.content).toBe('中'.repeat(50))
+    expect(result.providerContextBytes).toBe(150)
+    expect(result.estimatedTokens).toBe(50)
+    expect(result.terminationReason).toBe('size-limit')
+  })
+
   it('truncates UTF-8 content without splitting a multibyte character', () => {
     const result = createToolResult({ content: '中'.repeat(100) }, { maxBytes: 10 })
 

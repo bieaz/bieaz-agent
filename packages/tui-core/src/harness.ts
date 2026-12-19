@@ -32,6 +32,7 @@ export interface MiniHarnessOptions {
   readonly systemPrompt?: string
   readonly maxSteps?: number
   readonly toolTimeoutMs?: number
+  readonly toolNames?: readonly string[]
 }
 
 export interface MiniHarnessRunOptions {
@@ -60,21 +61,21 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
   const events = createEventDispatcher<AgentEventMap>()
   const context = createContext(events)
   const registry = createToolRegistry()
-  const runtime = createToolRuntime(registry, options.toolTimeoutMs)
+  context.set(toolRegistryToken, registry)
+  await installPlugins(context, options.plugins ?? [])
+  const activeRegistry = createFilteredRegistry(registry, options.toolNames)
+  const runtime = createToolRuntime(activeRegistry, options.toolTimeoutMs)
   const loop = createAgentLoop({
     provider: options.provider,
     runtime,
     events,
     systemPrompt: options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
   })
-
-  context.set(toolRegistryToken, registry)
-  await installPlugins(context, options.plugins ?? [])
   const runStore = context.get(runStoreToken)
 
   return {
     events,
-    registry,
+    registry: activeRegistry,
     ...(runStore !== undefined ? { runStore } : {}),
     async run(input, runOptions) {
       const runId = randomUUID()
@@ -116,6 +117,33 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
     },
     dispose() {
       return context.dispose()
+    },
+  }
+}
+
+function createFilteredRegistry(
+  registry: ToolRegistry,
+  toolNames: readonly string[] | undefined,
+): ToolRegistry {
+  if (toolNames === undefined) {
+    return registry
+  }
+  const allowed = new Set(toolNames)
+  return {
+    register(tool) {
+      registry.register(tool)
+    },
+    get(name) {
+      return allowed.has(name) ? registry.get(name) : undefined
+    },
+    require(name) {
+      if (!allowed.has(name)) {
+        throw new Error(`tool not found: ${name}`)
+      }
+      return registry.require(name)
+    },
+    list() {
+      return registry.list().filter((tool) => allowed.has(tool.name))
     },
   }
 }

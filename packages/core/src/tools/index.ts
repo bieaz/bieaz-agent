@@ -57,3 +57,10 @@ export {
   createToolResultDeduplicator,
   processToolResult,
 } from './results.js'
+
+export {
+  groupSourcesByIdentity,
+  mergeSourceIdentityFields,
+  mergeToolResultSources,
+  sourceIdentityKeys,
+} from './source-identity.js'

@@ -14,11 +14,26 @@ export interface WebFetchDependencies {
   ) => Promise<readonly { address: string; family: number }[]>
 }
 
+export type WebFetchContentKind = 'html' | 'json' | 'xml' | 'text' | 'csv'
+
+export type WebFetchFailureKind = 'deterministic' | 'transient'
+
+export interface StructuredContentSummary {
+  readonly kind: Exclude<WebFetchContentKind, 'html'>
+  readonly rootType?: 'object' | 'array' | 'value'
+  readonly keys?: readonly string[]
+  readonly itemCount?: number
+  readonly lineCount?: number
+  readonly rootTag?: string
+  readonly header?: string
+}
+
 export interface WebFetchClientOptions extends WebFetchDependencies {
   readonly userAgent?: string
   readonly timeoutMs?: number
   readonly maxRedirects?: number
   readonly maxBytes?: number
+  readonly maxResponseBytes?: number
   readonly allowedContentTypes?: readonly string[]
 }
 
@@ -41,6 +56,13 @@ export interface WebFetchDiagnostics {
   readonly errorCode?: WebFetchDiagnosticStatus
   readonly statusCode?: number
   readonly contentType?: string
+  readonly contentKind?: WebFetchContentKind
+  readonly failureKind?: WebFetchFailureKind
+  readonly retryable?: boolean
+  readonly actionHint?: string
+  readonly partial?: boolean
+  readonly truncated?: boolean
+  readonly truncationReason?: string
   readonly redirectCount: number
   readonly rawBytes: number
   readonly parseInputBytes: number
@@ -64,6 +86,12 @@ export interface FetchedPage {
   readonly text?: string
   readonly links?: readonly FetchedLink[]
   readonly artifactRef?: string
+  readonly contentDigest?: string
+  readonly contentKind?: WebFetchContentKind
+  readonly partial?: boolean
+  readonly truncated?: boolean
+  readonly truncationReason?: string
+  readonly structuredSummary?: StructuredContentSummary
   readonly title?: string
   readonly description?: string
   readonly ogTitle?: string

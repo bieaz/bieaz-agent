@@ -28,6 +28,8 @@ export interface SearchSourceCandidate {
   readonly redirectChain?: readonly string[]
   readonly contentDigest?: string
   readonly domain?: string
+  readonly publishedAt?: string
+  readonly updatedAt?: string
   readonly quality?: SearchSourceQualityInput
 }
 
@@ -35,6 +37,8 @@ export interface RankSearchSourcesOptions {
   readonly preferredDomains?: readonly string[]
   readonly maxResults?: number
   readonly canonicalizeUrl?: (url: string) => string
+  readonly freshnessWeight?: number
+  readonly freshnessReferenceTimeMs?: number
 }
 
 export interface RankedSearchSource {
@@ -50,6 +54,13 @@ export interface RankedSearchSource {
   readonly sourceIndependenceGroup: string
   readonly score: number
   readonly reasons: readonly string[]
+  readonly finalUrl?: string
+  readonly canonicalUrl?: string
+  readonly redirectChain?: readonly string[]
+  readonly contentDigest?: string
+  readonly publishedAt?: string
+  readonly updatedAt?: string
+  readonly freshness?: number
 }
 
 interface WorkingSource {
@@ -60,10 +71,13 @@ interface WorkingSource {
   readonly quality: SearchSourceQualityStatus
   readonly provider: string
   readonly providerRank: number
-  readonly canonicalUrl?: string
+  readonly canonicalUrl: string
   readonly finalUrl?: string
   readonly redirectChain: readonly string[]
   readonly contentDigest?: string
+  readonly publishedAt?: string
+  readonly updatedAt?: string
+  readonly freshness?: number
 }
 
 const TRACKING_PARAMETER_PATTERN = /^(?:utm_.+|fbclid|gclid|msclkid|mc_cid|mc_eid)$/iu
@@ -87,8 +101,22 @@ export function rankSearchSources(
   ) {
     throw new RangeError('maxResults must be a non-negative finite number')
   }
+  if (
+    options.freshnessWeight !== undefined &&
+    (!Number.isFinite(options.freshnessWeight) || options.freshnessWeight < 0)
+  ) {
+    throw new RangeError('freshnessWeight must be a non-negative finite number')
+  }
+  if (
+    options.freshnessReferenceTimeMs !== undefined &&
+    !Number.isFinite(options.freshnessReferenceTimeMs)
+  ) {
+    throw new RangeError('freshnessReferenceTimeMs must be a finite number')
+  }
 
   const canonicalize = options.canonicalizeUrl ?? normalizeSourceUrl
+  const freshnessWeight = options.freshnessWeight ?? 0
+  const freshnessReferenceTimeMs = options.freshnessReferenceTimeMs ?? Date.now()
   const working: WorkingSource[] = []
   const seenUrls = new Set<string>()
 
@@ -101,6 +129,17 @@ export function rankSearchSources(
 
     const domain = resolveDomain(candidate.domain, url)
     const providerRank = normalizeRank(candidate.rank, originalIndex + 1)
+    const finalUrl = candidate.finalUrl === undefined ? undefined : canonicalize(candidate.finalUrl)
+    const canonicalUrl = canonicalize(candidate.canonicalUrl ?? candidate.url)
+    const redirectChain = (candidate.redirectChain ?? [])
+      .map(canonicalize)
+      .filter((value) => value.length > 0)
+    const contentDigest = candidate.contentDigest?.trim()
+    const publishedAt = candidate.publishedAt?.trim()
+    const updatedAt = candidate.updatedAt?.trim()
+    const freshness =
+      computeFreshness(updatedAt, freshnessReferenceTimeMs) ??
+      computeFreshness(publishedAt, freshnessReferenceTimeMs)
     working.push({
       candidate,
       originalIndex,
@@ -109,17 +148,13 @@ export function rankSearchSources(
       quality: resolveQuality(candidate.quality),
       provider: candidate.provider?.trim() || 'unknown',
       providerRank,
-      ...(candidate.canonicalUrl === undefined
-        ? {}
-        : { canonicalUrl: canonicalize(candidate.canonicalUrl) }),
-      ...(candidate.finalUrl === undefined ? {} : { finalUrl: canonicalize(candidate.finalUrl) }),
-      redirectChain: (candidate.redirectChain ?? [])
-        .map(canonicalize)
-        .filter((value) => value.length > 0),
-      ...(candidate.contentDigest?.trim() === undefined ||
-      candidate.contentDigest.trim().length === 0
-        ? {}
-        : { contentDigest: candidate.contentDigest.trim() }),
+      canonicalUrl,
+      ...(finalUrl === undefined ? {} : { finalUrl }),
+      redirectChain,
+      ...(contentDigest === undefined || contentDigest.length === 0 ? {} : { contentDigest }),
+      ...(publishedAt === undefined || publishedAt.length === 0 ? {} : { publishedAt }),
+      ...(updatedAt === undefined || updatedAt.length === 0 ? {} : { updatedAt }),
+      ...(freshness === undefined ? {} : { freshness }),
     })
   }
 
@@ -146,12 +181,17 @@ export function rankSearchSources(
           ? providerRankScore
           : clampScore(source.candidate.score)
       const preferred = preferredDomains.has(source.domain)
+      const freshnessAdjustment =
+        source.freshness === undefined || freshnessWeight === 0
+          ? 0
+          : (source.freshness - 0.5) * freshnessWeight
       const score =
         providerRankScore * 0.25 +
         qualityScore * 0.35 +
         sourceIndependence * 0.3 +
         providerScore * 0.1 +
-        (preferred ? 0.08 : 0)
+        (preferred ? 0.08 : 0) +
+        freshnessAdjustment
 
       return {
         source,
@@ -166,6 +206,7 @@ export function rankSearchSources(
           sameDomainCount,
           preferred,
           sourceIndependence,
+          freshnessWeight,
         ),
       }
     })
@@ -188,6 +229,13 @@ export function rankSearchSources(
     sourceIndependenceGroup: `source-group-${group + 1}`,
     score,
     reasons,
+    canonicalUrl: source.canonicalUrl,
+    ...(source.finalUrl === undefined ? {} : { finalUrl: source.finalUrl }),
+    ...(source.redirectChain.length === 0 ? {} : { redirectChain: source.redirectChain }),
+    ...(source.contentDigest === undefined ? {} : { contentDigest: source.contentDigest }),
+    ...(source.publishedAt === undefined ? {} : { publishedAt: source.publishedAt }),
+    ...(source.updatedAt === undefined ? {} : { updatedAt: source.updatedAt }),
+    ...(source.freshness === undefined ? {} : { freshness: source.freshness }),
   }))
 }
 
@@ -366,6 +414,7 @@ function buildReasons(
   sameDomainCount: number,
   preferred: boolean,
   independence: number,
+  freshnessWeight: number,
 ): readonly string[] {
   const reasons: string[] = ['provider-rank', `quality-${source.quality}`]
   if (groupSize > 1) {
@@ -380,8 +429,27 @@ function buildReasons(
   if (preferred) {
     reasons.push('preferred-domain')
   }
+  if (freshnessWeight > 0 && source.freshness !== undefined) {
+    reasons.push(source.freshness >= 0.5 ? 'freshness-recent' : 'freshness-old')
+  }
   if (independence >= 0.99) {
     reasons.push('independent-source')
   }
   return reasons
+}
+
+function computeFreshness(
+  timestamp: string | undefined,
+  referenceTimeMs: number,
+): number | undefined {
+  if (timestamp === undefined || timestamp.trim().length === 0) {
+    return undefined
+  }
+  const parsed = Date.parse(timestamp)
+  if (!Number.isFinite(parsed)) {
+    return undefined
+  }
+  const ageMs = Math.max(0, referenceTimeMs - parsed)
+  const yearMs = 365 * 24 * 60 * 60 * 1000
+  return Number(Math.exp(-ageMs / yearMs).toFixed(6))
 }

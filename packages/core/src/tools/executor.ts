@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto'
+import { estimateTextTokens } from '../context/token-estimate.js'
+import { resolveToolProfileBudget } from '../context/tool-profile-budget.js'
 import type {
   ProcessToolResultOptions,
   ResolvedRunBudget,
@@ -104,6 +106,9 @@ export function canonicalizeToolUrl(rawUrl: string): string {
       if (normalizedKey.startsWith('utm_') || TRACKING_QUERY_PARAMS.has(normalizedKey)) {
         url.searchParams.delete(key)
       }
+    }
+    if (url.search === '' && url.href.endsWith('?')) {
+      url.search = ''
     }
     return url.toString()
   } catch {
@@ -331,7 +336,7 @@ export function createDuplicateToolResult(
     content,
     rawResultBytes: bytes,
     providerContextBytes: bytes,
-    estimatedTokens: Math.ceil(bytes / 4),
+    estimatedTokens: estimateTextTokens(content),
     truncated: false,
     terminationReason: 'completed',
     artifactRefs: [],
@@ -359,7 +364,7 @@ export function createBudgetExhaustedToolResult(
     errorCode: 'budget-exhausted',
     rawResultBytes: bytes,
     providerContextBytes: bytes,
-    estimatedTokens: Math.ceil(bytes / 4),
+    estimatedTokens: estimateTextTokens(content),
     truncated: options.truncated === true,
     terminationReason: 'budget-exhausted',
     artifactRefs: [],
@@ -493,7 +498,15 @@ export function createToolExecutor(registry: ToolRegistry, timeoutMs = 5000): To
   return {
     async execute(call, options = {}) {
       const started = performance.now()
-      const requestedTimeoutMs = Math.max(0, options.timeoutMs ?? timeoutMs)
+      const configuredTimeoutMs = Math.max(0, options.timeoutMs ?? timeoutMs)
+      const profileTimeoutMs =
+        options.runState === undefined
+          ? undefined
+          : resolveToolProfileBudget(options.runState.budget.profile).maxToolTimeoutMs
+      const requestedTimeoutMs =
+        profileTimeoutMs === undefined
+          ? configuredTimeoutMs
+          : Math.min(configuredTimeoutMs, profileTimeoutMs)
       const runRemainingMs = options.runState?.remainingWallTimeMs()
       const runWallBudgetBinds =
         runRemainingMs !== undefined && runRemainingMs <= requestedTimeoutMs

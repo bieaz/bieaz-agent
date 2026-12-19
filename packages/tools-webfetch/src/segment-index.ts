@@ -124,6 +124,10 @@ export function buildSegmentIndex(input: BuildSegmentIndexInput): SegmentIndex {
   return { segments, byKind }
 }
 
+export function emptySegmentIndex(): SegmentIndex {
+  return { segments: [], byKind: emptyKindCounts() }
+}
+
 export function recoverSegmentHtml(html: string, segment: Segment): string {
   const bytes = Buffer.from(html, 'utf8')
   const start = clampByteIndex(segment.byteStart, bytes.byteLength)

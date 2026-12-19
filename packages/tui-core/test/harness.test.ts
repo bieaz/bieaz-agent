@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
 import { DuckDuckGoClient, webSearchPreset } from '@crawler-agent/tools-websearch/index.js'
+import { WebFetchClient, webFetchPreset } from '@crawler-agent/tools-webfetch/index.js'
 import { createMockProvider } from '@crawler-agent/llm/index.js'
 import { createMiniHarness } from '../src/index.js'
 
@@ -29,6 +30,36 @@ describe('mini harness', () => {
     expect(result.status).toBe('completed')
     expect(result.answer).toContain('done:')
     await harness.dispose()
+  })
+
+  it('filters exposed tools through the toolNames allowlist', async () => {
+    const harness = await createMiniHarness({
+      provider: createMockProvider({ finalAnswer: () => 'done' }),
+      plugins: [
+        webSearchPreset({
+          client: new DuckDuckGoClient({
+            fetchImpl: async () =>
+              new Response(JSON.stringify({ RelatedTopics: [] }), {
+                headers: { 'content-type': 'application/json' },
+              }),
+          }),
+        }),
+        webFetchPreset({
+          client: new WebFetchClient({
+            fetchImpl: async () => new Response('<html><body>ok</body></html>'),
+            resolveHostname: async () => [{ address: '93.184.216.34', family: 4 }],
+          }),
+        }),
+      ],
+      toolNames: ['websearch', 'fetch_page'],
+    })
+
+    try {
+      expect(harness.registry.list().map((tool) => tool.name)).toEqual(['websearch', 'fetch_page'])
+      expect(harness.registry.get('parse_links')).toBeUndefined()
+    } finally {
+      await harness.dispose()
+    }
   })
 
   it('disposes the runtime context', async () => {

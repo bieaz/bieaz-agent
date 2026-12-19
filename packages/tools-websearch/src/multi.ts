@@ -31,6 +31,8 @@ export interface MultiWebSearchClientOptions {
   readonly canonicalizeUrl?: (url: string) => string
   readonly backendHealth?: WebSearchBackendHealthOptions
   readonly preferredDomains?: readonly string[]
+  readonly freshnessWeight?: number
+  readonly freshnessReferenceTimeMs?: number
 }
 
 interface IndexedBackend {
@@ -61,6 +63,8 @@ export class MultiWebSearchClient implements WebSearchClient {
   private readonly canonicalizeUrl: (url: string) => string
   private readonly healthOptions: WebSearchBackendHealthOptions | undefined
   private readonly preferredDomains: readonly string[] | undefined
+  private readonly freshnessWeight: number | undefined
+  private readonly freshnessReferenceTimeMs: number | undefined
   private readonly healthStates = new Map<number, BackendHealthState>()
 
   constructor(options: MultiWebSearchClientOptions) {
@@ -74,6 +78,8 @@ export class MultiWebSearchClient implements WebSearchClient {
     this.canonicalizeUrl = options.canonicalizeUrl ?? canonicalizeToolUrl
     this.healthOptions = options.backendHealth
     this.preferredDomains = options.preferredDomains
+    this.freshnessWeight = options.freshnessWeight
+    this.freshnessReferenceTimeMs = options.freshnessReferenceTimeMs
   }
 
   async search(input: WebSearchInput): Promise<WebSearchOutput> {
@@ -82,7 +88,7 @@ export class MultiWebSearchClient implements WebSearchClient {
       throw new Error('query must not be blank')
     }
     const maxResults = clampMaxResults(this.maxResults ?? input.maxResults ?? 5)
-    const outcomes = await this.runBackends({ query, maxResults }, maxResults)
+    const outcomes = await this.runBackends({ ...input, query, maxResults }, maxResults)
 
     const successes = outcomes
       .filter((outcome): outcome is BackendOutcome & { result: BackendResult } =>
@@ -194,9 +200,10 @@ export class MultiWebSearchClient implements WebSearchClient {
     const backendAttemptId = randomUUID()
     const startedAt = performance.now()
     try {
+      const timeoutMs = resolveBackendTimeout(input.timeoutMs, backend.timeoutMs)
       const output = await withTimeout(
         backend.client.search(input),
-        backend.timeoutMs ?? 5000,
+        timeoutMs,
         `${backend.name} timed out`,
       )
       const results = output.results.map((item) => ({
@@ -276,11 +283,17 @@ export class MultiWebSearchClient implements WebSearchClient {
         ...(item.redirectChain === undefined ? {} : { redirectChain: item.redirectChain }),
         ...(item.contentDigest === undefined ? {} : { contentDigest: item.contentDigest }),
         ...(item.domain === undefined ? {} : { domain: item.domain }),
+        ...(item.publishedAt === undefined ? {} : { publishedAt: item.publishedAt }),
+        ...(item.updatedAt === undefined ? {} : { updatedAt: item.updatedAt }),
         ...(item.quality === undefined ? {} : { quality: item.quality }),
       })),
       {
         maxResults,
         ...(this.preferredDomains === undefined ? {} : { preferredDomains: this.preferredDomains }),
+        ...(this.freshnessWeight === undefined ? {} : { freshnessWeight: this.freshnessWeight }),
+        ...(this.freshnessReferenceTimeMs === undefined
+          ? {}
+          : { freshnessReferenceTimeMs: this.freshnessReferenceTimeMs }),
         canonicalizeUrl: this.canonicalizeUrl,
       },
     )
@@ -289,8 +302,16 @@ export class MultiWebSearchClient implements WebSearchClient {
       const original = byCanonicalUrl.get(source.url)
       return {
         ...(original ?? { title: source.title, url: source.url }),
+        sourceId: source.sourceId ?? original?.sourceId ?? source.canonicalUrl ?? source.url,
         title: original?.title ?? source.title,
         url: original?.url ?? source.url,
+        ...(source.finalUrl === undefined ? {} : { finalUrl: source.finalUrl }),
+        ...(source.canonicalUrl === undefined ? {} : { canonicalUrl: source.canonicalUrl }),
+        ...(source.redirectChain === undefined ? {} : { redirectChain: source.redirectChain }),
+        ...(source.contentDigest === undefined ? {} : { contentDigest: source.contentDigest }),
+        ...(source.publishedAt === undefined ? {} : { publishedAt: source.publishedAt }),
+        ...(source.updatedAt === undefined ? {} : { updatedAt: source.updatedAt }),
+        ...(source.freshness === undefined ? {} : { freshness: source.freshness }),
         provider: source.provider,
         rank: source.rank,
         domain: source.domain,
@@ -476,6 +497,24 @@ function createDiagnostics(
 
 function clampMaxResults(value: number): number {
   return Math.max(1, Math.min(10, Math.round(value)))
+}
+
+function resolveBackendTimeout(
+  inputTimeoutMs: number | undefined,
+  backendTimeoutMs: number | undefined,
+): number {
+  const backendTimeout = normalizePositiveTimeout(backendTimeoutMs, 5_000)
+  if (inputTimeoutMs === undefined) {
+    return backendTimeout
+  }
+  return Math.min(backendTimeout, normalizePositiveTimeout(inputTimeoutMs, backendTimeout))
+}
+
+function normalizePositiveTimeout(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) {
+    return fallback
+  }
+  return Math.max(1, Math.floor(value))
 }
 
 async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {

@@ -20,6 +20,7 @@ import type {
 } from '@crawler-agent/core/index.js'
 import { createEventDispatcher } from '@crawler-agent/runtime/index.js'
 import { createJsonlRunStore } from '../src/index.js'
+import { createLegacyRunTrace, serializeRunTrace } from '../src/trace.js'
 
 const runId = '00000000-0000-4000-8000-000000000001'
 const sessionId = '00000000-0000-4000-8000-000000000002'
@@ -135,6 +136,7 @@ describe('jsonl run store', () => {
   it('persists a reconstructable trace with stable run, step, attempt, tool, and source links', async () => {
     const rootDir = await createTemporaryDirectory()
     const store = createJsonlRunStore({ rootDir })
+    const traceDigest = `sha256:${'a'.repeat(64)}`
     const tools: readonly ToolDefinition[] = [
       {
         name: 'websearch',
@@ -186,6 +188,8 @@ describe('jsonl run store', () => {
               finalUrl: 'https://source.example/alpha',
               title: 'Alpha page',
               body: '<html>alpha</html>',
+              contentDigest: traceDigest,
+              redirects: ['https://short.example/alpha'],
               artifactRef: 'sha256:alpha',
             }),
             artifactRefs: ['sha256:alpha'],
@@ -264,31 +268,28 @@ describe('jsonl run store', () => {
         step: 1,
         providerAttemptIds: [trace.providerAttempts[0]?.attemptId],
         toolCallIds: ['search-call', 'fetch-call'],
-        sourceIds: ['source:alpha', 'sha256:alpha'],
+        sourceIds: ['source:alpha'],
       }),
     )
-    expect(trace.sources).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({
-          sourceId: 'source:alpha',
-          title: 'Alpha source',
-          url: 'https://source.example/alpha',
-          domain: 'source.example',
-          publishedAt: '2026-12-13T00:00:00.000Z',
-          tool: 'websearch',
-          step: 1,
-          callId: 'search-call',
-        }),
-        expect.objectContaining({
-          sourceId: 'sha256:alpha',
-          title: 'Alpha page',
-          url: 'https://source.example/alpha',
-          tool: 'fetch_page',
-          step: 1,
-          callId: 'fetch-call',
-        }),
-      ]),
-    )
+    expect(trace.sources).toHaveLength(1)
+    expect(trace.sources[0]).toMatchObject({
+      sourceId: 'source:alpha',
+      title: 'Alpha source',
+      url: 'https://source.example/alpha',
+      finalUrl: 'https://source.example/alpha',
+      canonicalUrl: 'https://source.example/alpha',
+      redirectChain: ['https://short.example/alpha'],
+      contentDigest: traceDigest,
+      domain: 'source.example',
+      publishedAt: '2026-12-13T00:00:00.000Z',
+      tool: 'websearch',
+      step: 1,
+      callId: 'search-call',
+    })
+    expect(trace.toolCalls.map((call) => call.sourceIds)).toEqual([
+      ['source:alpha'],
+      ['source:alpha'],
+    ])
     expect(trace.recall).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -983,6 +984,19 @@ describe('run trace budget and skipped tool records', () => {
         maxWallTimeMs: 120_000,
         maxParallelReadOnlyCalls: 3,
       },
+      toolProfile: {
+        maxSearchSnippetBytes: 640,
+        maxSearchResultBytes: 8_192,
+        maxSearchTimeoutMs: 5_000,
+        maxFetchTextBytes: 6_000,
+        maxFetchPayloadBytes: 16_384,
+        maxFetchSegments: 24,
+        maxFetchNavigationLinks: 16,
+        maxFetchNavigationBytes: 1_600,
+        maxFetchSegmentPreviewBytes: 128,
+        maxFetchTimeoutMs: 10_000,
+        maxToolTimeoutMs: 12_000,
+      },
     })
     expect(loaded.trace.toolCalls.map((call) => call.status)).toEqual(['completed', 'skipped'])
     expect(loaded.trace.toolCalls[1]).toEqual(
@@ -994,6 +1008,178 @@ describe('run trace budget and skipped tool records', () => {
         duplicateSimilarity: 1,
       }),
     )
+  })
+})
+
+describe('run store source identity compatibility', () => {
+  it('loads legacy structured sources that lack extended identity fields', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-legacy`, sessionId: `${sessionId}-legacy` }
+    const source = {
+      sourceId: 'legacy-source',
+      title: 'Legacy source',
+      url: 'https://legacy.example/article',
+      publishedAt: '2026-12-01T00:00:00.000Z',
+    }
+    const tool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Legacy source fixture.',
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: JSON.stringify({ results: [source] }),
+          sources: [source],
+        }
+      },
+    }
+    let request = 0
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          request++
+          if (request === 1) {
+            return {
+              type: 'tool-calls',
+              toolCalls: [{ id: 'legacy-call', name: 'websearch', arguments: {} }],
+            }
+          }
+          return { type: 'final', content: 'legacy loaded' }
+        },
+      },
+      runtime: createToolRuntime(createToolRegistryWith(tool)),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const result = await loop.run(session, 'load legacy source', ids)
+    await writer.commit(result)
+
+    const loaded = await store.loadRun(ids.runId)
+
+    expect(loaded.result.toolCalls?.[0]?.result.sources).toEqual([source])
+  })
+
+  it.each([
+    ['contentDigest', { contentDigest: 'not-a-sha256-digest' }],
+    ['redirectChain', { redirectChain: ['https://example.com/a', 42] }],
+    ['canonicalUrl', { canonicalUrl: 'not a valid url' }],
+    ['updatedAt', { updatedAt: 'not-a-timestamp' }],
+  ])('rejects a malformed %s in a new structured source', async (label, invalidFields) => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = {
+      runId: `${runId}-invalid-${label}`,
+      sessionId: `${sessionId}-invalid-${label}`,
+    }
+    const source = {
+      sourceId: 'invalid-source',
+      title: 'Invalid source',
+      url: 'https://example.com/invalid',
+      ...invalidFields,
+    }
+    const tool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Invalid source fixture.',
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: '{}',
+          sources: [source as never],
+        }
+      },
+    }
+    let request = 0
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          request++
+          if (request === 1) {
+            return {
+              type: 'tool-calls',
+              toolCalls: [{ id: 'invalid-call', name: 'websearch', arguments: {} }],
+            }
+          }
+          return { type: 'final', content: 'invalid recorded' }
+        },
+      },
+      runtime: createToolRuntime(createToolRegistryWith(tool)),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const result = await loop.run(session, 'record invalid source', ids)
+    await writer.commit(result)
+
+    await expect(store.loadRun(ids.runId)).rejects.toMatchObject({
+      name: 'RunStoreError',
+      code: 'invalid-record',
+    })
+  })
+
+  it('loads a faithful legacy trace generated before source identity merging', async () => {
+    const rootDir = await createTemporaryDirectory()
+    const store = createJsonlRunStore({ rootDir })
+    const ids = { runId: `${runId}-legacy-trace`, sessionId: `${sessionId}-legacy-trace` }
+    const url = 'https://legacy.example/article'
+    const tools: readonly ToolDefinition[] = [
+      {
+        name: 'websearch',
+        description: 'Legacy search fixture.',
+        parameters: { type: 'object' },
+        execute() {
+          return {
+            content: JSON.stringify({ results: [{ title: 'Legacy', url }] }),
+            sources: [{ sourceId: 'legacy:search', title: 'Legacy', url }],
+          }
+        },
+      },
+      {
+        name: 'fetch_page',
+        description: 'Legacy fetch fixture.',
+        parameters: { type: 'object' },
+        execute() {
+          return {
+            content: JSON.stringify({ finalUrl: url, title: 'Legacy page' }),
+            artifactRefs: ['legacy-artifact'],
+          }
+        },
+      },
+    ]
+    let request = 0
+    const registry = createToolRegistry()
+    for (const tool of tools) registry.register(tool)
+    const loop = createAgentLoop({
+      provider: {
+        async request() {
+          request++
+          if (request === 1) {
+            return {
+              type: 'tool-calls',
+              toolCalls: [
+                { id: 'legacy-search', name: 'websearch', arguments: { query: 'legacy' } },
+                { id: 'legacy-fetch', name: 'fetch_page', arguments: { url } },
+              ],
+            }
+          }
+          return { type: 'final', content: 'legacy trace loaded' }
+        },
+      },
+      runtime: createToolRuntime(registry),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const session = createSession(ids.sessionId)
+    const writer = await store.beginRun({ ...ids, session })
+    const result = await loop.run(session, 'legacy trace', ids)
+    await writer.commit(result)
+    const legacyTrace = createLegacyRunTrace({
+      runId: ids.runId,
+      sessionRecords: session.records(),
+      result,
+    })
+    await writeFile(join(rootDir, ids.runId, 'trace.json'), serializeRunTrace(legacyTrace), 'utf8')
+
+    await expect(store.loadTrace(ids.runId)).resolves.toEqual(legacyTrace)
   })
 })
 

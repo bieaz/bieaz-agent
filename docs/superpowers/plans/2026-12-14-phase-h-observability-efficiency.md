@@ -31,6 +31,9 @@
 - 原始 HTML、页面快照、分段正文和大结果可以存 artifact，但不能默认、反复进入 Provider 上下文；默认上下文必须保留指向完整页面和导航的恢复路径。
 - 页面质量是排序和诊断信号，不是无条件删除规则；表格、列表、脚注、附录、分页和导航链接不能被默认提取策略静默丢弃。
 - H2 至少提供 `balanced` 和 `high-recall` 两个通用预算档位；档位是产品配置，不是 Bench 分支。预算同时覆盖次数、字节、估算 Token 和时间。
+- `balanced` / `high-recall` 必须真正影响工具载荷预算，而不只影响 Run 次数上限；搜索 snippet、搜索结果字节、抓取正文/总载荷、segment/navigation 数量和超时都必须有可审计的 profile 值。
+- Provider 可见的工具 `content` 只保留完成当前任务所需的证据、截断状态和可恢复引用；`diagnostics`、`timings`、后端健康、`sourceIds`、`recall`、完整重定向链等审计元数据必须留在 `ToolResult.diagnostics`、Session 和 RunStore trace，不得在 `content` 中重复膨胀。
+- Token 预算必须使用保守、确定性的估算器并在 UTF-8 安全边界截断；Provider 报告的 usage 仍是权威值，未知 usage 不得伪装为真实 0。
 - 多阶段检索最多进行一次显式、增量的后续发现轮次；只读工具并行必须仅限相互独立的调用，使用有界并发和确定性合并顺序，同 host 抓取、限流和依赖调用保持串行。
 - 精确重复和近似重复必须分别识别；重复结果应可解释地复用、跳过或降权，不能静默伪装成新证据。
 - H 不实现 Research Agent 的 claim ledger、来源冲突判定、引用验证、跨 Run 研究记忆或最终答案可信度认证；这些属于独立 Research 方案，不能借 H2 优化之名混入。
@@ -45,6 +48,8 @@
 - **敏感数据泄漏：** 错误消息、工具参数、搜索结果 URL、附件签名链接和 Runner stderr 都可能携带凭据，脱敏不能只覆盖 `authorization` header。
 - **跨层归因：** 同一 Run 可能经历 Task retry、Provider retry 和多次 Tool call；不能把不同层级的 attempt 计数混在一起，也不能丢失父级关联。
 - **大页面与重复动作：** 页面正文、导航、链接、原始 HTML、分段索引和 artifact 引用是不同数据；同一 URL/query 的精确或近似重复必须在进入 Provider 前被识别。
+- **模型可见载荷膨胀：** 把 diagnostics、timings、backend 列表、sourceIds、recall 和重定向链同时塞进 Provider `content` 会重复计费并淹没证据；审计信息必须保留在 Trace/Session，模型只看到必要证据与恢复引用。
+- **范围/路径提取错误：** JSON path 歧义、CSV 引号换行、纯文本多字节截断、XML 嵌套或未命中若静默成功或重新下载，都会制造错误证据；必须用确定性结构化失败、UTF-8 边界和网络请求计数测试。
 - **隐藏证据损失：** 只按正文相似度或固定长度截断会丢掉表格、脚注、附录、分页入口和导航链接；H2 验收必须验证这些区域仍可发现和恢复。
 - **提前结束的正确性：** H2 触发最终收束时必须保留来源和不确定性，不能把“预算耗尽”伪装成“任务成功且答案完整”。
 - **并行副作用：** 只读并行结果合并后必须保持稳定顺序；失败、超时、限流和同 host 调用不能被并行化改变语义或绕过 Crawler 限速。
@@ -94,6 +99,20 @@
 - Modify（Task 14 扩展）: `packages/core/src/tools/types.ts`、`packages/core/src/agent/agent.ts`、`packages/run-store/src/store.ts`、`trace.ts`、`types.ts` — 来源身份字段、证据合并、trace 持久化与旧记录兼容。
 - Modify（Task 14 扩展）: `packages/tools-websearch/src/tool.ts`、`types.ts`、`multi.ts`、`source-ranking.ts`、`index.ts` — snippet/结果字节预算、只读并行标记和来源身份输出。
 - Create/Modify（Task 14 扩展测试）: `packages/core/test/source-identity.test.ts`、`packages/run-store/test/store.test.ts`、`packages/tools-websearch/test/websearch.test.ts`、`packages/core/test/agent-control.test.ts` — 来源合并、载荷预算、并行标记与旧记录加载测试。
+- Create（Task 15 扩展）: `packages/core/src/context/token-estimate.ts`、`packages/core/src/context/tool-profile-budget.ts` — 保守 Token 估算、UTF-8 安全预算截断，以及 `balanced`/`high-recall` 的工具载荷与超时配置。
+- Modify（Task 15 扩展）: `packages/core/src/context/projector.ts`、`packages/core/src/tools/types.ts`、`executor.ts`、`results.ts`、`index.ts`、`packages/core/src/agent/agent.ts` — Token 预算统一、工具 payload 边界、空 `?` URL 规范化和审计元数据与 Provider content 分离。
+- Modify（Task 15 扩展）: `packages/tools-websearch/src/tool.ts`、`multi.ts`、`types.ts`、`duckduckgo.ts`、`tavily.ts`、`packages/tools-webfetch/src/tools.ts`、`types.ts`、`client.ts` — profile 载荷上限、真实请求超时、Provider 可见内容精简和恢复引用保留。
+- Modify（Task 15 扩展）: `packages/tui-core/src/harness.ts`、`apps/runner/src/harness.ts`、`search.ts`、`command.ts` — Runner 固定工具 schema 成本审计、可选工具集合配置与公平的 baseline/optimized 计时口径。
+- Create/Modify（Task 15 扩展测试）: `packages/core/test/token-estimate.test.ts`、`packages/core/test/tools.test.ts`、`context-projector.test.ts`、`tool-results.test.ts`、`agent-control.test.ts`、`packages/tools-websearch/test/websearch.test.ts`、`multi.test.ts`、`packages/tools-webfetch/test/tools.test.ts`、`large-page.test.ts`、`packages/tui-core/test/harness.test.ts`、`apps/runner/test/harness.test.ts`、`search.test.ts`、`command.test.ts` — 空 `?` 去重、payload 分离、profile 档位、Token 估算、超时和 Runner schema 成本测试。
+- Create（Task 16 扩展）: `packages/tools-webfetch/src/range-extraction.ts`、`packages/tools-webfetch/test/range-extraction.test.ts` — 大 JSON/文本/CSV/XML 的路径、范围和关键词定向提取。
+- Modify（Task 16 扩展）: `packages/tools-webfetch/src/page-snapshot.ts`、`tools.ts`、`types.ts`、`index.ts`、`test/structured-content.test.ts`、`large-page.test.ts`、`tools.test.ts`、`page-snapshot.test.ts` — 原始内容快照访问、`extract_content` 新参数、UTF-8 安全范围、结构化失败和恢复引用测试。
+
+### H3
+
+- Modify（H3-Task 1 / P0-1）: `packages/tools-webfetch/src/tools.ts`、`range-extraction.ts`、`page-snapshot.ts`、`types.ts`、`index.ts` 及测试 — HTML keyword/行/字节范围提取、artifactRef 与 contentFingerprint 语义分离。
+- Modify（H3-Task 2 / P0-2）: `packages/tools-webfetch/src/range-extraction.ts`、`tools.ts`、`types.ts` 及测试 — JSON `fields` 投影、数组分页和 `nextItemStart`。
+- Modify（H3-Task 3 / P0-3）: `packages/tools-webfetch/src/client.ts`、`tools.ts`、`packages/core/src/tools/executor.ts`（仅当需要保证诊断回传时）及测试 — fetch 端到端硬超时和结构化超时诊断。
+- Modify（H3-Task 4 / P0-4）: `packages/core/src/context/tool-profile-budget.ts`、`packages/tools-webfetch/src/tools.ts`、`packages/tools-websearch/src/tool.ts`（如描述膨胀）及测试 — `maxExtractBytes`、schema 压缩和 `toolSchema` 固定成本测量。
 
 ---
 
@@ -756,7 +775,7 @@ Expected: PASS。
 Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-websearch`
 Expected: PASS。获得明确批准后才提交。
 
-> 执行顺序说明：Task 12 保留为 H2 最终验收门，不重新编号；实际执行顺序为 Task 13、Task 14 → Task 12。
+> 执行顺序说明：Task 12 保留为 H2 最终验收门，不重新编号；实际执行顺序为 Task 13、Task 14 → Task 15、Task 16 → Task 12。
 
 ### Task 13（H2 扩展）：大页面可恢复抓取与结构化内容类型
 
@@ -798,7 +817,7 @@ Expected: PASS。获得明确批准后才提交。
 - Produces: 结构化内容快照带 `kind`（html/json/xml/text/csv）、有界文本/结构摘要和 artifact 引用；JSON/文本不套用 HTML 的 `pageQuality`/`segmentIndex` 语义，不被误判为 `empty` 或 `anti-bot`。
 - Produces: `fetch_page` 默认 payload 预算：对 `segmentIndex`、segment 预览和 `navigation` 设置默认字节/条目上限，并返回 `totalSegments`、`returnedSegments`、`segmentsTruncated`、`returnedByKind`、`navigation.totalLinks`/`linksTruncated`，完整索引仍可通过 `snapshot:<id>#index` 或 artifact 恢复；核心正文预算不得被辅助元数据压过。
 - Produces: `extract_content` 支持从快照按 selector/heading/anchor 做定向章节提取；selector 无匹配时返回 `matched: false`、`reason: 'selector-no-match'`、`isError: true`，并附 selector 和可用标题/候选区域，不静默返回空成功。
-- Produces: `WebFetchDiagnostics` 区分 `failureKind: 'deterministic' | 'transient'`、`retryable` 和 `actionHint`：`response-too-large`（硬上限）、`unsupported-content-type`、`invalid-url`、`unsafe-address`、确定性 HTTP 4xx 不诱导重试；`timeout`、`network-error`、429/5xx 仍可按预算重试。Run 内用 `WeakMap<ToolRunState, ...>` 保存确定性失败记忆，不修改 Core 的 `ToolRunState` 接口；Task 9 的 `claimFetch` 继续阻止同 URL 重复请求，不通过静默绕过去重来制造无限重试。
+- Produces: `WebFetchDiagnostics` 区分 `failureKind: 'deterministic' | 'transient'`、`retryable` 和 `actionHint`：`response-too-large`（硬上限）、`unsupported-content-type`、`invalid-url`、`unsafe-address`、确定性 HTTP 4xx 不诱导重试；`timeout`、`network-error`、429/5xx 保持 `failureKind: 'transient'`、`retryable: true` 且不写入确定性失败记忆，但同一 Run 内是否再次发起请求仍受 Task 9 `claimFetch` 去重与预算约束。Run 内用 `WeakMap<ToolRunState, ...>` 保存确定性失败记忆，不修改 Core 的 `ToolRunState` 接口；Task 9 的 `claimFetch` 继续阻止同 URL 重复请求，不通过静默绕过去重来制造无限重试。
 - Produces: `fetch_page` 声明 `readOnly: true` 和 `parallelSafe: true`；同 host 抓取仍由 Task 9 调度器串行化，`crawl_site` 保持串行。
 
 **Parallel Contract（与 Task 14）：**
@@ -939,9 +958,175 @@ Expected: PASS。
 
 记录本任务改动、测试数、来源身份契约与 Task 13 的接口状态；不自行 commit/push/merge。等待 Task 13 完成后由单一收口会话运行全量 `npm run check` 和 T1/T8 机制复测。
 
+### Task 15（H2 扩展）：检索载荷、预算与上下文效率收口
+
+> 背景：2026-12-18 的 `phase-h-v1` optimized/balanced 本地运行及后续复核显示：Provider 可见工具
+> 内容仍重复携带 diagnostics/recall/后端元数据；`balanced`/`high-recall` 只改变 Run 次数上限，未
+> 真正改变搜索/抓取载荷；空 `?` URL 的去重键不同；`bytes/4` 对非 ASCII 偏乐观；搜索/抓取/工具
+> 超时与 Runner 固定工具 schema 成本尚未统一校准。本任务在 Task 13/14 之后、Task 16 之前顺序执行，
+> 只做通用产品能力，不按 Bench、题目或数据集分支。
+
+**Files:**
+
+- Create: `packages/core/src/context/token-estimate.ts`
+- Create: `packages/core/src/context/tool-profile-budget.ts`
+- Modify: `packages/core/src/context/projector.ts`
+- Modify: `packages/core/src/tools/types.ts`、`executor.ts`、`results.ts`、`index.ts`
+- Modify: `packages/core/src/agent/agent.ts`
+- Modify: `packages/tools-websearch/src/tool.ts`、`multi.ts`、`types.ts`、`duckduckgo.ts`、`tavily.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`、`types.ts`、`client.ts`
+- Modify: `packages/tui-core/src/harness.ts`
+- Modify: `apps/runner/src/harness.ts`、`search.ts`、`command.ts`
+- Create: `packages/core/test/token-estimate.test.ts`
+- Modify: `packages/core/test/tools.test.ts`、`context-projector.test.ts`、`tool-results.test.ts`、`agent-control.test.ts`
+- Modify: `packages/tools-websearch/test/websearch.test.ts`、`multi.test.ts`
+- Modify: `packages/tools-webfetch/test/tools.test.ts`、`large-page.test.ts`
+- Modify: `packages/tui-core/test/harness.test.ts`、`apps/runner/test/harness.test.ts`、`search.test.ts`、`command.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 7 的工具结果预算/artifact、Task 9 的 `ToolRunState`/profile、Task 10 的上下文投影、Task 13/14 的搜索/抓取工具、Runner 适配器和 H1 trace。
+- Produces: `resolveToolProfileBudget(profile?: RunBudgetProfileName): ToolProfileBudget`；`ToolProfileBudget` 包含 `maxSearchSnippetBytes`、`maxSearchResultBytes`、`maxSearchTimeoutMs`、`maxFetchTextBytes`、`maxFetchPayloadBytes`、`maxFetchSegments`、`maxFetchNavigationLinks`、`maxFetchNavigationBytes`、`maxFetchSegmentPreviewBytes`、`maxFetchTimeoutMs`、`maxToolTimeoutMs`。返回 `balanced`、`high-recall` 或未提供 profile 时的兼容默认值，初始值固定为：
+  - `balanced`：search snippet `320` 字节、search 结果 `4,096` 字节、fetch 正文 `3,000` 字节、fetch 总载荷 `8,192` 字节、fetch segment `12`、navigation link `8`、navigation 字节 `800`、segment preview `64` 字节、search timeout `3,500ms`、fetch timeout `7,500ms`、tool timeout `9,000ms`；
+  - `high-recall`：search snippet `640` 字节、search 结果 `8,192` 字节、fetch 正文 `6,000` 字节、fetch 总载荷 `16,384` 字节、fetch segment `24`、navigation link `16`、navigation 字节 `1,600`、segment preview `128` 字节、search timeout `5,000ms`、fetch timeout `10,000ms`、tool timeout `12,000ms`；
+  - 无 Run/profile 的直接工具调用保持当前默认量级（search `480`/`6,144`，fetch 正文 `4,000`、总载荷 `12,288`、segment `24`、navigation link `12`），避免破坏兼容调用。
+- Produces: `estimateTextTokens(value: string): number`、`estimateSerializedTokens(value: unknown): number` 与 `fitTextToTokenBudget(value: string, options: { readonly maxBytes?: number; readonly maxEstimatedTokens?: number }): { readonly text: string; readonly bytes: number; readonly estimatedTokens: number; readonly truncated: boolean }`。估算器必须确定性、保守处理非 ASCII：ASCII 字节按 `4` 字节/Token，非 ASCII 码点按 `1` Token，向上取整；Provider 实际 usage 仍单独记录，未知 usage 不得写为 0。
+- Produces: `websearch` 的 Provider `content` 不再包含 `diagnostics`、`backends`、`sourceIds`、`recall`、`resultEnvelope` 审计对象；只保留 `provider`、`query`、有界 `results`（标题、URL、snippet）和紧凑恢复信息（`truncated`、`snippetTruncated`、`artifactRef`、`droppedResults`）。完整诊断继续放在 `ToolResult.diagnostics`、Session 与 RunStore trace。
+- Produces: `fetch_page` 的 Provider `content` 保留任务所需证据与恢复路径：`snapshotId`、`finalUrl`、标题/描述、`text`、`partial`/`truncated`/`truncationReason`、`structuredSummary`、有界 `navigation`/`segmentIndex`、artifact/segment 恢复引用和 `pageQuality.status`；`diagnostics`、`timings`、完整 `pageQuality` 细节、`recall`、`redirects`、`contentLength` 等只放在 `ToolResult.diagnostics`/trace。Provider content 必须同时满足 `maxFetchPayloadBytes`。
+- Produces: `canonicalizeToolUrl` 将空查询分隔符规范化掉，使 `https://nodejs.org/dist/index.json` 与 `https://nodejs.org/dist/index.json?` 使用同一去重 key；非空查询和签名参数保持不变。
+- Produces: `WebSearchInput.timeoutMs` 与搜索后端真实 Abort 超时；`fetch_page`/`websearch` 从 `context.runState.budget.profile` 读取 payload 与 timeout 上限，显式工具选项可覆盖默认值但不能绕过 profile 上限。`ToolExecutor` 以 `min(runtime timeout, run wall remaining, profile maxToolTimeoutMs)` 作为实际工具超时。
+- Produces: `MiniHarnessOptions.toolNames?: readonly string[]`、`RunnerHarnessOptions.toolNames?: readonly string[]` 和 `CRAWLER_AGENT_TOOL_NAMES`（逗号分隔、去重、拒绝未知工具名）。未配置时保留全部现有工具；配置时只向 Provider 暴露并允许执行白名单工具。Task 12 的 baseline/optimized 必须使用相同工具集合。
+- Constraint: 不修改 `benchmarks/phase-h-v1` 数据、评分器或 `benchmarks/harness-bench`，不注册 Bench 专属工具或按题目切换 profile。
+
+- [ ] **Step 1: 写失败的载荷分离、URL、profile、Token 与超时测试**
+
+在核心、搜索、抓取和 Runner 测试中至少加入以下断言：
+
+```ts
+const fetched = JSON.parse(fetchResult.content)
+expect(fetched).not.toHaveProperty('diagnostics')
+expect(fetched).not.toHaveProperty('recall')
+expect(fetched).not.toHaveProperty('redirects')
+expect(fetched.pageQuality).toEqual({ status: 'ok' })
+expect(fetched.snapshotId).toEqual(expect.any(String))
+expect(fetchResult.diagnostics).toEqual(
+  expect.objectContaining({ recall: expect.any(Object), timings: expect.any(Object) }),
+)
+expect(canonicalizeToolUrl('https://nodejs.org/dist/index.json?')).toBe(
+  canonicalizeToolUrl('https://nodejs.org/dist/index.json'),
+)
+expect(estimateTextTokens('中文'.repeat(100))).toBe(200)
+```
+
+同时覆盖：`websearch`/`fetch_page` 的审计字段只存在于 `ToolResult.diagnostics`/trace、Provider `content` 保留 `pageQuality.status`/`truncated`/`partial`/snapshot/artifact/segment 恢复路径；`balanced` 与 `high-recall` 在相同大结果 fixture 下产生不同且有上限的 `providerContextBytes`；空 `?` 与普通 URL 去重、追踪参数被移除但签名参数保留；`maxEstimatedTokens` 对中文和 JSON 内容按新估算器截断；DuckDuckGo/Tavily/Bing 在超时后真正 abort；`CRAWLER_AGENT_TOOL_NAMES` 配置后 `MiniHarness`/Runner 只暴露并允许白名单工具，未配置时工具集合不变。
+
+Run: `npx vitest run packages/core/test/token-estimate.test.ts packages/core/test/tools.test.ts packages/core/test/context-projector.test.ts packages/core/test/tool-results.test.ts packages/core/test/agent-control.test.ts packages/tools-websearch/test packages/tools-webfetch/test packages/tui-core/test/harness.test.ts apps/runner/test`
+Expected: FAIL。
+
+- [ ] **Step 2: 分离 Provider content 与审计元数据，并修复空 `?` URL 去重**
+
+在 `websearch`/`fetch_page` 的结果构造中移除 Provider `content` 里的 diagnostics、recall、timings、后端列表、sourceIds、完整 redirect chain 等审计字段，把完整事实继续写入 `ToolResult.diagnostics`（以及已有的 Session/RunStore 路径）；仅保留完成任务所需的证据、状态和恢复引用。修改 `canonicalizeToolUrl`，在移除 fragment、追踪参数和默认端口后，若 URL 只有一个空 `?` 分隔符，则清除该空查询分隔符；非空查询、重复参数和签名参数不得被误删。同步更新 `source-identity` 相关测试，确保规范化变化不会合并不同合法来源。
+
+- [ ] **Step 3: 实现 profile 驱动的载荷预算和总载荷上限**
+
+实现 `tool-profile-budget.ts` 并把 profile 预算接入 `websearch`、`fetch_page` 和 `ToolExecutor`。`websearch` 先按 `maxSearchSnippetBytes` 截断 snippet，再按 `maxSearchResultBytes` 选择结果并保留紧凑恢复引用；`fetch_page` 按 `maxFetchTextBytes`、`maxFetchSegments`、`maxFetchNavigationLinks`/`maxFetchNavigationBytes`、`maxFetchSegmentPreviewBytes` 和 `maxFetchPayloadBytes` 投影，先保留正文和恢复引用，再保留辅助摘要，不能因辅助元数据挤掉正文或 snapshot/artifact 恢复路径。未提供 `runState` 的库调用维持兼容默认值；profile 始终是通用产品配置。
+
+- [ ] **Step 4: 统一 Token 估算、真实超时和 Runner 工具白名单**
+
+实现 `token-estimate.ts`，把 `context/projector.ts`、`tools/results.ts`、`tools/executor.ts`、`agent/agent.ts`、搜索/抓取工具中的 `bytes/4` 和 `maxTokens * 4` 预算换算替换为统一估算器；`maxContextBytes` 与 `maxEstimatedTokens` 必须分别成立，并在 UTF-8 字符边界截断。为 DuckDuckGo/Tavily/Bing 及 `MultiWebSearchClient` 增加可传入的 `timeoutMs` 和真实 Abort；在工具执行上下文把 profile 的 search/fetch/tool timeout 应用到实际请求与执行上限。实现 `MiniHarnessOptions.toolNames`、Runner 的 `CRAWLER_AGENT_TOOL_NAMES` 解析和白名单执行限制，默认保持全部工具；Runner 记录固定工具 schema/上下文字节，供 Task 12 对比。
+
+- [ ] **Step 5: 运行目标测试、类型检查和阶段检查点**
+
+Run: `npx vitest run packages/core/test/token-estimate.test.ts packages/core/test/tools.test.ts packages/core/test/context-projector.test.ts packages/core/test/tool-results.test.ts packages/core/test/agent-control.test.ts packages/tools-websearch/test packages/tools-webfetch/test packages/tui-core/test/harness.test.ts apps/runner/test`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-websearch -w @crawler-agent/tools-webfetch -w @crawler-agent/tui-core -w @crawler-agent/runner`
+Expected: PASS。
+
+Run: `npm run check`
+Expected: PASS。记录本任务测试数、profile 值和已知取舍；不自行 commit/push/merge，不更新阶段进度日志，等待 Task 16 完成后统一写入。
+
+### Task 16（H2 扩展）：大 JSON/文本/CSV/XML 定向提取与范围恢复
+
+> 背景：Task 13 已能读取和缓存大 JSON/文本/CSV/XML，但 `extract_content` 对非 HTML 只能返回前缀或
+> 整段有界文本，模型无法从已抓取快照中按路径、行或字节范围恢复目标片段，容易重复抓取整页。本任务
+> 依赖 Task 15 的 snapshot/artifact 边界和 profile payload 预算，顺序执行，不修改 Bench 数据。
+
+**Files:**
+
+- Create: `packages/tools-webfetch/src/range-extraction.ts`
+- Create: `packages/tools-webfetch/test/range-extraction.test.ts`
+- Modify: `packages/tools-webfetch/src/page-snapshot.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/tools-webfetch/src/types.ts`
+- Modify: `packages/tools-webfetch/src/index.ts`
+- Modify: `packages/tools-webfetch/test/structured-content.test.ts`、`large-page.test.ts`、`tools.test.ts`、`page-snapshot.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 13 的 `PageSnapshotCache`、`structured-content.ts`、`fetch_page` snapshot/artifact、Task 15 的 profile payload 上限和 Token 截断工具。
+- Produces: `PageSnapshotCache.getRawContent(snapshotId: string): string | undefined`，返回 HTML 或结构化内容原始正文；`getRawHtml` 保留为兼容别名。重复调用只读内存快照，不发起网络请求。
+- Produces: `extractStructuredRange(input: StructuredRangeExtractionInput): StructuredRangeExtractionResult`，输入包含 `rawContent`、`contentKind`（json/text/csv/xml）、`snapshotId`、可选 `jsonPath`、`xmlPath`、`lineStart`、`lineEnd`、`byteStart`、`byteEnd`、`keyword`、`contextLines`、`includeHeader`、`maxBytes`；输出包含 `matched`、`text`、`reason`（`json-path-no-match`、`xml-path-no-match`、`keyword-no-match`、`line-range-out-of-bounds`、`byte-range-out-of-bounds`、`invalid-path`、`invalid-range`、`empty-extraction`）、`contentKind`、`path`、`range`（`{ unit: 'bytes' | 'lines' | 'rows'; start: number; end: number; total: number; adjusted: boolean }`）、`truncated`、`recoveryRef`、`available`。
+- Produces: 定向提取语义：
+  - JSON `jsonPath` 支持 `$`、`.key`、`['key']`、`[index]`（0-based）和组合路径；不支持通配符/过滤器，非法路径返回 `invalid-path`；
+  - 文本支持 1-based 闭区间行号、0-based 半开 UTF-8 字节范围、或 `keyword` 加 `contextLines` 窗口；字节边界落在多字节字符内时向合法边界调整并记录 `adjusted: true`，空或越界返回结构化失败；
+  - CSV 行范围按逻辑记录计数（引号内换行不拆行，表头为第 1 行），`includeHeader: true` 时在非第 1 行范围前附带表头；
+  - XML `xmlPath` 支持 `/root/child[0]/name` 形式的本地元素名和 0-based 同名索引，保留原始 XML 片段；
+  - 未指定定向参数时保持现有有界全文提取兼容行为；任何未命中、越界、非法参数或空提取都返回 `isError: true`、`errorCode: 'not-found' | 'invalid-input'` 和稳定 `reason`，不得静默空成功。
+- Produces: `extract_content` 的 Provider 可见定向结果使用有界 JSON 信封（`matched`、`contentKind`、`path`、`text`、`range`、`truncated`、`recoveryRef`），不使用 `diagnostics`/`recall`/timings 等审计字段；详细信息写入 `ToolResult.diagnostics`。默认最大输出为 profile 的 `maxFetchTextBytes`，且不得超过 `maxBytes`。
+- Produces: `recoveryRef` 使用稳定快照引用（如 `snapshot:<id>#json=...`、`snapshot:<id>#bytes=...`、`snapshot:<id>#lines=...`、`snapshot:<id>#rows=...`、`snapshot:<id>#xml=...`），供后续 `extract_content` 针对同一 `snapshotId` 缩小范围恢复。
+- Constraint: 不把完整原始大 JSON/文本/CSV/XML 放入 Session/Provider；不实现任意 XPath、完整 JSONPath、表达式执行或外部解析服务；不修改 `benchmarks/phase-h-v1` 数据。
+
+- [ ] **Step 1: 写失败的 JSON 路径、文本范围、CSV/XML 与恢复测试**
+
+在 `range-extraction.test.ts` 和 `tools.test.ts` 中使用内联 fixture，至少覆盖：
+
+```ts
+const result = await extractTool.execute(
+  { snapshotId, jsonPath: '$[0].version', maxBytes: 256 },
+  context,
+)
+expect(result.isError).not.toBe(true)
+expect(JSON.parse(result.content)).toMatchObject({
+  matched: true,
+  path: '$[0].version',
+  text: 'v20.0.0',
+  truncated: false,
+})
+expect(result.diagnostics).toEqual(
+  expect.objectContaining({ matched: true, contentKind: 'json', path: '$[0].version' }),
+)
+```
+
+同时覆盖：Node.js release index 形状的大 JSON 可按路径/数组项提取，缺失路径返回结构化失败；Unicode `NameAliases.txt` 的行范围、byte 范围、关键词窗口和中文/emoji 多字节边界均返回合法 UTF-8；CSV 引号内逗号/换行不拆行、表头附带正确；XML 嵌套同名元素按 `xmlPath` 返回原始片段；未命中/越界/非法路径/空提取均为 `isError: true`；超 `maxBytes` 时 UTF-8 安全截断并返回 `recoveryRef`；`fetch_page` 后连续两次 `extract_content` 不增加 mock fetch 调用次数。
+
+Run: `npx vitest run packages/tools-webfetch/test/range-extraction.test.ts packages/tools-webfetch/test/structured-content.test.ts packages/tools-webfetch/test/large-page.test.ts packages/tools-webfetch/test/tools.test.ts packages/tools-webfetch/test/page-snapshot.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 2: 实现快照原始内容读取与纯函数范围提取器**
+
+在 `page-snapshot.ts` 增加 `getRawContent`（保留 `getRawHtml` 兼容），确保结构化内容原始正文在缓存淘汰前可读。在 `range-extraction.ts` 实现 JSON 路径、文本行/字节/关键词窗口、CSV 逻辑记录和 XML 简单路径的纯函数提取；统一处理 1-based/0-based 语义、UTF-8 字节边界、空输入、越界、最大字节截断和稳定恢复引用。解析失败不得把错误当空文本返回。
+
+- [ ] **Step 3: 接入 `extract_content` 参数、profile 预算和结构化失败**
+
+扩展 `extract_content` 的 JSON schema 与执行路径：按 `snapshotId` 从缓存读取原始内容，不触发 `WebFetchClient`；根据 `contentKind` 将定向参数分派到范围提取器；未指定定向参数时保留既有全文提取行为。将有界定向结果的 `matched`/`contentKind`/`path`/`text`/`range`/`truncated`/`recoveryRef` 写成 Provider 可见 JSON 信封；完整 diagnostics、可用路径/标题/标签等审计信息写入 `ToolResult.diagnostics`；失败返回 `isError: true` 和明确的 `errorCode`/`reason`，不返回空成功。
+
+- [ ] **Step 4: 运行目标测试与类型检查**
+
+Run: `npx vitest run packages/tools-webfetch/test/range-extraction.test.ts packages/tools-webfetch/test/structured-content.test.ts packages/tools-webfetch/test/large-page.test.ts packages/tools-webfetch/test/tools.test.ts packages/tools-webfetch/test/page-snapshot.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/tools-webfetch -w @crawler-agent/core`
+Expected: PASS。
+
+- [ ] **Step 5: 全量检查、Task 15–16 阶段收口与进度日志更新**
+
+Run: `npm run check`
+Expected: PASS；记录实际 workspace/测试数量和 Task 15–16 的已知限制。仅当 Task 15 与 Task 16 均完成并通过验证后，再更新 `docs/progress/0017-phase-h-observability-efficiency.md`，记录两项完成内容、测试证据和未执行项；不自行 commit/push/merge。Task 12 的正式对照在本步骤之后由用户确认执行。
+
 ### Task 12: H2 前后对照与阶段验收
 
-> 前置条件：Task 13、Task 14 完成，且 Runner Task 5 恢复。Task 12 是 H2 最终验收门，不阻塞 Task 13/14 开发；在 13/14 完成前可保持待命或继续做 Bench 准备。
+> 前置条件：Task 13、Task 14、Task 15、Task 16 完成，Runner Task 5 已恢复，且 baseline/optimized 使用同一份 Runner 协议、trace 适配和 Runner-only Task 15 配置。正式对照前冻结两侧代码快照，不在脏工作区混跑；Task 12 是 H2 最终验收门，不阻塞 Task 13–16 开发。
 
 **Files:**
 
@@ -950,16 +1135,20 @@ Expected: PASS。
 - Modify: `docs/architecture.md`（记录最终落地边界）
 - Modify: `docs/development-guide.md`、`docs/current-roadmap.md`（记录实际完成范围和剩余边界）
 - Modify: `README.md`（仅当用户可见行为/配置发生变化）
+- Create/Modify: `benchmarks/local-bench/**`（通用本地启动、评分与汇总工具，支持 `--dataset <dir>`；不得修改 `benchmarks/phase-h-v1/cases.jsonl`、`gold.jsonl`、`manifest.json`）
+- Do not commit: `benchmarks/harness-bench`（本地可执行文件；只记录实际路径、版本或 hash）
 
 **Interfaces:**
 
-- Consumes: H1 的 trace 验收、Task 7-14 的产品优化与扩展补强。
-- Produces: 同一 Bench、同一模型、同一网络环境下的 baseline 与 optimized 原始数据、失败样本和结论。
+- Consumes: H1 的 trace 验收、Task 7–16 的产品优化与扩展补强、Runner Task 5 的协议/trace 适配。
+- Produces: Task 15/16 的 payload 分离、profile 预算、Token 估算、超时、Runner 工具集合和大内容定向提取证据。
+- Produces: 同一官方 Harness Bench、同一模型、同一网络环境下的 baseline 与 optimized 原始数据、失败样本和结论。
+- Produces: `benchmarks/phase-h-v1` 20 题本地专项数据：结构化内容、大型规范、结构化字段、来源冲突、中文网页和时效性问题的 baseline/optimized 原始结果与评分摘要。
 - Produces: 提取/上下文召回、导航发现、artifact 可恢复性、并行确定性和预算档位行为的独立验收记录；不使用最终答案自证召回。
 
-- [ ] **Step 0: Task 13/14 机制诊断复测**
+- [ ] **Step 0: Task 13–16 机制诊断复测**
 
-在正式 Bench 前后对照前，先用 2026-12-17 报告中的 T1–T8 场景复测当前实现，确认：
+正式对照前在最终代码快照上复测 2026-12-17 报告中的 T1–T8 场景，并复测 Task 15/16 的载荷、URL、Token/超时和定向提取补强。Task 13/14 收口已提供的离线 T1/T5–T7/T8 证据先归档，若最终 Runner/Task13–16 代码再变则只重跑受影响场景；同时把 T2–T4 映射到具体测试文件或机制记录。确认：
 
 - T8：`https://example.com/`、`?utm_source=test#frag` 等规范化重复 URL 不再重复下载；
 - T1：同一 Step 的 `websearch` 与 `fetch_page` 在都声明为只读并行安全时可按预算并发，结果顺序稳定；
@@ -968,16 +1157,22 @@ Expected: PASS。
 - `extract_content` 无匹配返回结构化失败而不是空成功；
 - `fetch_page`/`websearch` 默认载荷在字节预算内，`segmentIndex` 总量/截断口径清晰，snippet 不无限膨胀；
 - 步数/预算耗尽时 Task 11 的单次无工具最终综合与 `partial`/`evidence` 语义生效，不再返回 undefined。
+- 空 `?` 与普通 URL 使用同一去重 key，签名参数不被误删；
+- `websearch`/`fetch_page` 的 Provider `content` 不再携带 diagnostics、timings、后端列表、`sourceIds`、`recall` 或完整 redirect chain，但 `ToolResult.diagnostics`/trace 仍完整；
+- `balanced`/`high-recall` 真正改变搜索/抓取载荷和超时上限，Token 估算与 Provider 实际 usage 分开报告；
+- `extract_content` 能从同一 `snapshotId` 对 JSON/文本/CSV/XML 按路径/范围恢复，且不重新下载。
 
 该步骤只做机制诊断，不替代 Step 1–3 的同 Bench、同模型、同网络正式对照，也不能用来宣称 30% 降幅。
 
 - [ ] **Step 1: 建立优化前基线**
 
-在 H2 代码合入前，用 H1 的 Runner 适配器执行同一 Bench。记录 run_id、每题的 Token、总耗时、搜索/抓取次数、Provider attempts、页面分类、错误分类、原始结果大小、进入 Provider 大小、上下文组成、分段时间、来源独立性和答案评分。保存原始 trace 和 artifact 索引，不只保存汇总。
+从 `e44fbed` 创建独立 baseline worktree，应用同一份 Runner Task 5 协议/trace 适配、Runner-only Task 15 变更和 `toolTimeoutMs`，不带入 Task 9–16 产品改动。记录 worktree 路径、`git rev-parse HEAD`、工作区 dirty 状态或 patch hash、实际 `harness-bench` 路径/hash、`HARNESS_BENCH_HOME`、`CRAWLER_AGENT_TOOL_NAMES` 和 Runner 工具集合。
+
+用同一官方 Harness Bench 执行 baseline，并运行 `benchmarks/local-bench/run-local.ts --dataset benchmarks/phase-h-v1` 保存 20 题本地结果。记录 run_id、每题 Token、总耗时、搜索/抓取次数、Provider attempts、页面分类、错误分类、原始结果大小、进入 Provider 大小、上下文组成、分段时间、来源独立性和答案评分；保存原始 trace 和 artifact 索引，不只保存汇总。
 
 - [ ] **Step 2: 执行优化后对照**
 
-H2 实现完成后使用相同命令和数据 ID 再跑，并分别记录 `balanced` 与 `high-recall`；凭据只通过临时环境传递；HARNESS_BENCH_HOME 使用明确目录并记录。不得修改 Bench 数据、评分标准或题目顺序来制造提升。
+H2 实现完成后冻结 optimized 代码快照，使用与 baseline 相同的 Runner 代码、命令、`CRAWLER_AGENT_TOOL_NAMES`、工具集合和数据 ID 再跑；官方 Bench 分别记录默认 profile 与 `high-recall`，Runner 六参数 CLI 不变，档位通过 `CRAWLER_AGENT_BUDGET_PROFILE=balanced|high-recall` 传入。再用同一本地工具运行 `benchmarks/phase-h-v1` optimized 结果。凭据只通过临时环境传递；`HARNESS_BENCH_HOME` 使用明确目录并记录。不得修改 Bench 数据、评分标准或题目顺序来制造提升，也不得只给优化侧缩小工具 schema 或放宽超时。
 
 - [ ] **Step 3: 审核硬门槛**
 
@@ -985,8 +1180,12 @@ H2 实现完成后使用相同命令和数据 ID 再跑，并分别记录 `balan
 
 - `output_error === 0`；
 - 答案正确率不低于 baseline；
-- Token 和总耗时中位数相对 baseline 降低至少 `30%`；
+- Token 和总耗时按同题配对口径，中位数相对 baseline 降低至少 `30%`；同时报告全量中位数、逐题降幅中位数、IQR/重复运行方差和未知 usage 数量；`not-reported` 不得当成 0；
+- official Bench 和 `phase-h-v1` 均保留每题原始结果、trace、错误分类和人工/规则评分数据；失败题不得从正确率门禁中静默剔除；
 - `balanced` 下重复 query/fetch、anti-bot/空页面、timeout、重定向 hop、预算耗尽和 artifact 使用均有 trace 证据；
+- provider 可见工具 `content` 不含 diagnostics/timings/后端列表/sourceIds/recall/完整 redirect chain，审计信息仍可从 `ToolResult.diagnostics`、Session 和 trace 恢复；
+- `balanced`/`high-recall` 的搜索/抓取载荷、segment/navigation 数量和超时确实不同，Token 估算与实际 Provider usage 的偏差有记录且不把 unknown 当 0；
+- 空 `?` URL 不重复下载；大 JSON/文本/CSV/XML 可按路径/范围从同一 snapshot 恢复且不增加网络请求；
 - `high-recall` 下表格、列表、脚注、附录、分页入口和导航链接的发现/保留/恢复独立测试通过，不能仅因正文抽取或上下文压缩而静默丢失；
 - search/fetch/extract/context 各阶段有发现数、保留数、丢弃原因和可恢复路径；证据召回不因 Token 降低而明显下降；
 - 只读并行结果顺序稳定，同 host 抓取保持串行，没有因并行导致限速绕过或副作用；
@@ -1000,49 +1199,301 @@ H2 实现完成后使用相同命令和数据 ID 再跑，并分别记录 `balan
 - [ ] **Step 4: 运行全量检查**
 
 Run: `npm run check`
-Expected: PASS。
+Expected: PASS；另运行 Runner 专项 `npm run typecheck -w @crawler-agent/runner`、`npx vitest run apps/runner/test`、Task 15/16 专题测试（`packages/core/test/token-estimate.test.ts`、`packages/tools-webfetch/test/range-extraction.test.ts`）和 `benchmarks/local-bench` 测试，记录实际 workspace/测试数量。
 
 - [ ] **Step 5: 更新文档和阶段日志**
 
-写入 H2 实际完成内容、未包含内容、测试数量、前后对照数据、遗留风险、最终公共配置和兼容性变化。只更新当前文档，不修改 `docs/archive/**`。
+写入 H2 实际完成内容、未包含内容、测试数量、baseline/optimized 原始数据与汇总、失败样本、`phase-h-v1` 本地专项结果、遗留风险、最终公共配置和兼容性变化。记录实际使用的 `harness-bench` 二进制路径/hash，但不提交该二进制。只更新当前文档，不修改 `docs/archive/**`。
 
 - [ ] **Step 6: H2 决策门**
 
 向用户提交 H1/H2 完整验收摘要。获得明确批准后才更新阶段状态、提交或进入阶段 I。
 
+## H3：v1 回归暴露的 P0 收口（2026-12-19 补入）
+
+> 背景：2026-12-19 对 Task 15/16 后的代码重新执行 `phase-h-v1` optimized/balanced，发现 Token
+> 中位数已明显下降（15,360.5 → 10,164.5），但墙钟回退、`extract_content` 大量调用未命中、
+> `fetch_page` 超时未在端到端结构化收口，且 Runner 工具 schema 固定成本上升。以下四项是本轮
+> P0 发现，作为 H2 之后的增量产品收口写入计划；H3 不重新定义 H2 Task 12 的验收状态，H3 的收益
+> 必须单独用新的 v1/v2 对照记录，不能回填或冒充已有 H2 Task 12 结果。
+
+### H3-Task 1（P0-1）：HTML 提取语义与 artifactRef 收口
+
+**Files:**
+
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/tools-webfetch/src/range-extraction.ts`
+- Modify: `packages/tools-webfetch/src/page-snapshot.ts`
+- Modify: `packages/tools-webfetch/src/types.ts`、`index.ts`
+- Modify: `packages/tools-webfetch/test/large-page.test.ts`、`range-extraction.test.ts`、`tools.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 16 的 `extractStructuredRange`、`PageSnapshotCache.getRawContent`、`maxBytes` 和 continuation 语义。
+- Produces: `extract_content` 对 HTML 快照除 `selector`/`heading`/`anchor` 外，支持对提取后的可见文本执行 `keyword`、`lineStart`/`lineEnd`、`byteStart`/`byteEnd` 范围提取；返回与结构化内容一致的 `range`、`truncated`、`hasMore`、`nextRange`、`recoveryRef`。`jsonPath`/`xmlPath` 仍只适用于结构化内容。
+- Produces: Provider 可见 `fetch_page` 内容不再把 `webfetch:sha256:...` 伪装成可读 `artifactRef`；该值改名为 `contentFingerprint` 或只留在 diagnostics，只有在真实 `.artifacts/...` 引用存在时才输出 `artifactRef`。`contentDigest` 仍留在身份/诊断字段。
+- Produces: 工具描述与错误提示明确区分 `snapshotId`（可读快照）、`contentFingerprint`/`contentDigest`（身份）、`artifactRef`（需要 artifact store 的 `.artifacts/...` 引用），并明确 `fetch_page` 不接受 `keyword`，应使用 `extract_content`。
+- Constraint: 不把 `webfetch:sha256:...` 当作 artifact store 可读引用；不因兼容历史字段而继续误导 Provider；不增加 Bench 特判。
+
+- [ ] **Step 1: 写失败的 HTML 范围提取与 artifactRef 语义测试**
+
+在 `large-page.test.ts`、`range-extraction.test.ts` 和 `tools.test.ts` 增加：
+
+```ts
+const fetched = await executor.execute({
+  id: 'fetch-rfc',
+  name: 'fetch_page',
+  arguments: { url: 'https://example.com/rfc' },
+})
+const payload = JSON.parse(fetched.result.content)
+expect(payload).not.toHaveProperty('artifactRef')
+expect(fetched.result.diagnostics).toMatchObject({
+  contentDigest: expect.any(String),
+  snapshotId: payload.snapshotId,
+})
+
+const keyword = await executor.execute({
+  id: 'extract-keyword',
+  name: 'extract_content',
+  arguments: { snapshotId: payload.snapshotId, keyword: '426 Upgrade Required', contextLines: 20 },
+})
+expect(JSON.parse(keyword.result.content)).toMatchObject({
+  matched: true,
+  contentKind: 'html',
+  truncated: expect.any(Boolean),
+})
+expect(fetchImpl).toHaveBeenCalledTimes(1)
+```
+
+同时覆盖：HTML `lineStart/lineEnd`、`byteStart/byteEnd`、UTF-8 边界和无命中失败；`extract_content` 接收真实 `.artifacts/...` ref 时仍可走 artifact store 回退；把 `webfetch:sha256:...` 当 artifactRef 时返回明确的结构化错误而不是误报“缺少 artifact store”。
+
+Run: `npx vitest run packages/tools-webfetch/test/large-page.test.ts packages/tools-webfetch/test/range-extraction.test.ts packages/tools-webfetch/test/tools.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 2: 实现 HTML 可见文本范围提取和字段语义分离**
+
+在 `range-extraction.ts` 为 HTML 可见文本复用行/字节/关键词窗口算法；在 `tools.ts` 将 HTML 的 `keyword`/行/字节参数路由到该路径，保留最近 HTML 的 selector/heading/anchor 行为；调整 `fetch_page` Provider 内容和 ToolResult diagnostics 的字段命名，确保只有真实 artifact store ref 进入可读 `artifactRef`。同步更新工具 description 和错误 `actionHint`，避免模型再把 `contentFingerprint` 当 `snapshotId` 或 `artifactRef`。
+
+- [ ] **Step 3: 运行目标测试与类型检查**
+
+Run: `npx vitest run packages/tools-webfetch/test/large-page.test.ts packages/tools-webfetch/test/range-extraction.test.ts packages/tools-webfetch/test/tools.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/tools-webfetch -w @crawler-agent/core`
+Expected: PASS。
+
+### H3-Task 2（P0-2）：JSON 字段投影与大数组分页
+
+**Files:**
+
+- Modify: `packages/tools-webfetch/src/range-extraction.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/tools-webfetch/src/types.ts`
+- Modify: `packages/tools-webfetch/test/range-extraction.test.ts`、`large-page.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 16 的 `jsonPath`、`itemStart`/`itemEnd`、`maxBytes`、`hasMore`、`nextRange`、`nextRecoveryRef`；H3-Task 1 的错误语义。
+- Produces: `extract_content` 的 JSON 输入新增 `fields?: readonly string[]`。对选中的对象或对象数组，只返回列出的顶层字段；缺失字段不补默认值；对非对象/非对象数组使用 `fields` 返回结构化 `invalid-range`。
+- Produces: JSON 数组分页结果明确返回 `nextItemStart`（以及既有 `nextRange`/`nextRecoveryRef`）；`nextItemStart` 可直接作为下一轮的 `itemStart`，避免模型手动猜测范围。
+- Produces: `maxBytes` 同时约束投影后的 Provider 可见文本；字段投影不得改变原始 snapshot、artifact 或 `total` 语义。
+- Constraint: 不实现完整 JSONPath 过滤器、通配符或表达式执行；只支持简单 `$`/`.key`/`['key']`/`[index]` 路径与顶层字段投影。
+
+- [ ] **Step 1: 写失败的大 JSON 字段投影与分页测试**
+
+使用 892 或足够大的 Node.js release index 形状 fixture：
+
+```ts
+const page = await executor.execute({
+  id: 'extract-release-page',
+  name: 'extract_content',
+  arguments: {
+    snapshotId: payload.snapshotId,
+    jsonPath: '$',
+    itemStart: 0,
+    itemEnd: 100,
+    fields: ['version', 'date', 'lts'],
+    maxBytes: 4_096,
+  },
+})
+const result = JSON.parse(page.result.content)
+expect(result).toMatchObject({ matched: true, contentKind: 'json' })
+expect(result.text).not.toContain('"files"')
+expect(result.nextItemStart).toEqual(expect.any(Number))
+expect(result.nextRange).toMatchObject({ unit: 'items' })
+```
+
+同时覆盖：第二页从 `nextItemStart` 开始且与第一页不重叠；字段缺失不伪造；非数组/空数组的结构化失败；投影后仍不超过 `maxBytes`；整个过程只触发一次 `fetch_page`、不增加网络请求。
+
+Run: `npx vitest run packages/tools-webfetch/test/range-extraction.test.ts packages/tools-webfetch/test/large-page.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 2: 实现 JSON 字段投影和显式分页游标**
+
+在 `range-extraction.ts` 的 JSON 数组/对象分支先完成 item 选择，再按 `fields` 投影；分页预算按投影后的序列化结果计算；在结果中填入 `nextItemStart`，并保持 `range`、`hasMore`、`nextRange`、`nextRecoveryRef` 一致。`tools.ts` 增加 `fields` schema 和 description，限制其为顶层字段数组，并在最终 envelope 上继续执行 `maxBytes` 约束。
+
+- [ ] **Step 3: 运行目标测试与类型检查**
+
+Run: `npx vitest run packages/tools-webfetch/test/range-extraction.test.ts packages/tools-webfetch/test/large-page.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/tools-webfetch -w @crawler-agent/core`
+Expected: PASS。
+
+### H3-Task 3（P0-3）：fetch_page 端到端硬超时与结构化诊断
+
+**Files:**
+
+- Modify: `packages/tools-webfetch/src/client.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/core/src/tools/executor.ts`（仅当需要把结构化超时诊断安全传回时）
+- Modify: `packages/tools-webfetch/test/client.test.ts`、`tools.test.ts`
+
+**Interfaces:**
+
+- Consumes: Task 9 的 Run 墙钟预算、Task 15 的 `maxFetchTimeoutMs`/`maxToolTimeoutMs`、现有 `WebFetchError` 和 `WebFetchDiagnostics`。
+- Produces: `WebFetchClient.fetchPage({ timeoutMs })` 必须在 profile timeout 附近可靠结束并抛出结构化 `WebFetchError('timeout')`；`failureKind: 'transient'`、`retryable: true`、`actionHint` 和 timings 必须保留，不能落到 ToolExecutor 的泛化 `tool timed out`。
+- Produces: 超时后必须取消 in-flight request/body、关闭 dispatcher，且不留下悬挂 Promise 或未释放连接；`fetch_page` 的 `ToolResult` 在 `maxFetchTimeoutMs` 之后、`maxToolTimeoutMs` 之前返回。
+- Constraint: 不通过直接放宽 ToolExecutor 上限掩盖问题；不把超时改写为确定性失败；不重试同一 Run 内已去重的 URL。
+
+- [ ] **Step 1: 写失败的悬挂 fetch/body 与结构化超时测试**
+
+在 `client.test.ts` 和 `tools.test.ts` 使用不响应、挂起 body、慢 dispatcher 的 fake fetch：
+
+```ts
+const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+await expect(
+  client.fetchPage({ url: 'https://example.com/slow', timeoutMs: 20 }),
+).rejects.toMatchObject({
+  code: 'timeout',
+  diagnostics: {
+    status: 'timeout',
+    failureKind: 'transient',
+    retryable: true,
+    actionHint: expect.any(String),
+  },
+})
+```
+
+同时覆盖：`fetch_page` 在 balanced profile 下返回结构化 timeout，而不是 `tool timed out after 9000ms`；超时后 fetch/dispatcher 已结束；不得把超时当成 `response-too-large` 或 deterministic failure。
+
+Run: `npx vitest run packages/tools-webfetch/test/client.test.ts packages/tools-webfetch/test/tools.test.ts`
+Expected: FAIL。
+
+- [ ] **Step 2: 实现端到端硬截止时间和资源释放**
+
+在 `client.ts` 以 profile timeout 为绝对截止时间，覆盖 DNS、请求、响应体读取和 dispatcher 关闭；在 `tools.ts` 保留结构化 `WebFetchError` 诊断，必要时避免 ToolExecutor 提前以泛化超时覆盖它。不要改变安全校验、redirect budget 或现有错误分类。
+
+- [ ] **Step 3: 运行目标测试与类型检查**
+
+Run: `npx vitest run packages/tools-webfetch/test/client.test.ts packages/tools-webfetch/test/tools.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/tools-webfetch -w @crawler-agent/core`
+Expected: PASS。
+
+### H3-Task 4（P0-4）：工具 schema 固定成本与提取预算校准
+
+**Files:**
+
+- Modify: `packages/core/src/context/tool-profile-budget.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/tools-websearch/src/tool.ts`（仅当搜索工具描述需要压缩时）
+- Modify: `packages/core/test/tool-profile-budget.test.ts`
+- Modify: `packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts`
+
+**Interfaces:**
+
+- Produces: `ToolProfileBudget` 增加 `maxExtractBytes`；初始值固定为 `balanced: 4,096`、`high-recall: 8,192`，无 profile 的直接调用保持兼容默认 `8,192`。`extract_content` 的默认输出预算使用 `maxExtractBytes`，仍受显式 `maxBytes` 约束；`fetch_page` 继续使用 `maxFetchTextBytes`。
+- Produces: 压缩 `extract_content` 的参数 description，使序列化后的完整 tool definition 目标不超过 `1,800` 字节（当前实测约 `2,154` 字节）；不删除参数或改变语义。
+- Produces: H3 之后的 v1/v2 汇总必须记录每次 Provider 请求的 `toolSchema` 字节；Runner 侧通过 `CRAWLER_AGENT_TOOL_NAMES=websearch,fetch_page,extract_content` 移除未使用工具，且 baseline/optimized 两侧配置完全一致。Runner 配置属于 harness-bench 分支，不在主 H3 产品提交中修改。
+- Constraint: 不允许通过缩减必要参数能力来“省 schema”；不得把工具白名单写进产品核心逻辑或 Bench 分支判断。
+
+- [ ] **Step 1: 写失败的 profile 预算与 schema 大小测试**
+
+在 `tool-profile-budget.test.ts` 和 `tools.test.ts` 断言：
+
+```ts
+expect(resolveToolProfileBudget('balanced').maxExtractBytes).toBe(4_096)
+expect(resolveToolProfileBudget('high-recall').maxExtractBytes).toBe(8_192)
+const tool = createExtractContentTool()
+expect(
+  Buffer.byteLength(
+    JSON.stringify({
+      name: tool.name,
+      description: tool.description,
+      parameters: tool.parameters,
+    }),
+  ),
+).toBeLessThanOrEqual(1_800)
+```
+
+同时覆盖 `extract_content` 的 `maxBytes` 上限、balanced/high-recall 差异、未提供 profile 的兼容默认值，以及工具 allowlist 配置的现有测试。
+
+Run: `npx vitest run packages/core/test/tool-profile-budget.test.ts packages/tools-webfetch/test/tools.test.ts packages/tools-websearch/test/websearch.test.ts`
+Expected: FAIL（schema 超限或 `maxExtractBytes` 未定义）。
+
+- [ ] **Step 2: 收紧提取预算并压缩工具描述**
+
+增加 `maxExtractBytes`、接入 `extract_content` 默认预算；压缩 `extract_content` 参数描述，保持字段名、语义和默认值不变；在 H1 trace/本地 v1 汇总中保留 `toolSchema` 字节测量，不把 schema 压缩做成 Bench 特判。
+
+- [ ] **Step 3: 运行目标测试、类型检查和 H3 阶段检查点**
+
+Run: `npx vitest run packages/core/test/tool-profile-budget.test.ts packages/tools-webfetch/test/tools.test.ts packages/tools-websearch/test/websearch.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-webfetch -w @crawler-agent/tools-websearch`
+Expected: PASS。
+
+Run: `npm run check`
+Expected: PASS。记录 H3 目标测试数、schema 字节数和未执行的真实模型对照；不自行 commit/push/merge。
+
+> H3 执行顺序：H3-Task 1 → H3-Task 2 → H3-Task 3 → H3-Task 4。H3-Task 1/2 共享 `range-extraction.ts`/`tools.ts`，不得并行；H3 完成后先用 `phase-h-v1` 重跑验证，再按用户确认运行 `phase-h-v2`；H3 不修改 benchmark 数据、不把单次题目结果写进产品逻辑。
+
 ---
 
 ## Verification Matrix
 
-| 能力                | 主要测试                                                                                                                                    | 验收证据                                                  |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| usage 未知/零值     | `packages/core/test/observability-contract.test.ts`                                                                                         | trace 中按 Run/attempt 列出状态                           |
-| trace 版本/权威来源 | `packages/core/test/observability-contract.test.ts`、`packages/run-store/test/*.test.ts`                                                    | schemaVersion、派生来源和旧记录兼容                       |
-| 关联标识            | `packages/core/test/agent-loop.test.ts`、`packages/task-engine/test/scheduler.test.ts`                                                      | Task→Run→Step→attempt→Tool→Source 可追溯                  |
-| Provider 重试/delta | `packages/core/test/agent-retry.test.ts`、`packages/core/test/agent-streaming.test.ts`                                                      | attemptId 贯穿 started/delta/usage/failed/completed       |
-| 上下文组成/分段时间 | `packages/core/test/observability-contract.test.ts`、`packages/tools-webfetch/test/*`                                                       | 提示、消息、schema、结果、投影和网络/解析耗时均有记录     |
-| max steps           | `packages/core/test/agent-loop.test.ts`                                                                                                     | 事件与 Run 终态一致                                       |
-| 脱敏                | Core、RunStore、Runner 测试                                                                                                                 | 持久文件、trace、artifact 索引和 stdout 无 secret         |
-| 搜索/抓取召回       | `packages/tools-websearch/test/*.test.ts`、`packages/tools-webfetch/test/*.test.ts`                                                         | timeout、fallback、空结果、发现数、保留数和丢弃原因       |
-| 页面诊断            | `packages/tools-webfetch/test/page-quality.test.ts`                                                                                         | HTTP/empty/captcha/login/anti-bot 分类                    |
-| 页面快照/分段/导航  | `packages/tools-webfetch/test/page-snapshot.test.ts`、`segment-index.test.ts`                                                               | 共享快照、表格/脚注/附录/分页/导航可恢复                  |
-| 工具结果预算        | `packages/core/test/tool-results.test.ts`                                                                                                   | 字节、Token、截断、artifact 和 dedupe                     |
-| 跨调用去重          | `packages/core/test/agent-control.test.ts`                                                                                                  | 同 Run 不重复 query/URL，精确/近似重复可区分              |
-| 预算档位/时间预算   | `packages/core/test/agent-control.test.ts`、`tools.test.ts`                                                                                 | balanced/high-recall 配置生效，时间与次数均有上限         |
-| 上下文投影          | `packages/core/test/context-projector.test.ts`                                                                                              | Provider 上下文有界、导航/artifact 可恢复、Session 不变   |
-| 来源排序/独立性     | `packages/tools-websearch/test/multi.test.ts`                                                                                               | 去重、相关性、独立性、重复惩罚，无硬编码权威域名          |
-| 多阶段检索          | `packages/core/test/agent-control.test.ts`                                                                                                  | 最多一次显式后续轮次，预算耗尽不无限循环                  |
-| 只读并行            | `packages/core/test/tools.test.ts`                                                                                                          | 有界并发、串行隔离、确定性合并                            |
-| 提前收束            | `packages/core/test/agent-control.test.ts`                                                                                                  | 一次无工具最终请求，partial 和证据省略语义明确            |
-| 大页面部分恢复      | `packages/tools-webfetch/test/large-page.test.ts`、`tools.test.ts`                                                                          | 软/硬预算、partial 快照、artifact 和章节恢复              |
-| 结构化内容类型      | `packages/tools-webfetch/test/structured-content.test.ts`、`client.test.ts`                                                                 | JSON/文本/XML/CSV 有界读取，不支持类型结构化提示          |
-| 确定性失败策略      | `packages/tools-webfetch/test/client.test.ts`、`tools.test.ts`                                                                              | deterministic/transient 区分，不重复 `response-too-large` |
-| 默认载荷预算        | `packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts`                                             | segment/navigation/snippet/总结果预算与截断标记           |
-| 工具错误语义        | `packages/tools-webfetch/test/tools.test.ts`                                                                                                | `extract_content` 无匹配结构化失败，不静默成功            |
-| 来源身份统一        | `packages/core/test/source-identity.test.ts`、`packages/run-store/test/store.test.ts`                                                       | sourceId/canonical/final/hash/domain 合并与旧记录兼容     |
-| 混合只读并行        | `packages/core/test/agent-control.test.ts`、`packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts` | websearch+fetch_page 有界并发、同 host 串行、顺序稳定     |
-| Runner 输出         | `apps/runner/test/*.test.ts`                                                                                                                | 标记/JSON/trace 合法，`output_error` 可归因               |
-| 全量回归            | `npm run check`                                                                                                                             | 格式、类型、测试、构建全部通过                            |
+| 能力                          | 主要测试                                                                                                                                                         | 验收证据                                                               |
+| ----------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| usage 未知/零值               | `packages/core/test/observability-contract.test.ts`                                                                                                              | trace 中按 Run/attempt 列出状态                                        |
+| trace 版本/权威来源           | `packages/core/test/observability-contract.test.ts`、`packages/run-store/test/*.test.ts`                                                                         | schemaVersion、派生来源和旧记录兼容                                    |
+| 关联标识                      | `packages/core/test/agent-loop.test.ts`、`packages/task-engine/test/scheduler.test.ts`                                                                           | Task→Run→Step→attempt→Tool→Source 可追溯                               |
+| Provider 重试/delta           | `packages/core/test/agent-retry.test.ts`、`packages/core/test/agent-streaming.test.ts`                                                                           | attemptId 贯穿 started/delta/usage/failed/completed                    |
+| 上下文组成/分段时间           | `packages/core/test/observability-contract.test.ts`、`packages/tools-webfetch/test/*`                                                                            | 提示、消息、schema、结果、投影和网络/解析耗时均有记录                  |
+| max steps                     | `packages/core/test/agent-loop.test.ts`                                                                                                                          | 事件与 Run 终态一致                                                    |
+| 脱敏                          | Core、RunStore、Runner 测试                                                                                                                                      | 持久文件、trace、artifact 索引和 stdout 无 secret                      |
+| 搜索/抓取召回                 | `packages/tools-websearch/test/*.test.ts`、`packages/tools-webfetch/test/*.test.ts`                                                                              | timeout、fallback、空结果、发现数、保留数和丢弃原因                    |
+| 页面诊断                      | `packages/tools-webfetch/test/page-quality.test.ts`                                                                                                              | HTTP/empty/captcha/login/anti-bot 分类                                 |
+| 页面快照/分段/导航            | `packages/tools-webfetch/test/page-snapshot.test.ts`、`segment-index.test.ts`                                                                                    | 共享快照、表格/脚注/附录/分页/导航可恢复                               |
+| 工具结果预算                  | `packages/core/test/tool-results.test.ts`                                                                                                                        | 字节、Token、截断、artifact 和 dedupe                                  |
+| 跨调用去重                    | `packages/core/test/agent-control.test.ts`                                                                                                                       | 同 Run 不重复 query/URL，精确/近似重复可区分                           |
+| 预算档位/时间预算             | `packages/core/test/agent-control.test.ts`、`tools.test.ts`                                                                                                      | balanced/high-recall 配置生效，时间与次数均有上限                      |
+| 上下文投影                    | `packages/core/test/context-projector.test.ts`                                                                                                                   | Provider 上下文有界、导航/artifact 可恢复、Session 不变                |
+| 来源排序/独立性               | `packages/tools-websearch/test/multi.test.ts`                                                                                                                    | 去重、相关性、独立性、重复惩罚，无硬编码权威域名                       |
+| 多阶段检索                    | `packages/core/test/agent-control.test.ts`                                                                                                                       | 最多一次显式后续轮次，预算耗尽不无限循环                               |
+| 只读并行                      | `packages/core/test/tools.test.ts`                                                                                                                               | 有界并发、串行隔离、确定性合并                                         |
+| 提前收束                      | `packages/core/test/agent-control.test.ts`                                                                                                                       | 一次无工具最终请求，partial 和证据省略语义明确                         |
+| 大页面部分恢复                | `packages/tools-webfetch/test/large-page.test.ts`、`tools.test.ts`                                                                                               | 软/硬预算、partial 快照、artifact 和章节恢复                           |
+| 结构化内容类型                | `packages/tools-webfetch/test/structured-content.test.ts`、`client.test.ts`                                                                                      | JSON/文本/XML/CSV 有界读取，不支持类型结构化提示                       |
+| 确定性失败策略                | `packages/tools-webfetch/test/client.test.ts`、`tools.test.ts`                                                                                                   | deterministic/transient 区分，不重复 `response-too-large`              |
+| 默认载荷预算                  | `packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts`                                                                  | segment/navigation/snippet/总结果预算与截断标记                        |
+| 工具错误语义                  | `packages/tools-webfetch/test/tools.test.ts`                                                                                                                     | `extract_content` 无匹配结构化失败，不静默成功                         |
+| 来源身份统一                  | `packages/core/test/source-identity.test.ts`、`packages/run-store/test/store.test.ts`                                                                            | sourceId/canonical/final/hash/domain 合并与旧记录兼容                  |
+| 混合只读并行                  | `packages/core/test/agent-control.test.ts`、`packages/tools-webfetch/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts`                      | websearch+fetch_page 有界并发、同 host 串行、顺序稳定                  |
+| Provider 载荷分离             | `packages/core/test/tools.test.ts`、`packages/tools-websearch/test/websearch.test.ts`、`packages/tools-webfetch/test/tools.test.ts`                              | content 不含审计元数据，diagnostics/trace 完整保留                     |
+| 空 `?` URL 去重               | `packages/core/test/tools.test.ts`、`packages/core/test/source-identity.test.ts`                                                                                 | 空查询分隔符归一，签名参数和非追踪 query 保留                          |
+| 工具 profile 预算             | `packages/core/test/tools.test.ts`、`context-projector.test.ts`、`packages/tools-websearch/test/websearch.test.ts`、`packages/tools-webfetch/test/tools.test.ts` | balanced/high-recall 实际改变载荷、segment/navigation 和超时           |
+| Token 估算/超时               | `packages/core/test/token-estimate.test.ts`、`packages/tools-websearch/test/multi.test.ts`、`apps/runner/test/*.test.ts`                                         | 非 ASCII 保守估算、真实 abort、unknown usage 不伪装为 0                |
+| Runner 工具集合               | `packages/tui-core/test/harness.test.ts`、`apps/runner/test/harness.test.ts`、`apps/runner/test/command.test.ts`                                                 | 可配置白名单、默认不丢工具、baseline/optimized 配置一致                |
+| 定向范围提取                  | `packages/tools-webfetch/test/range-extraction.test.ts`、`structured-content.test.ts`、`large-page.test.ts`                                                      | JSON 路径/文本范围/CSV/XML 无重下载，越界或未命中结构化失败            |
+| Runner 输出                   | `apps/runner/test/*.test.ts`                                                                                                                                     | 标记/JSON/trace 合法，`output_error` 可归因                            |
+| 本地 Phase H 数据             | `benchmarks/local-bench/*.test.ts`                                                                                                                               | 通用本地运行、答案规则评分、trace/usage 汇总和脱敏                     |
+| H3 HTML 提取/artifactRef 语义 | `packages/tools-webfetch/test/large-page.test.ts`、`range-extraction.test.ts`                                                                                    | HTML keyword/行/字节提取，只有真实 `.artifacts/...` 才暴露 artifactRef |
+| H3 JSON 字段投影/分页         | `packages/tools-webfetch/test/range-extraction.test.ts`、`large-page.test.ts`                                                                                    | `fields`、`nextItemStart`、大数组无重复抓取且不超预算                  |
+| H3 fetch 端到端超时           | `packages/tools-webfetch/test/client.test.ts`、`tools.test.ts`                                                                                                   | profile timeout 返回结构化 WebFetch 诊断，不落到泛化 tool timeout      |
+| H3 schema/提取预算            | `packages/core/test/tool-profile-budget.test.ts`、`packages/tools-webfetch/test/tools.test.ts`                                                                   | `maxExtractBytes`、schema 字节目标和 baseline/optimized 一致工具集合   |
+| 全量回归                      | `npm run check`                                                                                                                                                  | 格式、类型、测试、构建全部通过                                         |
 
 ## Execution Notes
 
@@ -1057,9 +1508,24 @@ Expected: PASS。
 - H2 可以为最终综合准备更好的证据和召回，但不得实现 claim ledger、来源冲突判定、引用验证、跨 Run 研究记忆或最终答案可信度认证；这些只属于独立 Research 方案。
 - H2 的性能收益必须先由 H1 trace 证明来源，再进入实现；不能只看总 Token 猜测。
 - 每完成一个 Task，先运行目标测试和类型检查，再请求用户批准 Git 操作；不要自行提交。
+- `benchmarks/harness-bench` 是本地可执行文件，不提交 Git；Task 12 记录实际路径、版本或 hash。
+- Task 12 的 baseline 代码状态固定为 `e44fbed` + Runner Task 5 协议/trace 适配 + Runner-only Task 15 配置；该口径衡量 Task 9–16 的收益，不宣称是纯 H1 到完整 H2 的隔离对照。
 - Task 13/14 并行开发按文件所有权切分：Task 13 只改 `packages/tools-webfetch/**`；Task 14 只改 `packages/core/src/tools/types.ts`、`packages/core/src/tools/source-identity.ts`、`packages/core/src/agent/agent.ts`、`packages/run-store/**`、`packages/tools-websearch/**` 及其测试。双方不得修改对方文件。
 - Task 14 Step 0 先落 `ToolResultSource` 扩展字段和 RunStore 校验契约并通知 Task 13；Task 13 只读消费，不修改 Core/RunStore。
 - 并行期间各自运行本包测试和 typecheck，不在两个会话同时运行 `npm run check`（避免并发写 `dist`/格式化共享文件）；两者完成后由单一收口会话运行全量检查。
 - 大页面/部分内容只保存有界投影与 artifact 引用，不把原始 HTML 或完整大 JSON 放入 Session/Provider；失败或截断必须保留可恢复路径和明确终止原因。
 - 成功 URL 去重与确定性失败记忆分离：Task 9 的 `claimFetch` 在 Run 内阻止同 URL 重复请求；Task 13 不得通过静默绕过去重制造无限重试，也不得把确定性失败伪装成可重试网络错误。
 - 权威来源只能通过应用注入配置参与排序；来源冲突判定、引用验证、claim ledger 仍属于独立 Research 方案，不并入 H2 Task 13/14。
+- Task 15 和 Task 16 必须顺序执行：Task 15 先完成任务 7–14 之后的载荷、预算、Token/超时和 Runner 固定成本收口，Task 16 再在相同 snapshot/artifact 与 profile 预算边界上增加定向提取；两者都修改 `packages/tools-webfetch/src/tools.ts`，不得并行开发。
+- Provider 可见 `content` 与审计 `diagnostics` 的分离是硬约束：可以移除重复元数据以节省 Token，但不能删除 trace/Session 中的诊断、recall、artifact/snapshot 恢复路径或未知 usage 语义。
+- Token 估算器是保守的确定性预算工具，不是 Provider 的真实 tokenizer；报告时必须区分估算值与 Provider 报告 usage，`not-reported` 不得写成 0。
+- Task 15 增加的任何 Runner-only 变更（工具白名单、固定上下文压缩、超时或记录口径）必须在 baseline 与 optimized 两侧保持一致并在 Task 12 记录；否则不能用于 30% 降幅结论。
+- Task 16 的定向提取只能读取已有 `snapshotId`/artifact/原始缓存内容，不得为了补齐路径或范围重新发起网络请求；所有输出必须按 UTF-8 边界有界截断，未命中/越界/非法参数必须返回结构化失败。
+- 用户已明确：Task 15–16 完成前不开始本阶段后续代码验收，Task 15 单独完成不更新完成日志；两项都通过目标测试、类型检查和用户确认后，再统一补写 `docs/progress/0017-phase-h-observability-efficiency.md`。
+
+- H3 是 H2 之后的增量 P0 收口，不回头重写 H2 Task 12 的 baseline/验收定义；H3 的 Token、耗时和正确率收益必须用新的 v1/v2 对照单独记录，不能回填为 H2 Task 12 的证据。
+- H3 的产品代码（H3-Task 1–4）进入主线 H 阶段提交；`apps/runner`、`benchmarks/README.md` 等 harness-bench Runner 组件与本地 `benchmarks/harness-bench` 可执行文件分开处理，后者永不提交。Runner 的 `CRAWLER_AGENT_TOOL_NAMES` 配置不是产品特判，baseline/optimized 两侧必须完全一致。
+- H3-Task 1/2 共享 `range-extraction.ts`/`tools.ts`，必须按 H3-Task 1 → H3-Task 2 → H3-Task 3 → H3-Task 4 顺序执行；不得并行修改同一提取边界。
+- `artifactRef` 只表示可由 artifact store 读取的 `.artifacts/...` 引用；`webfetch:sha256:...` 是内容指纹，不得在 Provider 可见内容中伪装成可读 artifactRef。
+- `fetch_page` 的超时必须在 `maxFetchTimeoutMs` 附近以结构化 `WebFetchError('timeout')` 结束并保留 `failureKind`/`retryable`/`actionHint`/timings；不能把泛化的工具执行超时当作文档化超时结果。
+- H3 完成后先重跑 `phase-h-v1` 验证 Token、墙钟、提取成功率和 schema 字节变化；`benchmarks/phase-h-v2` 仅在用户确认后运行，H3 任务不得修改 v1/v2 的题目、gold 或评分器。

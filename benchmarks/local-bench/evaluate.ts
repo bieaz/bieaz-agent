@@ -1,0 +1,170 @@
+export interface BenchCase {
+  readonly id: string
+  readonly category: string
+  readonly difficulty: string
+  readonly language: string
+  readonly as_of: string | null
+  readonly probe_tags: readonly string[]
+  readonly question: string
+}
+
+export interface BenchGold {
+  readonly id: string
+  readonly answer: string
+  readonly must_include_groups: readonly (readonly string[])[]
+  readonly acceptable_variants?: readonly string[]
+  readonly must_not_include?: readonly string[]
+  readonly sources?: readonly unknown[]
+  readonly rubric?: string
+  readonly notes?: string
+}
+
+export interface AnswerEvaluation {
+  readonly caseId: string
+  readonly mechanicalPass: boolean
+  readonly satisfiedGroupCount: number
+  readonly totalGroupCount: number
+  readonly missingGroups: readonly (readonly string[])[]
+  readonly violations: readonly string[]
+}
+
+export interface TokenUsage {
+  readonly inputTokens?: number
+  readonly outputTokens?: number
+  readonly totalTokens?: number
+}
+
+export type RunCaseStatus =
+  'completed' | 'failed' | 'cancelled' | 'max-steps-reached' | 'output_error'
+
+export interface RunCaseResult {
+  readonly caseId: string
+  readonly status: RunCaseStatus
+  readonly exitCode: number
+  readonly wallTimeMs: number
+  readonly answer?: string
+  readonly toolCalls?: number
+  readonly providerAttempts?: number
+  readonly tokenUsageStatus?: 'reported' | 'not-reported'
+  readonly usage?: TokenUsage
+  readonly mechanical?: AnswerEvaluation
+  readonly errorCategory?: 'output_error'
+  readonly error?: string
+  readonly budgetProfile?: string
+  readonly tracePath?: string
+  readonly traceOriginalPath?: string
+  readonly h1TracePath?: string
+  readonly h1TraceOriginalPath?: string
+  readonly stdoutPath?: string
+  readonly stderrPath?: string
+}
+
+export interface BenchRunSummary {
+  readonly total: number
+  readonly completed: number
+  readonly failed: number
+  readonly cancelled: number
+  readonly maxStepsReached: number
+  readonly outputErrors: number
+  readonly mechanicalPassed: number
+  readonly mustNotIncludeViolations: number
+  readonly unknownTokenUsage: number
+  readonly medianWallTimeMs: number | undefined
+  readonly medianTotalTokens: number | undefined
+  readonly medianInputTokens: number | undefined
+  readonly medianOutputTokens: number | undefined
+  readonly totalToolCalls: number
+  readonly totalProviderAttempts: number
+}
+
+export function evaluateAnswer(
+  caseId: string,
+  answer: string,
+  gold: Pick<BenchGold, 'must_include_groups' | 'must_not_include'>,
+): AnswerEvaluation {
+  const normalized = answer.toLowerCase()
+  const groups = gold.must_include_groups
+  const missingGroups = groups.filter(
+    (group) =>
+      group.length === 0 ||
+      !group.some((candidate) => normalized.includes(candidate.toLowerCase())),
+  )
+  const violations = (gold.must_not_include ?? []).filter((candidate) =>
+    normalized.includes(candidate.toLowerCase()),
+  )
+  return {
+    caseId,
+    mechanicalPass: missingGroups.length === 0 && violations.length === 0,
+    satisfiedGroupCount: groups.length - missingGroups.length,
+    totalGroupCount: groups.length,
+    missingGroups,
+    violations,
+  }
+}
+
+export function median(values: readonly number[]): number | undefined {
+  if (values.length === 0) {
+    return undefined
+  }
+  const sorted = [...values].sort((left, right) => left - right)
+  const midpoint = Math.floor(sorted.length / 2)
+  if (sorted.length % 2 === 1) {
+    return sorted[midpoint]
+  }
+  const left = sorted[midpoint - 1]
+  const right = sorted[midpoint]
+  if (left === undefined || right === undefined) {
+    return undefined
+  }
+  return (left + right) / 2
+}
+
+export function summarizeRunResults(results: readonly RunCaseResult[]): BenchRunSummary {
+  const reportedTotals = numericField(results, (result) =>
+    result.tokenUsageStatus === 'reported' ? result.usage?.totalTokens : undefined,
+  )
+  const reportedInputs = numericField(results, (result) =>
+    result.tokenUsageStatus === 'reported' ? result.usage?.inputTokens : undefined,
+  )
+  const reportedOutputs = numericField(results, (result) =>
+    result.tokenUsageStatus === 'reported' ? result.usage?.outputTokens : undefined,
+  )
+
+  return {
+    total: results.length,
+    completed: results.filter((result) => result.status === 'completed').length,
+    failed: results.filter((result) => result.status === 'failed').length,
+    cancelled: results.filter((result) => result.status === 'cancelled').length,
+    maxStepsReached: results.filter((result) => result.status === 'max-steps-reached').length,
+    outputErrors: results.filter((result) => result.status === 'output_error').length,
+    mechanicalPassed: results.filter((result) => result.mechanical?.mechanicalPass === true).length,
+    mustNotIncludeViolations: results.reduce(
+      (total, result) => total + (result.mechanical?.violations.length ?? 0),
+      0,
+    ),
+    unknownTokenUsage: results.filter((result) => result.tokenUsageStatus !== 'reported').length,
+    medianWallTimeMs: median(results.map((result) => result.wallTimeMs)),
+    medianTotalTokens: median(reportedTotals),
+    medianInputTokens: median(reportedInputs),
+    medianOutputTokens: median(reportedOutputs),
+    totalToolCalls: results.reduce((total, result) => total + (result.toolCalls ?? 0), 0),
+    totalProviderAttempts: results.reduce(
+      (total, result) => total + (result.providerAttempts ?? 0),
+      0,
+    ),
+  }
+}
+
+function numericField(
+  results: readonly RunCaseResult[],
+  select: (result: RunCaseResult) => number | undefined,
+): number[] {
+  const values: number[] = []
+  for (const result of results) {
+    const value = select(result)
+    if (value !== undefined && Number.isFinite(value)) {
+      values.push(value)
+    }
+  }
+  return values
+}
