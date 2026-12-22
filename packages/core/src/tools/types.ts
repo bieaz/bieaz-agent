@@ -24,6 +24,11 @@ export type ToolPropertySchema =
       readonly description?: string
     }
   | {
+      readonly type: 'array'
+      readonly items: ToolPropertySchema
+      readonly description?: string
+    }
+  | {
       readonly type: 'object'
       readonly properties?: Readonly<Record<string, ToolPropertySchema>>
       readonly required?: readonly string[]
@@ -136,6 +141,8 @@ export interface ToolRunState {
   readonly usage: ToolRunUsage
   claimSearch(query: string): ToolRunClaim
   claimFetch(url: string): ToolRunClaim
+  releaseFetchClaim(url: string): boolean
+  claimExtract(queryKey: string): ToolRunClaim
   recordRedirects(count: number): ToolRunClaim
   checkBudget(resource: RunBudgetResource): ToolRunClaim
   consumeContext(bytes: number, tokens: number): ToolRunClaim

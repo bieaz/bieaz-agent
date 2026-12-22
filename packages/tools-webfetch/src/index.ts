@@ -10,6 +10,8 @@ export type {
   WebFetchDiagnosticStatus,
   WebFetchDiagnostics,
   WebFetchFailureKind,
+  WebFetchRedirectHop,
+  WebFetchResponseMetadata,
   WebFetchRequestGuard,
 } from './types.js'
 export type { WebFetchErrorCode } from './errors.js'
@@ -43,6 +45,12 @@ export {
 } from './segment-index.js'
 export type { BuildSegmentIndexInput, Segment, SegmentIndex, SegmentKind } from './segment-index.js'
 export { createExtractContentTool, createFetchPageTool, createParseLinksTool } from './tools.js'
+export type {
+  EmbeddedJsonExtractionResult,
+  EmbeddedJsonFailureReason,
+  EmbeddedJsonKind,
+} from './embedded-json.js'
+export { extractEmbeddedJsonBlocks } from './embedded-json.js'
 export type { StructuredContentProjection } from './structured-content.js'
 export type {
   StructuredRange,

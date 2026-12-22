@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { evaluateAnswer, median, summarizeRunResults } from './evaluate.js'
+import { evaluateAnswer, isSnapshotDriftRisk, median, summarizeRunResults } from './evaluate.js'
 import type { RunCaseResult } from './evaluate.js'
 
 const gold = {
@@ -33,6 +33,42 @@ describe('local benchmark evaluation', () => {
       satisfiedGroupCount: 2,
       violations: ['wrong LTS'],
     })
+  })
+
+  it('normalizes date whitespace, full-width characters, and Chinese particles', () => {
+    const localizedGold = {
+      must_include_groups: [['2006-07-24', '2006年7月24日'], ['可接受协议']],
+      must_not_include: [],
+    }
+
+    expect(
+      evaluateAnswer('date-normalization', '2006 年 7 月 24 日，服务器可接受的协议', localizedGold),
+    ).toMatchObject({ mechanicalPass: true })
+    expect(
+      evaluateAnswer('full-width-normalization', '２００６／０７／２４ 可接受协议', localizedGold),
+    ).toMatchObject({ mechanicalPass: true })
+    expect(
+      evaluateAnswer('wrong-date', '2006 年 7 月 25 日 可接受协议', localizedGold),
+    ).toMatchObject({ mechanicalPass: false })
+  })
+
+  it('flags time-sensitive cases when the run date is after the dataset snapshot', () => {
+    expect(isSnapshotDriftRisk('2026-12-19', '2026-12-19', '2026-12-22')).toBe(true)
+    expect(isSnapshotDriftRisk('2026-12-19', '2026-12-19', '2026-12-19')).toBe(false)
+    expect(isSnapshotDriftRisk(null, '2026-12-19', '2026-12-22')).toBe(false)
+    expect(isSnapshotDriftRisk('2026-12-19', undefined, '2026-12-22')).toBe(false)
+
+    const summary = summarizeRunResults([
+      {
+        caseId: 'time-sensitive',
+        status: 'completed',
+        exitCode: 0,
+        wallTimeMs: 1,
+        tokenUsageStatus: 'reported',
+        snapshotDriftRisk: true,
+      },
+    ])
+    expect(summary.snapshotDriftRiskCases).toBe(1)
   })
 
   it('computes medians deterministically and ignores missing values', () => {

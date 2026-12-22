@@ -65,7 +65,7 @@ import type {
 export const DEFAULT_SYSTEM_PROMPT = 'You are a helpful agent.'
 
 const FINALIZATION_INSTRUCTION =
-  'The retrieval budget is exhausted. Do not call any tools. Answer using only the evidence already gathered and explicitly state any remaining uncertainty.'
+  'The run is stopping retrieval. Do not call any tools. Answer using only the evidence already gathered and explicitly state any remaining uncertainty.'
 
 export type AgentCheckpointReason = 'initial-input' | 'tool-batch' | 'before-provider-request'
 
@@ -122,6 +122,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
     async run(session, input, options) {
       const maxSteps = options.maxSteps ?? 8
       const providerRetry = resolveProviderRetryPolicy(options.providerRetry)
+      const finalizationProviderRetry = { ...providerRetry, maxAttempts: 1 }
       const resultOptions = resolveToolResultOptions(options)
       const resolvedBudget = resolveRunBudget(
         options.budgetProfile,
@@ -561,6 +562,10 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
 
       let finalizingWithoutTools = false
       let finalizationAttempted = false
+      let finalizationRetryPending = false
+      let shorterFinalization = false
+      let finalizationReason: FinalizationReason | undefined
+      let finalizationFailure: string | undefined
       let pendingBudgetExhaustion: ToolBudgetExhausted | undefined
       let lastContextProjection: ContextProjection | undefined
       let outcome: AgentOutcome
@@ -587,10 +592,17 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         }
         await emitCheckpoint('initial-input')
 
-        while (steps < maxSteps || finalizingWithoutTools) {
+        while (true) {
           throwIfCancelled(runController.signal)
+          if (!finalizingWithoutTools && steps >= maxSteps) {
+            if (finalizationAttempted || !hasUsableEvidence()) {
+              break
+            }
+            finalizationReason = 'max-steps-reached'
+            finalizingWithoutTools = true
+          }
           if (finalizingWithoutTools) {
-            if (finalizationAttempted) {
+            if (finalizationAttempted && !finalizationRetryPending) {
               outcome = {
                 status: 'failed',
                 error:
@@ -605,7 +617,10 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
               }
               break
             }
-            finalizationAttempted = true
+            if (!finalizationAttempted) {
+              finalizationAttempted = true
+            }
+            finalizationRetryPending = false
           }
           if (steps > 0) {
             await emitCheckpoint('before-provider-request')
@@ -619,80 +634,137 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           })
           throwIfCancelled(runController.signal)
           currentProviderAttempts = 0
-          const sessionMessages = session.messages()
           const rawMessages = finalizingWithoutTools
-            ? [...sessionMessages, { role: 'system' as const, content: FINALIZATION_INSTRUCTION }]
-            : sessionMessages
+            ? buildFinalizationMessages({
+                input,
+                session,
+                recordedToolCalls,
+                projection: lastContextProjection,
+                pendingBudget: pendingBudgetExhaustion,
+                reason: finalizationReason ?? 'budget-exhausted',
+                steps,
+                shorter: shorterFinalization,
+              })
+            : session.messages()
           const requestTools = finalizingWithoutTools ? [] : dependencies.runtime.list()
-          const projection = projectRequestContext(
-            rawMessages,
-            resolvedBudget.limits.maxContextBytes,
-            resolvedBudget.limits.maxContextTokens,
-            resolvedBudget.profile,
-          )
-          lastContextProjection = projection
+          let projection: ContextProjection
+          try {
+            projection = projectRequestContext(
+              rawMessages,
+              resolvedBudget.limits.maxContextBytes,
+              resolvedBudget.limits.maxContextTokens,
+              resolvedBudget.profile,
+            )
+          } catch (error) {
+            if (error instanceof RunBudgetExhaustedError) {
+              if (finalizingWithoutTools && !shorterFinalization) {
+                shorterFinalization = true
+                finalizationRetryPending = true
+                continue
+              }
+              if (!finalizingWithoutTools && hasUsableEvidence()) {
+                pendingBudgetExhaustion ??= error.budget
+                finalizationReason = 'budget-exhausted'
+                finalizingWithoutTools = true
+                continue
+              }
+            }
+            throw error
+          }
+          if (!finalizingWithoutTools) {
+            lastContextProjection = projection
+          }
           const request: LlmRequest = {
             messages: projection.messages,
             tools: requestTools,
           }
           const contextProjection = toProviderContextProjection(projection)
-          const attemptResult = await requestProviderWithRetry({
-            provider: dependencies.provider,
-            request,
-            signal: runController.signal,
-            ...taskFields,
-            runId,
-            sessionId: session.id,
-            step: steps,
-            contextComposition: createContextComposition(
-              estimateRequestContext(rawMessages, request),
-            ),
-            contextProjection,
-            policy: providerRetry,
-            emitAndRecord,
-            onDelta: async (delta, attemptId) => {
-              await emitAndRecord('agent.delta', {
-                ...taskFields,
-                runId,
-                sessionId: session.id,
-                step: steps,
-                attemptId,
-                delta,
-              })
-            },
-            onAttempt: () => {
-              providerAttempts++
-            },
-            onAttemptDuration: (durationMs) => {
-              providerDurationMs += durationMs
-            },
-            onRetry: () => {
-              providerRetries++
-            },
-            onUsage: (usage) => {
-              totalUsage = addLlmUsage(totalUsage, usage)
-            },
-            beforeAttempt: () => {
-              if (!finalizingWithoutTools) {
-                const exhausted = runState.checkBudget('maxWallTimeMs')
-                if (exhausted.status === 'budget-exhausted') {
-                  throw new RunBudgetExhaustedError(exhausted)
+          let attemptResult: ProviderAttemptResult
+          try {
+            attemptResult = await requestProviderWithRetry({
+              provider: dependencies.provider,
+              request,
+              signal: runController.signal,
+              ...taskFields,
+              runId,
+              sessionId: session.id,
+              step: steps,
+              contextComposition: createContextComposition(
+                estimateRequestContext(rawMessages, request),
+              ),
+              contextProjection,
+              policy: finalizingWithoutTools ? finalizationProviderRetry : providerRetry,
+              emitAndRecord,
+              onDelta: async (delta, attemptId) => {
+                await emitAndRecord('agent.delta', {
+                  ...taskFields,
+                  runId,
+                  sessionId: session.id,
+                  step: steps,
+                  attemptId,
+                  delta,
+                })
+              },
+              onAttempt: () => {
+                providerAttempts++
+              },
+              onAttemptDuration: (durationMs) => {
+                providerDurationMs += durationMs
+              },
+              onRetry: () => {
+                providerRetries++
+              },
+              onUsage: (usage) => {
+                totalUsage = addLlmUsage(totalUsage, usage)
+              },
+              beforeAttempt: () => {
+                if (!finalizingWithoutTools) {
+                  const exhausted = runState.checkBudget('maxWallTimeMs')
+                  if (exhausted.status === 'budget-exhausted') {
+                    throw new RunBudgetExhaustedError(exhausted)
+                  }
                 }
+                if (maxProviderRequests !== undefined && providerRequests >= maxProviderRequests) {
+                  throw new ResourceLimitError('provider request limit reached')
+                }
+                providerRequests++
+                currentProviderAttempts++
+              },
+            })
+          } catch (error) {
+            const providerError = toProviderRequestError(error)
+            if (isPotentiallyOversizedRequestError(providerError)) {
+              if (finalizingWithoutTools && !shorterFinalization) {
+                shorterFinalization = true
+                finalizationRetryPending = true
+                continue
               }
-              if (maxProviderRequests !== undefined && providerRequests >= maxProviderRequests) {
-                throw new ResourceLimitError('provider request limit reached')
+              if (!finalizingWithoutTools && hasUsableEvidence()) {
+                pendingBudgetExhaustion ??= syntheticContextBudget(resolvedBudget)
+                finalizationReason = 'budget-exhausted'
+                finalizingWithoutTools = true
+                continue
               }
-              providerRequests++
-              currentProviderAttempts++
-            },
-          })
+            }
+            throw error
+          }
           const { response, attemptId } = attemptResult
           if (response.type === 'final') {
             const answer = response.content
             const message: AssistantMessage = { role: 'assistant', content: answer }
             session.appendMessage(message)
-            outcome =
-              pendingBudgetExhaustion === undefined
+            outcome = finalizingWithoutTools
+              ? {
+                  status: 'completed',
+                  answer,
+                  partial: true,
+                  completionReason:
+                    pendingBudgetExhaustion === undefined &&
+                    finalizationReason === 'max-steps-reached'
+                      ? 'max-steps-reached'
+                      : 'budget-exhausted',
+                }
+              : pendingBudgetExhaustion === undefined
                 ? { status: 'completed', answer }
                 : {
                     status: 'completed',
@@ -704,18 +776,22 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           }
 
           if (finalizingWithoutTools) {
-            outcome = {
-              status: 'failed',
-              error:
-                pendingBudgetExhaustion === undefined
-                  ? 'provider requested tools during tool-free finalization'
-                  : `${budgetExhaustionMessage(pendingBudgetExhaustion)}; provider requested tools during tool-free finalization`,
-              errorCode: 'resource-limit',
-              retryable: false,
-              attempts: currentProviderAttempts,
-              completionReason: 'budget-exhausted',
-              partial: true,
-            }
+            finalizationFailure = 'provider requested tools during tool-free finalization'
+            outcome =
+              pendingBudgetExhaustion === undefined && finalizationReason === 'max-steps-reached'
+                ? { status: 'max-steps-reached', partial: true }
+                : {
+                    status: 'failed',
+                    error:
+                      pendingBudgetExhaustion === undefined
+                        ? finalizationFailure
+                        : `${budgetExhaustionMessage(pendingBudgetExhaustion)}; ${finalizationFailure}`,
+                    errorCode: 'resource-limit',
+                    retryable: false,
+                    attempts: currentProviderAttempts,
+                    completionReason: 'budget-exhausted',
+                    partial: true,
+                  }
             break
           }
 
@@ -727,6 +803,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             if (roundClaim.status === 'budget-exhausted') {
               if (hasUsableEvidence()) {
                 pendingBudgetExhaustion = roundClaim
+                finalizationReason = 'budget-exhausted'
                 finalizingWithoutTools = true
                 continue
               }
@@ -745,6 +822,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           } catch (error) {
             if (error instanceof RunBudgetExhaustedError && hasUsableEvidence()) {
               pendingBudgetExhaustion = error.budget
+              finalizationReason = 'budget-exhausted'
               finalizingWithoutTools = true
               continue
             }
@@ -764,17 +842,26 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             cancelReason: normalizeCancelReason(runController.signal.reason),
           }
         } else if (error instanceof RunBudgetExhaustedError) {
-          const budget = pendingBudgetExhaustion ?? error.budget
-          outcome = {
-            status: 'failed',
-            error: budgetExhaustionMessage(budget),
-            errorCode: 'resource-limit',
-            retryable: false,
-            attempts: currentProviderAttempts,
-            completionReason: 'budget-exhausted',
-            ...(pendingBudgetExhaustion === undefined && !finalizationAttempted
-              ? {}
-              : { partial: true }),
+          if (
+            pendingBudgetExhaustion === undefined &&
+            finalizationReason === 'max-steps-reached' &&
+            finalizationAttempted
+          ) {
+            finalizationFailure = `final synthesis failed: ${error.message}`
+            outcome = { status: 'max-steps-reached', partial: true }
+          } else {
+            const budget = pendingBudgetExhaustion ?? error.budget
+            outcome = {
+              status: 'failed',
+              error: budgetExhaustionMessage(budget),
+              errorCode: 'resource-limit',
+              retryable: false,
+              attempts: currentProviderAttempts,
+              completionReason: 'budget-exhausted',
+              ...(pendingBudgetExhaustion === undefined && !finalizationAttempted
+                ? {}
+                : { partial: true }),
+            }
           }
         } else if (error instanceof ResourceLimitError) {
           outcome = {
@@ -786,6 +873,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           }
         } else if (pendingBudgetExhaustion !== undefined && finalizationAttempted) {
           const providerError = toProviderRequestError(error)
+          finalizationFailure = `final synthesis failed: ${providerError.message}`
           outcome = {
             status: 'failed',
             error: `${budgetExhaustionMessage(pendingBudgetExhaustion)}; final synthesis failed: ${providerError.message}`,
@@ -795,6 +883,10 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             completionReason: 'budget-exhausted',
             partial: true,
           }
+        } else if (finalizationReason === 'max-steps-reached' && finalizationAttempted) {
+          const providerError = toProviderRequestError(error)
+          finalizationFailure = `final synthesis failed: ${providerError.message}`
+          outcome = { status: 'max-steps-reached', partial: true }
         } else {
           const providerError = toProviderRequestError(error)
           outcome = {
@@ -822,6 +914,9 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         recordedToolCalls,
         lastContextProjection,
         pendingBudgetExhaustion,
+        finalizationReason,
+        steps,
+        finalizationFailure,
       )
       let result: AgentRunResult
       if (outcome.status === 'completed') {
@@ -908,6 +1003,8 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
           completedAt,
           status: 'max-steps-reached',
           completionReason: 'max-steps-reached',
+          ...(outcome.partial === true ? { partial: true } : {}),
+          ...(evidence === undefined ? {} : { evidence }),
           steps,
           ...(usage === undefined ? {} : { usage }),
           metrics,
@@ -953,7 +1050,7 @@ type AgentOutcome =
       readonly status: 'completed'
       readonly answer: string
       readonly partial?: boolean
-      readonly completionReason?: 'completed' | 'budget-exhausted'
+      readonly completionReason?: 'completed' | 'budget-exhausted' | 'max-steps-reached'
     }
   | {
       readonly status: 'failed'
@@ -964,8 +1061,10 @@ type AgentOutcome =
       readonly completionReason?: 'failed' | 'budget-exhausted'
       readonly partial?: boolean
     }
-  | { readonly status: 'max-steps-reached' }
+  | { readonly status: 'max-steps-reached'; readonly partial?: true }
   | { readonly status: 'cancelled'; readonly cancelReason: RunCancelReason }
+
+type FinalizationReason = 'budget-exhausted' | 'max-steps-reached'
 
 interface ToolCallExecutionOutcome {
   readonly call: ToolCall
@@ -1004,6 +1103,29 @@ function retrievalCallKey(call: ToolCall): string | undefined {
 
 function budgetExhaustionMessage(budget: ToolBudgetExhausted): string {
   return `run budget exhausted: ${budget.resource} (limit ${budget.limit}, used ${budget.used})`
+}
+
+function syntheticContextBudget(
+  resolvedBudget: ReturnType<typeof resolveRunBudget>,
+): ToolBudgetExhausted {
+  const resource: RunBudgetResource =
+    resolvedBudget.limits.maxContextTokens * 4 < resolvedBudget.limits.maxContextBytes
+      ? 'maxContextTokens'
+      : 'maxContextBytes'
+  const limit = resolvedBudget.limits[resource]
+  return { status: 'budget-exhausted', resource, limit, used: limit }
+}
+
+function isPotentiallyOversizedRequestError(error: ProviderRequestError): boolean {
+  if (error.httpStatus === 413) {
+    return true
+  }
+  if (error.code === 'invalid-request' && (error.httpStatus === 400 || error.httpStatus === 422)) {
+    return true
+  }
+  return /(?:context (?:window|length|limit)|too many tokens|request too (?:large|long)|maximum.*(?:tokens?|length)|reduce.*(?:tokens?|length))/iu.test(
+    error.message,
+  )
 }
 
 type EmitAndRecord = <K extends keyof AgentEventMap & string>(
@@ -1841,6 +1963,9 @@ function buildRunEvidence(
   recordedToolCalls: readonly RecordedToolCall[],
   projection: ContextProjection | undefined,
   pendingBudget: ToolBudgetExhausted | undefined,
+  finalizationReason: FinalizationReason | undefined,
+  steps: number,
+  finalizationFailure: string | undefined,
 ): RunEvidenceSummary | undefined {
   const sources = collectEvidenceSources(recordedToolCalls)
   const omitted = {
@@ -1854,10 +1979,17 @@ function buildRunEvidence(
             projection.contextComposition.beforeBytes - projection.contextComposition.afterBytes,
           ),
   }
-  const uncertainty =
+  let uncertainty =
     pendingBudget === undefined
       ? undefined
       : `Retrieval stopped after ${pendingBudget.resource}; the answer may be incomplete.`
+  if (finalizationReason === 'max-steps-reached') {
+    uncertainty = `Run reached max steps (${steps}); the answer may be incomplete.`
+  }
+  if (finalizationFailure !== undefined) {
+    uncertainty =
+      uncertainty === undefined ? finalizationFailure : `${uncertainty} ${finalizationFailure}.`
+  }
   if (
     sources.length === 0 &&
     omitted.toolCalls === 0 &&
@@ -1953,6 +2085,157 @@ function collectEvidenceSources(
   }
 
   return mergeToolResultSources(candidates)
+}
+
+interface BuildFinalizationMessagesInput {
+  readonly input: string
+  readonly session: Session
+  readonly recordedToolCalls: readonly RecordedToolCall[]
+  readonly projection: ContextProjection | undefined
+  readonly pendingBudget: ToolBudgetExhausted | undefined
+  readonly reason: FinalizationReason
+  readonly steps: number
+  readonly shorter: boolean
+}
+
+function buildFinalizationMessages(input: BuildFinalizationMessagesInput): readonly Message[] {
+  const maxSummaryBytes = input.shorter ? 700 : 2_400
+  const question = fitFinalizationText(input.input, input.shorter ? 160 : 320)
+  const progress = collectFinalizationProgress(
+    input.session,
+    input.recordedToolCalls,
+    input.shorter ? 180 : 420,
+  )
+  const sources = collectFinalizationSources(input.recordedToolCalls, input.shorter ? 3 : 6)
+  const recoveryRefs = collectFinalizationRecoveryRefs(
+    input.recordedToolCalls,
+    input.projection,
+    input.shorter ? 4 : 8,
+  )
+  const uncertainty =
+    input.reason === 'max-steps-reached'
+      ? `Run reached max steps (${input.steps}); the answer may be incomplete.`
+      : input.pendingBudget !== undefined
+        ? `Retrieval stopped after ${input.pendingBudget.resource}; the answer may be incomplete.`
+        : 'Retrieval stopped before the answer was complete.'
+  const sections = [
+    `Question: ${question.length === 0 ? '(not available)' : question}`,
+    ...(progress === undefined ? [] : [`Recent progress: ${progress}`]),
+    ...(sources.length === 0
+      ? []
+      : [`Sources:\n${sources.map((source) => `- ${source}`).join('\n')}`]),
+    ...(recoveryRefs.length === 0
+      ? []
+      : [`Recovery:\n${recoveryRefs.map((ref) => `- ${ref}`).join('\n')}`]),
+    `Uncertainty: ${uncertainty}`,
+  ]
+  const summary = fitTextToTokenBudget(sections.join('\n'), { maxBytes: maxSummaryBytes }).text
+  return [
+    { role: 'system', content: FINALIZATION_INSTRUCTION },
+    { role: 'user', content: summary },
+  ]
+}
+
+function collectFinalizationProgress(
+  session: Session,
+  recordedToolCalls: readonly RecordedToolCall[],
+  maxBytes: number,
+): string | undefined {
+  const messages = session.messages()
+  for (let index = messages.length - 1; index >= 0; index--) {
+    const message = messages[index]
+    if (message?.role !== 'assistant') {
+      continue
+    }
+    const content = fitFinalizationText(message.content, maxBytes)
+    if (content.length > 0) {
+      return `Assistant: ${content}`
+    }
+  }
+
+  const lastUsable = [...recordedToolCalls]
+    .reverse()
+    .find(({ result }) => isUsableFinalizationResult(result))
+  if (lastUsable === undefined) {
+    return undefined
+  }
+  const summary =
+    lastUsable.result.contentSummary ?? fitFinalizationText(lastUsable.result.content, maxBytes)
+  return `${lastUsable.call.name}: ${fitFinalizationText(summary, maxBytes)}`
+}
+
+function collectFinalizationSources(
+  recordedToolCalls: readonly RecordedToolCall[],
+  limit: number,
+): readonly string[] {
+  const lines: string[] = []
+  for (const source of collectEvidenceSources(recordedToolCalls).slice(0, limit)) {
+    const url = source.canonicalUrl ?? source.finalUrl ?? source.url ?? source.sourceId
+    const title = source.title === undefined ? '' : `${source.title} | `
+    lines.push(fitFinalizationText(`${title}${url}`, 180))
+  }
+  return [...new Set(lines)]
+}
+
+function collectFinalizationRecoveryRefs(
+  recordedToolCalls: readonly RecordedToolCall[],
+  projection: ContextProjection | undefined,
+  limit: number,
+): readonly string[] {
+  const refs: string[] = []
+  const add = (value: unknown): void => {
+    const ref = readOptionalString(value)
+    if (ref !== undefined) {
+      refs.push(ref)
+    }
+  }
+
+  for (const recorded of recordedToolCalls) {
+    for (const ref of recorded.result.artifactRefs ?? []) {
+      add(ref)
+    }
+    for (const ref of recorded.result.segmentRefs ?? []) {
+      add(ref)
+    }
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(recorded.result.content)
+    } catch {
+      parsed = undefined
+    }
+    if (isRecord(parsed)) {
+      add(parsed.artifactRef)
+      add(parsed.recoveryRef)
+      add(parsed.nextRecoveryRef)
+      const snapshotId = readOptionalString(parsed.snapshotId)
+      if (snapshotId !== undefined && readOptionalString(parsed.recoveryRef) === undefined) {
+        refs.push(`snapshot:${snapshotId}#index`)
+      }
+    }
+    if (isRecord(recorded.result.diagnostics)) {
+      add(recorded.result.diagnostics.recoveryRef)
+    }
+  }
+  for (const artifact of projection?.artifacts ?? []) {
+    add(artifact.artifactId)
+  }
+  for (const segment of projection?.segments ?? []) {
+    add(segment.ref)
+  }
+  return [...new Set(refs)].slice(-limit).map((ref) => fitFinalizationText(ref, 160))
+}
+
+function isUsableFinalizationResult(result: ToolResult): boolean {
+  return (
+    result.isError !== true &&
+    result.terminationReason !== 'budget-exhausted' &&
+    result.terminationReason !== 'error' &&
+    result.terminationReason !== 'timeout'
+  )
+}
+
+function fitFinalizationText(value: string, maxBytes: number): string {
+  return fitTextToTokenBudget(value.replace(/\s+/gu, ' ').trim(), { maxBytes }).text
 }
 
 function sourceFromRecord(

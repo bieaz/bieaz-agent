@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import {
   createBudgetExhaustedToolResult,
   createDuplicateToolResult,
@@ -23,8 +24,13 @@ import {
   type RememberedFetchFailure,
 } from './failure-policy.js'
 import { parseLinks } from './parse.js'
-import { extractStructuredRange } from './range-extraction.js'
-import type { StructuredRangeExtractionResult } from './range-extraction.js'
+import { extractEmbeddedJsonBlocks } from './embedded-json.js'
+import type { EmbeddedJsonKind } from './embedded-json.js'
+import { extractStructuredRange, findTextOccurrences } from './range-extraction.js'
+import type {
+  StructuredRangeExtractionInput,
+  StructuredRangeExtractionResult,
+} from './range-extraction.js'
 import { PageSnapshotCache } from './page-snapshot.js'
 import type { PageSnapshot } from './page-snapshot.js'
 import { SEGMENT_KINDS } from './segment-index.js'
@@ -40,6 +46,9 @@ const DEFAULT_MAX_TEXT_BYTES = 4_000
 const DEFAULT_SOFT_BODY_BYTES = 1_000_000
 const MAX_PAYLOAD_SEGMENT_BYTES = 3_600
 const MAX_NAVIGATION_TEXT_BYTES = 80
+const DEFAULT_FIND_MATCHES = 5
+const MAX_FIND_MATCHES = 10
+const MAX_FIND_PREVIEW_BYTES = 160
 
 export interface FetchPageToolOptions {
   readonly snapshotCache?: PageSnapshotCache
@@ -61,7 +70,7 @@ export function createFetchPageTool(
   return {
     name: 'fetch_page',
     description:
-      'Fetch a web page and return a bounded readable snapshot, page quality, navigation summary, recoverable segment references, and structured content metadata.',
+      'Fetch a web page as a bounded readable snapshot without keyword extraction. Use extract_content with snapshotId for keyword or range extraction.',
     readOnly: true,
     parallelSafe: true,
     parameters: {
@@ -158,6 +167,9 @@ export function createFetchPageTool(
               : { statusCode: error.diagnostics.statusCode }),
             ...classification,
           }
+          if (classification.retryable) {
+            runState?.releaseFetchClaim(url)
+          }
           rememberDeterministicFailure(runState, url, failure)
           return webFetchFailureToolResult(failure, error.message, error.diagnostics)
         }
@@ -252,6 +264,17 @@ export function createFetchPageTool(
         diagnostics: {
           ...(snapshot.diagnostics ?? {}),
           snapshotId: snapshot.snapshotId,
+          ...(snapshot.contentDigest === undefined
+            ? {}
+            : { contentDigest: snapshot.contentDigest }),
+          ...(snapshot.contentFingerprint === undefined
+            ? {}
+            : { contentFingerprint: snapshot.contentFingerprint }),
+          ...(snapshot.artifactRef === undefined ? {} : { artifactRef: snapshot.artifactRef }),
+          ...(snapshot.redirectHops === undefined ? {} : { redirectHops: snapshot.redirectHops }),
+          ...(snapshot.responseMetadata === undefined
+            ? {}
+            : { responseMetadata: snapshot.responseMetadata }),
           pageQuality: snapshot.pageQuality,
           recall: fetchRecall,
           recalls: {
@@ -319,12 +342,17 @@ function buildBoundedFetchPayload(input: BuildBoundedFetchPayloadInput): BuiltFe
       input.projected.segmentsTruncated || segments.length < input.projected.segments.length
     const linksTruncated =
       input.navigation.linksTruncated || links.length < input.navigation.links.length
+    const responseMeta = createResponseMeta(snapshot)
     return {
       snapshotId: snapshot.snapshotId,
       finalUrl: snapshot.finalUrl,
       status: snapshot.status,
       contentKind: snapshot.contentKind,
+      ...(responseMeta === undefined ? {} : { responseMeta }),
       ...(snapshot.contentDigest === undefined ? {} : { contentDigest: snapshot.contentDigest }),
+      ...(snapshot.contentFingerprint === undefined
+        ? {}
+        : { contentFingerprint: snapshot.contentFingerprint }),
       ...(includeTitle && snapshot.title !== undefined ? { title: snapshot.title } : {}),
       ...(includeDescription && snapshot.description !== undefined
         ? { description: snapshot.description }
@@ -486,6 +514,19 @@ function buildBoundedFetchPayload(input: BuildBoundedFetchPayloadInput): BuiltFe
   }
 }
 
+function createResponseMeta(snapshot: PageSnapshot): Record<string, unknown> | undefined {
+  const metadata = snapshot.responseMetadata
+  const redirects = snapshot.redirectHops
+  if (metadata === undefined && (redirects === undefined || redirects.length === 0)) {
+    return undefined
+  }
+  const responseMeta: Record<string, unknown> = { ...(metadata ?? {}) }
+  if (redirects !== undefined && redirects.length > 0) {
+    responseMeta.redirects = redirects
+  }
+  return Object.keys(responseMeta).length === 0 ? undefined : responseMeta
+}
+
 function countSegmentsByKind(segments: readonly Segment[]): Record<SegmentKind, number> {
   const counts = emptySegmentKindCounts()
   for (const segment of segments) {
@@ -569,80 +610,89 @@ export function createParseLinksTool(snapshotCache?: PageSnapshotCache): ToolDef
 export function createExtractContentTool(snapshotCache?: PageSnapshotCache): ToolDefinition {
   return {
     name: 'extract_content',
-    description:
-      'Extract readable text from HTML or a stored snapshot/artifact, including JSON paths, text ranges, CSV rows, and XML paths.',
+    description: 'Extract HTML, snapshot, or .artifacts content.',
     readOnly: true,
     parameters: {
       type: 'object',
       properties: {
-        html: { type: 'string', description: 'The HTML document to parse.' },
+        html: { type: 'string', description: 'HTML.' },
         snapshotId: {
           type: 'string',
-          description: 'A fetch_page snapshot identifier to read without downloading again.',
+          description: 'Snapshot ID.',
         },
         artifactRef: {
           type: 'string',
-          description:
-            'A stored artifact reference to read when the snapshot cache no longer has the page.',
+          description: 'Readable .artifacts ref.',
         },
         contentKind: {
           type: 'string',
           enum: ['html', 'json', 'xml', 'text', 'csv'],
-          description: 'Content kind used with artifactRef when reading stored raw content.',
+          description: 'For artifactRef.',
         },
-        selector: { type: 'string', description: 'Optional CSS selector.' },
-        heading: {
-          type: 'string',
-          description: 'Optional heading text to extract its bounded section.',
-        },
-        anchor: {
-          type: 'string',
-          description: 'Optional element id or anchor to extract.',
-        },
+        selector: { type: 'string', description: 'CSS selector.' },
+        heading: { type: 'string', description: 'Heading text.' },
+        anchor: { type: 'string', description: 'Element id.' },
         jsonPath: {
           type: 'string',
-          description: 'Optional JSON path using $, .key, [index], and [key] segments.',
+          description: 'JSON path: $, .key, [i].',
         },
         xmlPath: {
           type: 'string',
-          description: 'Optional XML element path using /root/child[index]/name (0-based index).',
+          description: 'XML path: /a/b[i].',
         },
         lineStart: {
           type: 'integer',
           minimum: 1,
-          description: '1-based inclusive line or CSV row start.',
+          description: 'Line start.',
         },
         lineEnd: {
           type: 'integer',
           minimum: 1,
-          description: '1-based inclusive line or CSV row end.',
+          description: 'Line end.',
         },
-        byteStart: { type: 'integer', minimum: 0, description: '0-based UTF-8 byte range start.' },
+        byteStart: { type: 'integer', minimum: 0, description: 'Byte start.' },
         byteEnd: {
           type: 'integer',
           minimum: 0,
-          description: '0-based UTF-8 byte range end (exclusive).',
+          description: 'Byte end.',
         },
         keyword: {
           type: 'string',
-          description: 'Optional keyword to locate a bounded text window.',
+          description: 'Text keyword.',
         },
         contextLines: {
           type: 'integer',
           minimum: 0,
-          description: 'Lines of context around a keyword match.',
+          description: 'Keyword context.',
         },
         includeHeader: {
           type: 'boolean',
-          description: 'Include the CSV header row when extracting later rows.',
+          description: 'CSV header.',
         },
-        itemStart: { type: 'integer', minimum: 0, description: '0-based JSON array item start.' },
+        itemStart: { type: 'integer', minimum: 0, description: 'Item start.' },
         itemEnd: {
           type: 'integer',
           minimum: 0,
-          description: '0-based JSON array item end (exclusive).',
+          description: 'Item end.',
         },
-        maxBytes: { type: 'integer', minimum: 1, description: 'Optional output byte budget.' },
+        fields: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'JSON fields.',
+        },
+        embeddedJson: {
+          type: 'string',
+          enum: ['json-ld', 'next-data'],
+          description: 'Embedded JSON.',
+        },
+        find: { type: 'string', description: 'Find normalized text.' },
+        maxMatches: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_FIND_MATCHES,
+          description: 'Match cap (5).',
+        },
+        maxBytes: { type: 'integer', minimum: 1, description: 'Output byte cap.' },
       },
       additionalProperties: false,
     },
@@ -666,22 +716,175 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
         typeof input.includeHeader === 'boolean' ? input.includeHeader : undefined
       const itemStart = typeof input.itemStart === 'number' ? input.itemStart : undefined
       const itemEnd = typeof input.itemEnd === 'number' ? input.itemEnd : undefined
+      const fields = input.fields as readonly string[] | undefined
+      const embeddedJson: EmbeddedJsonKind | undefined =
+        input.embeddedJson === 'json-ld' || input.embeddedJson === 'next-data'
+          ? input.embeddedJson
+          : undefined
+      const find = typeof input.find === 'string' ? input.find.trim() : undefined
+      const maxMatches = resolveFindMaxMatches(input.maxMatches)
+      if (input.find !== undefined && (find === undefined || find.length === 0)) {
+        return structuredExtractionError(
+          { matched: false, reason: 'invalid-range', query: input.find },
+          'invalid-input',
+          {
+            ...(resolved.snapshotId === undefined ? {} : { snapshotId: resolved.snapshotId }),
+            ...(resolved.artifactRef === undefined ? {} : { artifactRef: resolved.artifactRef }),
+          },
+        )
+      }
+      if (input.maxMatches !== undefined && maxMatches === undefined) {
+        return structuredExtractionError(
+          { matched: false, reason: 'invalid-range', maxMatches: input.maxMatches },
+          'invalid-input',
+          {
+            ...(resolved.snapshotId === undefined ? {} : { snapshotId: resolved.snapshotId }),
+            ...(resolved.artifactRef === undefined ? {} : { artifactRef: resolved.artifactRef }),
+          },
+        )
+      }
       const baseDiagnostics = {
         ...(resolved.snapshotId === undefined ? {} : { snapshotId: resolved.snapshotId }),
         ...(resolved.artifactRef === undefined ? {} : { artifactRef: resolved.artifactRef }),
         ...(resolved.contentKind === undefined ? {} : { contentKind: resolved.contentKind }),
       }
       const hasHtmlTarget = selector !== undefined || heading !== undefined || anchor !== undefined
-      const hasStructuredTarget =
-        jsonPath !== undefined ||
-        xmlPath !== undefined ||
+      const hasHtmlRangeTarget =
         lineStart !== undefined ||
         lineEnd !== undefined ||
         byteStart !== undefined ||
         byteEnd !== undefined ||
-        keyword !== undefined ||
+        keyword !== undefined
+      const hasUnsupportedHtmlStructuredTarget =
+        jsonPath !== undefined ||
+        xmlPath !== undefined ||
         itemStart !== undefined ||
-        itemEnd !== undefined
+        itemEnd !== undefined ||
+        fields !== undefined
+      const hasStructuredTarget = hasHtmlRangeTarget || hasUnsupportedHtmlStructuredTarget
+      const hasNonFindTarget = hasHtmlTarget || hasStructuredTarget || embeddedJson !== undefined
+
+      if (find !== undefined && hasNonFindTarget) {
+        return structuredExtractionError(
+          {
+            matched: false,
+            reason: 'conflicting-extraction-selectors',
+            contentKind: resolved.contentKind ?? 'html',
+            query: find,
+          },
+          'invalid-input',
+          baseDiagnostics,
+        )
+      }
+
+      if (context?.runState !== undefined) {
+        const claim = context.runState.claimExtract(createExtractQueryKey(input, resolved))
+        if (claim.status === 'duplicate') {
+          return createDuplicateToolResult(claim)
+        }
+        if (claim.status === 'budget-exhausted') {
+          return createBudgetExhaustedToolResult(claim)
+        }
+      }
+
+      if (find !== undefined) {
+        const profileBudget = resolveToolProfileBudget(context?.runState?.budget.profile)
+        const maxBytes = resolveExtractMaxBytes(input.maxBytes, profileBudget.maxExtractBytes)
+        if (maxBytes === undefined) {
+          return structuredExtractionError(
+            {
+              matched: false,
+              reason: 'invalid-range',
+              contentKind: resolved.contentKind ?? 'html',
+            },
+            'invalid-input',
+            baseDiagnostics,
+          )
+        }
+        return findSnapshotMatches(
+          resolved,
+          find,
+          maxMatches ?? DEFAULT_FIND_MATCHES,
+          maxBytes,
+          snapshotCache,
+          baseDiagnostics,
+        )
+      }
+
+      if (embeddedJson !== undefined) {
+        if (resolved.contentKind !== undefined && resolved.contentKind !== 'html') {
+          return structuredExtractionError(
+            {
+              matched: false,
+              reason: 'embedded-json-not-supported',
+              contentKind: resolved.contentKind,
+            },
+            'invalid-input',
+            baseDiagnostics,
+          )
+        }
+        if (hasHtmlTarget || hasHtmlRangeTarget || xmlPath !== undefined) {
+          return structuredExtractionError(
+            {
+              matched: false,
+              reason: 'conflicting-extraction-selectors',
+              contentKind: 'html',
+            },
+            'invalid-input',
+            baseDiagnostics,
+          )
+        }
+        const profileBudget = resolveToolProfileBudget(context?.runState?.budget.profile)
+        const maxBytes = resolveExtractMaxBytes(input.maxBytes, profileBudget.maxExtractBytes)
+        if (maxBytes === undefined) {
+          return structuredExtractionError(
+            { matched: false, reason: 'invalid-range', contentKind: 'json' },
+            'invalid-input',
+            baseDiagnostics,
+          )
+        }
+        const rawHtml = resolved.rawContent ?? resolved.html
+        const embedded = extractEmbeddedJsonBlocks(rawHtml, embeddedJson)
+        if (embedded.reason !== undefined) {
+          return structuredExtractionError(
+            {
+              matched: false,
+              reason: embedded.reason,
+              contentKind: 'json',
+              embeddedJson,
+            },
+            embedded.reason === 'invalid-embedded-json' ? 'invalid-input' : 'not-found',
+            baseDiagnostics,
+          )
+        }
+        const rootValue = embedded.blocks.length === 1 ? embedded.blocks[0] : embedded.blocks
+        const rawContent = JSON.stringify(rootValue) ?? ''
+        const recoveryPrefix =
+          resolved.snapshotId !== undefined
+            ? `snapshot:${resolved.snapshotId}#embedded=${embeddedJson}`
+            : resolved.artifactRef === undefined
+              ? undefined
+              : `artifact:${encodeURIComponent(resolved.artifactRef)}#embedded=${embeddedJson}`
+        const extracted = extractStructuredRangeWithinBudget(
+          {
+            rawContent,
+            contentKind: 'json',
+            snapshotId: resolved.snapshotId ?? resolved.artifactRef ?? 'embedded',
+            ...(recoveryPrefix === undefined ? {} : { recoveryPrefix }),
+            ...(jsonPath === undefined ? {} : { jsonPath }),
+            ...(itemStart === undefined ? {} : { itemStart }),
+            ...(itemEnd === undefined ? {} : { itemEnd }),
+            ...(fields === undefined ? {} : { fields }),
+            maxBytes,
+          },
+          maxBytes,
+        )
+        return buildStructuredExtractionToolResult(extracted, maxBytes, {
+          ...baseDiagnostics,
+          embeddedJson,
+          embeddedJsonBlockCount: embedded.blocks.length,
+        })
+      }
 
       if (resolved.contentKind !== undefined && resolved.contentKind !== 'html') {
         if (hasHtmlTarget && hasStructuredTarget) {
@@ -723,7 +926,7 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
             )
           }
           const profileBudget = resolveToolProfileBudget(context?.runState?.budget.profile)
-          const maxBytes = resolveExtractMaxBytes(input.maxBytes, profileBudget.maxFetchTextBytes)
+          const maxBytes = resolveExtractMaxBytes(input.maxBytes, profileBudget.maxExtractBytes)
           if (maxBytes === undefined) {
             return structuredExtractionError(
               { matched: false, reason: 'invalid-range', contentKind: resolved.contentKind },
@@ -750,7 +953,7 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
         }
 
         const profileBudget = resolveToolProfileBudget(context?.runState?.budget.profile)
-        const maxBytes = resolveExtractMaxBytes(input.maxBytes, profileBudget.maxFetchTextBytes)
+        const maxBytes = resolveExtractMaxBytes(input.maxBytes, profileBudget.maxExtractBytes)
         if (maxBytes === undefined) {
           return structuredExtractionError(
             { matched: false, reason: 'invalid-range', contentKind: resolved.contentKind },
@@ -765,37 +968,96 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
             : resolved.artifactRef === undefined
               ? undefined
               : `artifact:${encodeURIComponent(resolved.artifactRef)}`
-        const extracted = extractStructuredRange({
-          rawContent,
-          contentKind: resolved.contentKind,
-          snapshotId: resolved.snapshotId ?? resolved.artifactRef ?? 'unknown',
-          ...(recoveryPrefix === undefined ? {} : { recoveryPrefix }),
-          ...(jsonPath === undefined ? {} : { jsonPath }),
-          ...(xmlPath === undefined ? {} : { xmlPath }),
-          ...(lineStart === undefined ? {} : { lineStart }),
-          ...(lineEnd === undefined ? {} : { lineEnd }),
-          ...(byteStart === undefined ? {} : { byteStart }),
-          ...(byteEnd === undefined ? {} : { byteEnd }),
-          ...(keyword === undefined ? {} : { keyword }),
-          ...(contextLines === undefined ? {} : { contextLines }),
-          ...(includeHeader === undefined ? {} : { includeHeader }),
-          ...(itemStart === undefined ? {} : { itemStart }),
-          ...(itemEnd === undefined ? {} : { itemEnd }),
-          maxBytes,
-        })
+        const extracted = enrichStructuredExtractionFailure(
+          extractStructuredRangeWithinBudget(
+            {
+              rawContent,
+              contentKind: resolved.contentKind,
+              snapshotId: resolved.snapshotId ?? resolved.artifactRef ?? 'unknown',
+              ...(recoveryPrefix === undefined ? {} : { recoveryPrefix }),
+              ...(jsonPath === undefined ? {} : { jsonPath }),
+              ...(xmlPath === undefined ? {} : { xmlPath }),
+              ...(lineStart === undefined ? {} : { lineStart }),
+              ...(lineEnd === undefined ? {} : { lineEnd }),
+              ...(byteStart === undefined ? {} : { byteStart }),
+              ...(byteEnd === undefined ? {} : { byteEnd }),
+              ...(keyword === undefined ? {} : { keyword }),
+              ...(contextLines === undefined ? {} : { contextLines }),
+              ...(includeHeader === undefined ? {} : { includeHeader }),
+              ...(itemStart === undefined ? {} : { itemStart }),
+              ...(itemEnd === undefined ? {} : { itemEnd }),
+              ...(fields === undefined ? {} : { fields }),
+              maxBytes,
+            },
+            maxBytes,
+          ),
+          resolved,
+          snapshotCache,
+        )
         return buildStructuredExtractionToolResult(extracted, maxBytes, baseDiagnostics)
       }
 
-      if (hasStructuredTarget) {
+      if (hasHtmlTarget && hasStructuredTarget) {
         return structuredExtractionError(
           {
             matched: false,
-            reason: 'structured-target-not-supported',
-            contentKind: resolved.contentKind ?? 'html',
+            reason: 'conflicting-extraction-selectors',
+            contentKind: 'html',
           },
           'invalid-input',
           baseDiagnostics,
         )
+      }
+
+      if (hasUnsupportedHtmlStructuredTarget) {
+        return structuredExtractionError(
+          {
+            matched: false,
+            reason: 'structured-target-not-supported',
+            contentKind: 'html',
+          },
+          'invalid-input',
+          baseDiagnostics,
+        )
+      }
+
+      if (hasHtmlRangeTarget) {
+        const profileBudget = resolveToolProfileBudget(context?.runState?.budget.profile)
+        const maxBytes = resolveExtractMaxBytes(input.maxBytes, profileBudget.maxExtractBytes)
+        if (maxBytes === undefined) {
+          return structuredExtractionError(
+            { matched: false, reason: 'invalid-range', contentKind: 'html' },
+            'invalid-input',
+            baseDiagnostics,
+          )
+        }
+        const recoveryPrefix =
+          resolved.snapshotId !== undefined
+            ? `snapshot:${resolved.snapshotId}`
+            : resolved.artifactRef === undefined
+              ? undefined
+              : `artifact:${encodeURIComponent(resolved.artifactRef)}`
+        const extracted = enrichStructuredExtractionFailure(
+          extractStructuredRangeWithinBudget(
+            {
+              rawContent: resolved.structuredText ?? '',
+              contentKind: 'html',
+              snapshotId: resolved.snapshotId ?? resolved.artifactRef ?? 'inline',
+              ...(recoveryPrefix === undefined ? {} : { recoveryPrefix }),
+              ...(lineStart === undefined ? {} : { lineStart }),
+              ...(lineEnd === undefined ? {} : { lineEnd }),
+              ...(byteStart === undefined ? {} : { byteStart }),
+              ...(byteEnd === undefined ? {} : { byteEnd }),
+              ...(keyword === undefined ? {} : { keyword }),
+              ...(contextLines === undefined ? {} : { contextLines }),
+              maxBytes,
+            },
+            maxBytes,
+          ),
+          resolved,
+          snapshotCache,
+        )
+        return buildStructuredExtractionToolResult(extracted, maxBytes, baseDiagnostics)
       }
 
       const result = extractContentResult({
@@ -835,6 +1097,231 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
       }
     },
   }
+}
+
+interface SnapshotFindMatch {
+  readonly preview: string
+  readonly range: {
+    readonly unit: 'bytes'
+    readonly start: number
+    readonly end: number
+    readonly total: number
+    readonly adjusted: false
+  }
+  readonly recoveryRef: string
+  readonly heading?: string
+}
+
+interface HeadingSpan {
+  readonly start: number
+  readonly end: number
+  readonly text: string
+}
+
+function findSnapshotMatches(
+  resolved: ResolvedSnapshotInput,
+  query: string,
+  maxMatches: number,
+  maxBytes: number,
+  snapshotCache: PageSnapshotCache | undefined,
+  baseDiagnostics: Record<string, unknown>,
+): ToolResult {
+  const contentKind = resolved.contentKind ?? 'html'
+  const text =
+    resolved.structuredText ??
+    (contentKind === 'html' ? extractVisibleHtmlText(resolved.html) : (resolved.rawContent ?? ''))
+  if (text.trim().length === 0) {
+    return structuredExtractionError(
+      { matched: false, reason: 'empty-extraction', contentKind, query },
+      'not-found',
+      baseDiagnostics,
+    )
+  }
+
+  const occurrences = findTextOccurrences(text, query, maxMatches + 1)
+  if (occurrences.length === 0) {
+    const snapshot =
+      resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId)
+    const headings =
+      snapshot === undefined
+        ? []
+        : uniqueStrings(
+            snapshot.segmentIndex.segments
+              .filter((segment) => segment.kind === 'heading' && segment.preview !== undefined)
+              .map((segment) => segment.preview as string),
+          ).slice(0, 20)
+    return structuredExtractionError(
+      {
+        matched: false,
+        reason: 'find-no-match',
+        contentKind,
+        query,
+        ...(headings.length === 0 ? {} : { availableHeadings: headings }),
+        actionHint:
+          'Use a shorter normalized text fragment or one of the available heading previews.',
+      },
+      'not-found',
+      baseDiagnostics,
+    )
+  }
+
+  const totalBytes = Buffer.byteLength(text, 'utf8')
+  const recoveryPrefix = extractRecoveryPrefix(resolved)
+  const headingSpans =
+    contentKind === 'html' ? buildHeadingSpans(text, resolved.snapshotId, snapshotCache) : []
+  const candidates: SnapshotFindMatch[] = occurrences.slice(0, maxMatches).map((occurrence) => {
+    const startByte = Buffer.byteLength(text.slice(0, occurrence.index), 'utf8')
+    const endByte = Math.min(
+      totalBytes,
+      startByte +
+        Buffer.byteLength(
+          text.slice(occurrence.index, occurrence.index + occurrence.length),
+          'utf8',
+        ),
+    )
+    const heading = headingForOccurrence(headingSpans, occurrence)
+    return {
+      preview: buildFindPreview(text, occurrence.index, occurrence.length),
+      range: { unit: 'bytes', start: startByte, end: endByte, total: totalBytes, adjusted: false },
+      recoveryRef: `${recoveryPrefix}#bytes=${startByte}-${endByte}`,
+      ...(heading === undefined ? {} : { heading }),
+    }
+  })
+
+  const outputQuery = truncateUtf8(query, MAX_FIND_PREVIEW_BYTES).text
+  const hasMoreMatches = occurrences.length > maxMatches
+  const selected: SnapshotFindMatch[] = []
+  let sizeLimited = false
+  for (const candidate of candidates) {
+    const next = [...selected, candidate]
+    const nextContent = JSON.stringify({
+      matched: true,
+      contentKind,
+      query: outputQuery,
+      matches: next,
+      truncated: hasMoreMatches,
+    })
+    if (Buffer.byteLength(nextContent, 'utf8') > maxBytes) {
+      sizeLimited = true
+      break
+    }
+    selected.push(candidate)
+  }
+
+  const truncated = hasMoreMatches || sizeLimited
+  const envelope = {
+    matched: true,
+    contentKind,
+    query: outputQuery,
+    matches: selected,
+    truncated,
+  }
+  let content = JSON.stringify(envelope)
+  if (Buffer.byteLength(content, 'utf8') > maxBytes) {
+    content = truncateUtf8(content, maxBytes).text
+  }
+  return {
+    content,
+    ...(truncated ? { truncated: true, terminationReason: 'size-limit' as const } : {}),
+    diagnostics: {
+      ...baseDiagnostics,
+      matched: true,
+      contentKind,
+      query: outputQuery,
+      returnedMatches: selected.length,
+      truncated,
+    },
+  }
+}
+
+function buildHeadingSpans(
+  text: string,
+  snapshotId: string | undefined,
+  snapshotCache: PageSnapshotCache | undefined,
+): readonly HeadingSpan[] {
+  const snapshot = snapshotId === undefined ? undefined : snapshotCache?.get(snapshotId)
+  if (snapshot === undefined) {
+    return []
+  }
+  return snapshot.segmentIndex.segments.flatMap((segment) => {
+    if (segment.kind !== 'heading' || segment.preview === undefined) {
+      return []
+    }
+    const occurrence = findTextOccurrences(text, segment.preview, 1)[0]
+    if (occurrence === undefined) {
+      return []
+    }
+    return [
+      {
+        start: occurrence.index,
+        end: occurrence.index + occurrence.length,
+        text: segment.preview,
+      },
+    ]
+  })
+}
+
+function headingForOccurrence(
+  spans: readonly HeadingSpan[],
+  occurrence: { readonly index: number; readonly length: number },
+): string | undefined {
+  const end = occurrence.index + occurrence.length
+  return spans.find((span) => occurrence.index < span.end && end > span.start)?.text
+}
+
+function buildFindPreview(text: string, index: number, length: number): string {
+  const start = Math.max(0, index - 36)
+  const end = Math.min(text.length, index + length + 96)
+  const preview = text.slice(start, end).replace(/\s+/gu, ' ').trim()
+  return truncateUtf8(preview, MAX_FIND_PREVIEW_BYTES).text
+}
+
+function resolveFindMaxMatches(value: unknown): number | undefined {
+  if (value === undefined) {
+    return DEFAULT_FIND_MATCHES
+  }
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) {
+    return undefined
+  }
+  return Math.min(value, MAX_FIND_MATCHES)
+}
+
+function createExtractQueryKey(
+  input: Record<string, unknown>,
+  resolved: ResolvedSnapshotInput,
+): string {
+  const entries = Object.entries(input)
+    .filter(([key, value]) => key !== 'html' && value !== undefined)
+    .map(([key, value]) => [
+      key,
+      key === 'find' && typeof value === 'string'
+        ? value.normalize('NFKC').trim().replace(/\s+/gu, ' ').toLocaleLowerCase()
+        : value,
+    ])
+    .sort(([left], [right]) => String(left).localeCompare(String(right)))
+  return `${extractSourceIdentity(resolved)}|${JSON.stringify(entries)}`
+}
+
+function extractSourceIdentity(resolved: ResolvedSnapshotInput): string {
+  if (resolved.snapshotId !== undefined) {
+    return `snapshot:${resolved.snapshotId}`
+  }
+  if (resolved.artifactRef !== undefined) {
+    return `artifact:${encodeURIComponent(resolved.artifactRef)}`
+  }
+  const content = resolved.rawContent ?? resolved.html
+  const digest = createHash('sha256').update(content, 'utf8').digest('hex').slice(0, 16)
+  return `inline:${digest}`
+}
+
+function extractRecoveryPrefix(resolved: ResolvedSnapshotInput): string {
+  if (resolved.snapshotId !== undefined) {
+    return `snapshot:${resolved.snapshotId}`
+  }
+  if (resolved.artifactRef !== undefined) {
+    return `artifact:${encodeURIComponent(resolved.artifactRef)}`
+  }
+  return extractSourceIdentity(resolved)
 }
 
 function createFetchRecall(snapshot: PageSnapshot): RecallObservation {
@@ -930,6 +1417,23 @@ async function resolveExtractInput(
 
   if (typeof input.artifactRef === 'string') {
     const contentKind = parseWebFetchContentKind(input.contentKind)
+    if (isContentFingerprint(input.artifactRef)) {
+      return structuredExtractionError(
+        {
+          matched: false,
+          reason: 'invalid-artifact-ref',
+          ...(contentKind === undefined ? {} : { contentKind }),
+          artifactRef: input.artifactRef,
+          actionHint:
+            'Use snapshotId from fetch_page for readable extraction; contentFingerprint and contentDigest are identity fields, not artifact store references.',
+        },
+        'invalid-input',
+        {
+          artifactRef: input.artifactRef,
+          ...(contentKind === undefined ? {} : { contentKind }),
+        },
+      )
+    }
     if (contentKind === undefined) {
       return toolError(
         'extract_content requires contentKind with artifactRef (html, json, xml, text, or csv)',
@@ -956,7 +1460,7 @@ async function resolveExtractInput(
       rawContent,
       artifactRef: input.artifactRef,
       contentKind,
-      structuredText: rawContent,
+      structuredText: contentKind === 'html' ? extractVisibleHtmlText(rawContent) : rawContent,
     }
   }
 
@@ -965,7 +1469,7 @@ async function resolveExtractInput(
       html: input.html,
       rawContent: input.html,
       contentKind: 'html',
-      structuredText: input.html,
+      structuredText: extractVisibleHtmlText(input.html),
     }
   }
 
@@ -980,6 +1484,17 @@ function parseWebFetchContentKind(value: unknown): WebFetchContentKind | undefin
     value === 'csv'
     ? value
     : undefined
+}
+
+function isContentFingerprint(value: string): boolean {
+  return value.startsWith('webfetch:')
+}
+
+function extractVisibleHtmlText(html: string): string {
+  return extractContentResult({
+    html,
+    maxHtmlLength: Math.max(1_000_000, html.length),
+  }).text
 }
 
 function resolveExtractMaxBytes(
@@ -1028,9 +1543,11 @@ function buildStructuredExtractionToolResult(
     truncated: final.truncated,
     hasMore: final.hasMore,
     ...(final.nextRange === undefined ? {} : { nextRange: final.nextRange }),
+    ...(final.nextItemStart === undefined ? {} : { nextItemStart: final.nextItemStart }),
     ...(final.recoveryRef === undefined ? {} : { recoveryRef: final.recoveryRef }),
     ...(final.nextRecoveryRef === undefined ? {} : { nextRecoveryRef: final.nextRecoveryRef }),
     ...(final.available === undefined ? {} : { available: final.available }),
+    ...(final.actionHint === undefined ? {} : { actionHint: final.actionHint }),
   }
 
   return {
@@ -1051,6 +1568,62 @@ function buildStructuredExtractionToolResult(
   }
 }
 
+function extractStructuredRangeWithinBudget(
+  input: StructuredRangeExtractionInput,
+  maxBytes: number,
+): StructuredRangeExtractionResult {
+  let textBudget = maxBytes
+  let extracted = extractStructuredRange({ ...input, maxBytes: textBudget })
+  for (let attempt = 0; attempt < 8; attempt++) {
+    if (!extracted.matched) {
+      break
+    }
+    const envelopeBytes = Buffer.byteLength(encodeStructuredExtractionEnvelope(extracted), 'utf8')
+    if (envelopeBytes <= maxBytes) {
+      break
+    }
+    const overflow = envelopeBytes - maxBytes
+    const nextBudget = Math.max(1, Math.min(textBudget - 1, textBudget - overflow))
+    if (nextBudget >= textBudget) {
+      break
+    }
+    textBudget = nextBudget
+    extracted = extractStructuredRange({ ...input, maxBytes: textBudget })
+  }
+  return extracted
+}
+
+function enrichStructuredExtractionFailure(
+  extracted: StructuredRangeExtractionResult,
+  resolved: ResolvedSnapshotInput,
+  snapshotCache: PageSnapshotCache | undefined,
+): StructuredRangeExtractionResult {
+  if (extracted.matched || extracted.reason !== 'keyword-no-match') {
+    return extracted
+  }
+  const snapshot =
+    resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId)
+  const headings =
+    snapshot === undefined
+      ? []
+      : uniqueStrings(
+          snapshot.segmentIndex.segments
+            .filter((segment) => segment.kind === 'heading' && segment.preview !== undefined)
+            .map((segment) => segment.preview as string),
+        ).slice(0, 20)
+  return {
+    ...extracted,
+    ...(headings.length === 0 ? {} : { available: headings }),
+    ...(resolved.snapshotId === undefined
+      ? {}
+      : { recoveryRef: `snapshot:${resolved.snapshotId}#index` }),
+    actionHint:
+      headings.length === 0
+        ? 'Keyword did not match the extracted visible text. Try a shorter or more distinctive keyword, or use lineStart/lineEnd or byteStart/byteEnd.'
+        : 'Keyword did not match the extracted visible text. Try one of the available heading previews with heading, or use lineStart/lineEnd or byteStart/byteEnd with the snapshot recoveryRef.',
+  }
+}
+
 function encodeStructuredExtractionEnvelope(result: StructuredRangeExtractionResult): string {
   return JSON.stringify({
     matched: result.matched,
@@ -1061,9 +1634,11 @@ function encodeStructuredExtractionEnvelope(result: StructuredRangeExtractionRes
     ...(result.range === undefined ? {} : { range: result.range }),
     ...(result.matched ? { truncated: result.truncated, hasMore: result.hasMore } : {}),
     ...(result.nextRange === undefined ? {} : { nextRange: result.nextRange }),
+    ...(result.nextItemStart === undefined ? {} : { nextItemStart: result.nextItemStart }),
     ...(result.recoveryRef === undefined ? {} : { recoveryRef: result.recoveryRef }),
     ...(result.nextRecoveryRef === undefined ? {} : { nextRecoveryRef: result.nextRecoveryRef }),
     ...(result.available === undefined ? {} : { available: result.available }),
+    ...(result.actionHint === undefined ? {} : { actionHint: result.actionHint }),
   })
 }
 

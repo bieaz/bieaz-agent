@@ -15,6 +15,7 @@ import {
   createParseLinksTool,
   extractContent,
   parseLinks,
+  WebFetchError,
   WebFetchClient,
   webFetchPreset,
 } from '../src/index.js'
@@ -171,6 +172,89 @@ describe('webfetch tools', () => {
     expect(result.result.content).toBe('Hello')
   })
 
+  it('keeps the extract_content tool definition within the fixed schema budget', () => {
+    const tool = createExtractContentTool()
+    const bytes = Buffer.byteLength(
+      JSON.stringify({
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.parameters,
+      }),
+      'utf8',
+    )
+
+    expect(bytes).toBeLessThanOrEqual(1_800)
+  })
+
+  it('uses profile maxExtractBytes for extract_content defaults and explicit caps', async () => {
+    const raw = JSON.stringify({ text: 'x'.repeat(20_000) })
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(
+        new Response(raw, {
+          status: 200,
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+        }),
+      ),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache()
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    registry.register(createExtractContentTool(cache))
+    const executor = createToolExecutor(registry)
+    const fetched = await executor.execute({
+      id: 'fetch-extract-budget',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/large-text.json' },
+    })
+    const snapshotId = String(
+      (JSON.parse(fetched.result.content) as Record<string, unknown>).snapshotId,
+    )
+
+    const extract = (profile: 'balanced' | 'high-recall' | undefined, maxBytes?: number) =>
+      executor.execute(
+        {
+          id: `extract-${profile ?? 'default'}-${maxBytes ?? 'default'}`,
+          name: 'extract_content',
+          arguments: {
+            snapshotId,
+            jsonPath: '$.text',
+            ...(maxBytes === undefined ? {} : { maxBytes }),
+          },
+        },
+        profile === undefined
+          ? undefined
+          : { runState: createToolRunState(resolveRunBudget(profile)) },
+      )
+
+    const balanced = await extract('balanced')
+    const highRecall = await extract('high-recall')
+    const defaults = await extract(undefined)
+    const balancedExplicitHigh = await extract('balanced', 10_000)
+    const highRecallExplicitLow = await extract('high-recall', 1_024)
+
+    const balancedBody = JSON.parse(balanced.result.content) as Record<string, any>
+    const highBody = JSON.parse(highRecall.result.content) as Record<string, any>
+    const defaultBody = JSON.parse(defaults.result.content) as Record<string, any>
+    const cappedHighBody = JSON.parse(balancedExplicitHigh.result.content) as Record<string, any>
+    const cappedLowBody = JSON.parse(highRecallExplicitLow.result.content) as Record<string, any>
+
+    expect(Buffer.byteLength(balanced.result.content, 'utf8')).toBeLessThanOrEqual(4_096)
+    expect(balancedBody.text.length).toBeGreaterThan(3_000)
+    expect(Buffer.byteLength(highRecall.result.content, 'utf8')).toBeLessThanOrEqual(8_192)
+    expect(highBody.text.length).toBeGreaterThan(6_000)
+    expect(Buffer.byteLength(defaults.result.content, 'utf8')).toBeLessThanOrEqual(8_192)
+    expect(defaultBody.text.length).toBeGreaterThan(6_000)
+    expect(Buffer.byteLength(balancedExplicitHigh.result.content, 'utf8')).toBeLessThanOrEqual(
+      4_096,
+    )
+    expect(cappedHighBody.text.length).toBeGreaterThan(3_000)
+    expect(Buffer.byteLength(highRecallExplicitLow.result.content, 'utf8')).toBeLessThanOrEqual(
+      1_024,
+    )
+    expect(cappedLowBody.text.length).toBeLessThan(1_024)
+  })
+
   it('returns a bounded default fetch_page payload with snapshot, segments, quality, and recall', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(htmlResponse(RICH_HTML))
     const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
@@ -227,7 +311,8 @@ describe('webfetch tools', () => {
     ]) {
       expect(payload.segmentIndex.byKind[kind]).toBeGreaterThan(0)
     }
-    expect(payload.artifactRef).toMatch(/^webfetch:sha256:/)
+    expect(payload).not.toHaveProperty('artifactRef')
+    expect(payload.contentFingerprint).toMatch(/^webfetch:sha256:/)
     expect(payload.pageQuality).toEqual({ status: 'ok' })
     expect(payload).not.toHaveProperty('diagnostics')
     expect(payload).not.toHaveProperty('recall')
@@ -242,7 +327,7 @@ describe('webfetch tools', () => {
     expect(execution.result.content).not.toContain('<table>')
     expect(execution.result.content).not.toContain('<main>')
     expect(execution.result.content).not.toContain('SHOULD_NOT_APPEAR')
-    expect(execution.result.artifactRefs).toContain(payload.artifactRef)
+    expect(execution.result.artifactRefs).not.toContain(payload.contentFingerprint)
     expect(execution.result.segmentRefs?.length).toBeGreaterThan(0)
     expect(execution.result.diagnostics).toMatchObject({
       snapshotId: payload.snapshotId,
@@ -348,6 +433,94 @@ describe('webfetch tools', () => {
     expect(timeouts).toEqual([7_500])
   })
 
+  it('returns structured fetch_page timeout diagnostics before the executor timeout', async () => {
+    const fetchImpl = vi.fn(() => new Promise<Response>(() => undefined))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache()
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    const executor = createToolExecutor(registry, 500)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    const execution = await executor.execute(
+      {
+        id: 'fetch-structured-timeout',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/hangs', timeoutMs: 20 },
+      },
+      { runState },
+    )
+
+    expect(execution.result).toMatchObject({
+      isError: true,
+      errorCode: 'timeout',
+      terminationReason: 'timeout',
+    })
+    expect(JSON.parse(execution.result.content)).toMatchObject({
+      error: 'timeout',
+      failureKind: 'transient',
+      retryable: true,
+      actionHint: expect.any(String),
+    })
+    expect(execution.result.diagnostics).toMatchObject({
+      status: 'timeout',
+      errorCode: 'timeout',
+      failureKind: 'transient',
+      retryable: true,
+      actionHint: expect.any(String),
+    })
+    expect(execution.result.content).not.toContain('tool timed out')
+    expect(execution.result.content).not.toContain('response-too-large')
+  }, 1000)
+
+  it('releases a transient fetch claim so the same URL can be retried within budget', async () => {
+    const html = '<html><body><main><p>retry ok</p></main></body></html>'
+    const fetchPage = vi
+      .fn()
+      .mockRejectedValueOnce(new WebFetchError('timeout', 'request timed out'))
+      .mockResolvedValueOnce({
+        finalUrl: 'https://example.com/retry',
+        status: 200,
+        contentType: 'text/html',
+        body: html,
+        html,
+        text: 'retry ok',
+        links: [],
+        redirects: [],
+      })
+    const client = { fetchPage } as unknown as WebFetchClient
+    const cache = new PageSnapshotCache()
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    const executor = createToolExecutor(registry)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    const first = await executor.execute(
+      {
+        id: 'fetch-transient-failure',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/retry' },
+      },
+      { runState },
+    )
+    const second = await executor.execute(
+      {
+        id: 'fetch-transient-retry',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/retry' },
+      },
+      { runState },
+    )
+
+    expect(first.result).toMatchObject({ isError: true, errorCode: 'timeout' })
+    expect(second.result.isError).toBeUndefined()
+    expect(JSON.parse(second.result.content)).toMatchObject({
+      snapshotId: expect.any(String),
+      text: 'retry ok',
+    })
+    expect(fetchPage).toHaveBeenCalledTimes(2)
+  })
+
   it('shares one snapshot across preset fetch, link parsing, and content extraction', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(htmlResponse(RICH_HTML))
     const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
@@ -403,7 +576,8 @@ describe('webfetch tools', () => {
     const firstPayload = JSON.parse(first.result.content) as Record<string, any>
 
     expect(store.values.size).toBe(0)
-    expect(firstPayload.artifactRef).toMatch(/^webfetch:sha256:/)
+    expect(firstPayload).not.toHaveProperty('artifactRef')
+    expect(firstPayload.contentFingerprint).toMatch(/^webfetch:sha256:/)
     expect(firstPayload).not.toHaveProperty('rawHtml')
     expect(firstPayload).not.toHaveProperty('rawHtmlArtifactRef')
 
@@ -636,4 +810,59 @@ describe('fetch_page run-scoped dedupe and budgets', () => {
     })
     expect(fetchImpl).toHaveBeenCalledTimes(2)
   })
+})
+
+it('exposes compact safe response metadata while keeping detailed diagnostics separate', async () => {
+  const html =
+    '<html><head><link rel="canonical" href="https://example.com/final"></head><body><main><p>metadata ok</p></main></body></html>'
+  const response = new Response(html, {
+    status: 200,
+    headers: {
+      'content-type': 'text/html; charset=utf-8',
+      'content-language': 'zh-CN',
+      etag: '"v1"',
+      'last-modified': 'Sat, 01 Jan 2022 00:00:00 GMT',
+      vary: 'Accept-Language',
+      'set-cookie': 'secret=1',
+    },
+  })
+  const fetchImpl = vi
+    .fn()
+    .mockResolvedValueOnce(
+      new Response('', {
+        status: 301,
+        headers: { location: 'https://example.com/final' },
+      }),
+    )
+    .mockResolvedValueOnce(response)
+  const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+  const cache = new PageSnapshotCache()
+  const executor = createFetchToolExecutor(client, { snapshotCache: cache })
+
+  const execution = await executor.execute({
+    id: 'fetch-response-meta',
+    name: 'fetch_page',
+    arguments: { url: 'https://example.com/start' },
+  })
+  const payload = JSON.parse(execution.result.content) as Record<string, any>
+
+  expect(payload.responseMeta).toMatchObject({
+    contentType: 'text/html; charset=utf-8',
+    contentLanguage: 'zh-CN',
+    etag: '"v1"',
+    lastModified: 'Sat, 01 Jan 2022 00:00:00 GMT',
+    vary: ['Accept-Language'],
+    canonical: 'https://example.com/final',
+    redirects: [{ status: 301, location: 'https://example.com/final' }],
+  })
+  expect(execution.result.diagnostics).toMatchObject({
+    responseMetadata: expect.objectContaining({
+      etag: '"v1"',
+      canonical: 'https://example.com/final',
+    }),
+    redirectHops: [{ status: 301, location: 'https://example.com/final' }],
+  })
+  expect(execution.result.content).not.toContain('set-cookie')
+  expect(execution.result.content).not.toContain('secret')
+  expect(payload).not.toHaveProperty('diagnostics')
 })

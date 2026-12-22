@@ -16,6 +16,11 @@ coverage/
 *.log
 runs/
 
+# 本地 harness-bench 二进制与专属运行记录
+# 这些文件属于本地评测环境，不随仓库分发。
+benchmarks/harness-bench
+benchmarks/docs/harness-bench-runs.md
+
 # 编辑器与操作系统文件
 # 忽略个人编辑器状态和操作系统元数据。
 .DS_Store

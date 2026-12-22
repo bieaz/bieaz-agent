@@ -1075,7 +1075,7 @@ describe('bounded retrieval and partial finalization', () => {
     expect(providerCalls).toBe(3)
     expect(finalRequestToolCounts).toEqual([0])
     expect(finalRequests).toHaveLength(1)
-    expect(finalRequests[0]?.messages.at(-1)).toMatchObject({
+    expect(finalRequests[0]?.messages[0]).toMatchObject({
       role: 'system',
       content: expect.stringContaining('Do not call any tools'),
     })
@@ -1161,6 +1161,269 @@ describe('bounded retrieval and partial finalization', () => {
       }),
     )
     expect((result.evidence?.omitted.bytes ?? 0) > 0).toBe(true)
+  })
+
+  it('compresses finalization evidence and retries once with a shorter summary after an oversized request', async () => {
+    const payloadMarker = 'FULL-TOOL-PAYLOAD-MARKER'
+    const finalRequests: LlmRequest[] = []
+    let providerCalls = 0
+    const searchTool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Search fixture with recoverable evidence.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute(input, context) {
+        const query = typeof input.query === 'string' ? input.query : ''
+        if (context?.runState !== undefined) {
+          const claim = context.runState.claimSearch(query)
+          if (claim.status === 'duplicate') return createDuplicateToolResult(claim)
+          if (claim.status === 'budget-exhausted') return createBudgetExhaustedToolResult(claim)
+        }
+        const sources = Array.from({ length: 8 }, (_, index) => ({
+          title: `Source ${index} ${'long title '.repeat(8)}`,
+          url: `https://evidence.example/${query}/${index}/${'u'.repeat(40)}`,
+        }))
+        const content = JSON.stringify({
+          results: sources,
+          recoveryRef: `snapshot:snap-${query}#segment=body-1`,
+          padding: `${payloadMarker}${'x'.repeat(4_000)}`,
+        })
+        const bytes = Buffer.byteLength(content, 'utf8')
+        return {
+          content,
+          rawResultBytes: bytes,
+          providerContextBytes: bytes,
+          estimatedTokens: Math.ceil(bytes / 4),
+          truncated: false,
+          terminationReason: 'completed',
+          artifactRefs: ['.artifacts/sha256/evidence-artifact'],
+          segmentRefs: [`snapshot:snap-${query}#segment=body-1`],
+          contentSummary: `Summary for ${query} ${'detail '.repeat(100)}`,
+          sources: sources.slice(0, 2).map((source, index) => ({
+            sourceId: `source:${query}:${index}`,
+            title: source.title,
+            url: source.url,
+          })),
+        }
+      },
+    }
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length > 0) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: `search-${providerCalls}`,
+                name: 'websearch',
+                arguments: { query: `query-${providerCalls}` },
+              },
+            ],
+          }
+        }
+        finalRequests.push(request)
+        if (finalRequests.length === 1) {
+          throw new ProviderRequestError('request too large for context window', {
+            code: 'invalid-request',
+            httpStatus: 400,
+            retryable: false,
+          })
+        }
+        return { type: 'final', content: 'short final synthesis' }
+      },
+    }
+
+    const result = await createRetrievalLoop([searchTool], provider).run(
+      createSession('compressed-finalization'),
+      'research question',
+      {
+        runId: 'compressed-finalization-run',
+        maxSteps: 10,
+        budgetOverride: { maxSearches: 1, maxContextBytes: 20_000, maxContextTokens: 50_000 },
+      },
+    )
+
+    expect(providerCalls).toBe(4)
+    expect(finalRequests).toHaveLength(2)
+    expect(finalRequests.every((request) => request.tools.length === 0)).toBe(true)
+    const firstSummary = JSON.stringify(finalRequests[0]?.messages ?? [])
+    const secondSummary = JSON.stringify(finalRequests[1]?.messages ?? [])
+    expect(firstSummary).toContain('Question: research question')
+    expect(firstSummary).toContain('Recent progress:')
+    expect(firstSummary).toContain('Sources:')
+    expect(firstSummary).toContain('https://evidence.example/')
+    expect(firstSummary).toContain('Recovery:')
+    expect(firstSummary).toContain('.artifacts/sha256/evidence-artifact')
+    expect(firstSummary).toContain('Uncertainty:')
+    expect(firstSummary).not.toContain(payloadMarker)
+    expect(secondSummary).toContain('Question: research question')
+    expect(Buffer.byteLength(secondSummary, 'utf8')).toBeLessThan(
+      Buffer.byteLength(firstSummary, 'utf8') * 0.75,
+    )
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('short final synthesis')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('budget-exhausted')
+  })
+
+  it('falls back to compressed finalization when a normal request is rejected as oversized', async () => {
+    const finalRequests: LlmRequest[] = []
+    let providerCalls = 0
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          finalRequests.push(request)
+          return { type: 'final', content: 'answer after oversized request fallback' }
+        }
+        if (providerCalls === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'search-1', name: 'websearch', arguments: { query: 'alpha' } }],
+          }
+        }
+        throw new ProviderRequestError('context window exceeded', {
+          code: 'invalid-request',
+          httpStatus: 400,
+          retryable: false,
+        })
+      },
+    }
+
+    const result = await createRetrievalLoop(
+      [createSearchFixtureTool(() => undefined)],
+      provider,
+    ).run(createSession('http-400-finalization'), 'research', {
+      runId: 'http-400-finalization-run',
+      maxSteps: 10,
+    })
+
+    expect(providerCalls).toBe(3)
+    expect(finalRequests).toHaveLength(1)
+    expect(finalRequests[0]?.tools).toEqual([])
+    expect(finalRequests[0]?.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'user',
+          content: expect.stringContaining('Question: research'),
+        }),
+      ]),
+    )
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('answer after oversized request fallback')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('budget-exhausted')
+  })
+
+  it('does not repeat final synthesis through normal provider retries', async () => {
+    let finalRequests = 0
+    let providerCalls = 0
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length > 0) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [
+              {
+                id: `search-${providerCalls}`,
+                name: 'websearch',
+                arguments: { query: `query-${providerCalls}` },
+              },
+            ],
+          }
+        }
+        finalRequests++
+        throw new ProviderRequestError('final backend unavailable', {
+          code: 'server-error',
+          retryable: true,
+        })
+      },
+    }
+
+    const result = await createRetrievalLoop(
+      [createSearchFixtureTool(() => undefined)],
+      provider,
+    ).run(createSession('single-final-synthesis-attempt'), 'research', {
+      runId: 'single-final-synthesis-attempt-run',
+      maxSteps: 10,
+      providerRetry: { maxAttempts: 3, baseDelayMs: 0, maxDelayMs: 0, jitter: 'none' },
+      budgetOverride: { maxSearches: 1 },
+    })
+
+    expect(providerCalls).toBe(3)
+    expect(finalRequests).toBe(1)
+    expect(result.status).toBe('failed')
+    expect(result.partial).toBe(true)
+  })
+
+  it('uses compressed finalization after context budget exhaustion with usable evidence', async () => {
+    const finalRequests: LlmRequest[] = []
+    let providerCalls = 0
+    const tool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Search fixture.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute(input, context) {
+        const query = typeof input.query === 'string' ? input.query : ''
+        if (context?.runState !== undefined) {
+          const claim = context.runState.claimSearch(query)
+          if (claim.status === 'duplicate') return createDuplicateToolResult(claim)
+          if (claim.status === 'budget-exhausted') return createBudgetExhaustedToolResult(claim)
+        }
+        return { content: 'evidence '.repeat(10) }
+      },
+    }
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          finalRequests.push(request)
+          return { type: 'final', content: 'context final answer' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `search-${providerCalls}`,
+              name: 'websearch',
+              arguments: { query: `query-${providerCalls}` },
+            },
+          ],
+        }
+      },
+    }
+
+    const result = await createRetrievalLoop([tool], provider).run(
+      createSession('context-budget-finalization'),
+      'research',
+      {
+        runId: 'context-budget-finalization-run',
+        maxSteps: 10,
+        budgetOverride: {
+          maxSearches: 10,
+          maxContextBytes: 120,
+          maxContextTokens: 10_000,
+        },
+      },
+    )
+
+    expect(finalRequests).toHaveLength(1)
+    expect(finalRequests[0]?.tools).toEqual([])
+    expect(finalRequests[0]?.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'user',
+          content: expect.stringContaining('Question: research'),
+        }),
+      ]),
+    )
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('context final answer')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('budget-exhausted')
   })
 
   it('does not spend retrieval rounds on parse or extract operations on existing snapshots', async () => {

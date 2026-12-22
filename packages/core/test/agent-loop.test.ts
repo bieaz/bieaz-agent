@@ -4,6 +4,7 @@ import { createSession, createToolRegistry, createToolRuntime } from '../src/ind
 import type { AgentEventMap } from '../src/index.js'
 import { createEventDispatcher } from '@crawler-agent/runtime/index.js'
 import type {
+  LlmRequest,
   Provider,
   Session,
   ToolArtifactStore,
@@ -536,11 +537,67 @@ describe('agent loop', () => {
       maxSteps: 2,
     })
     expect(result.status).toBe('max-steps-reached')
-    expect(result.steps).toBe(2)
+    expect(result.partial).toBe(true)
+    expect(result.steps).toBe(3)
     expect(result.events?.map((event) => event.type)).toContain('agent.max-steps-reached')
     expect(result.events?.at(-1)?.type).toBe('agent.max-steps-reached')
     expect(result).not.toHaveProperty('answer')
     expect(result).not.toHaveProperty('error')
+  })
+
+  it('performs one compressed tool-free finalization when max steps is reached', async () => {
+    const registry = createToolRegistry()
+    registry.register(echoTool)
+    const events = createEventDispatcher<AgentEventMap>()
+    const finalRequests: LlmRequest[] = []
+    let requests = 0
+    const provider: Provider = {
+      async request(request) {
+        requests++
+        if (request.tools.length === 0) {
+          finalRequests.push(request)
+          return { type: 'final', content: 'partial answer from gathered evidence' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: `call-${requests}`, name: 'echo', arguments: { value: 'evidence' } }],
+        }
+      },
+    }
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry),
+      events,
+    })
+
+    const result = await loop.run(createSession('max-steps-finalization'), 'loop forever', {
+      ...defaultRunOptions,
+      maxSteps: 2,
+    })
+
+    expect(requests).toBe(3)
+    expect(finalRequests).toHaveLength(1)
+    expect(finalRequests[0]?.tools).toEqual([])
+    expect(finalRequests[0]?.messages).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          role: 'user',
+          content: expect.stringContaining('Question: loop forever'),
+        }),
+        expect.objectContaining({
+          role: 'system',
+          content: expect.stringContaining('Do not call any tools'),
+        }),
+      ]),
+    )
+    expect(finalRequests[0]?.messages).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ role: 'tool' })]),
+    )
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('partial answer from gathered evidence')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('max-steps-reached')
+    expect(result.evidence?.uncertainty).toContain('max steps')
   })
 
   it('returns cancelled without requesting the provider when the run is already aborted', async () => {

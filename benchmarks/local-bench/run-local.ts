@@ -7,6 +7,7 @@ import { parseRunnerResult } from '../../apps/runner/src/protocol.js'
 import { sanitizeText, sanitizeValue } from '../../apps/runner/src/redaction.js'
 import {
   evaluateAnswer,
+  isSnapshotDriftRisk,
   summarizeRunResults,
   type BenchCase,
   type BenchGold,
@@ -42,6 +43,7 @@ export interface LocalBenchOptions {
   readonly outputDirectory: string
   readonly profile?: 'balanced' | 'high-recall'
   readonly label?: string
+  readonly runDate?: string
   readonly timeoutMs?: number
   readonly runnerCwd?: string
   readonly datasetDirectory?: string
@@ -106,6 +108,11 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
       throw new Error(`missing gold record for case ${item.id}`)
     }
   }
+
+  const dataset = manifestPath === undefined ? undefined : await readOptionalJson(manifestPath)
+  const snapshotDate = manifestSnapshotDate(dataset)
+  const generatedAt = new Date().toISOString()
+  const runDate = options.runDate ?? generatedAt.slice(0, 10)
 
   const outputDirectory = resolve(options.outputDirectory)
   const casesDirectory = join(outputDirectory, 'cases')
@@ -232,6 +239,7 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
     const usage = extractUsage(runTrace)
     const answer = sanitizeText(parsed.answer, options.apiKey)
     const mechanical = evaluateAnswer(item.id, answer, goldById.get(item.id)!)
+    const driftRisk = isSnapshotDriftRisk(item.as_of, snapshotDate, runDate)
 
     results.push({
       caseId: item.id,
@@ -244,6 +252,9 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
       tokenUsageStatus: usage.status,
       ...(usage.usage === undefined ? {} : { usage: usage.usage }),
       mechanical,
+      ...(snapshotDate === undefined || item.as_of === null
+        ? {}
+        : { snapshotDate, runDate, snapshotDriftRisk: driftRisk }),
       ...(runTrace !== undefined &&
       isRecord(runTrace.budget) &&
       typeof runTrace.budget.profile === 'string'
@@ -266,7 +277,6 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
     'utf8',
   )
 
-  const dataset = manifestPath === undefined ? undefined : await readOptionalJson(manifestPath)
   const gitInfo = await readGitMetadata(runnerCwd)
   const summary: LocalBenchSummary = {
     ...summarizeRunResults(results),
@@ -275,7 +285,7 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
     ...(dataset === undefined ? {} : { dataset }),
     runner: options.runner,
     baseUrl: options.baseUrl,
-    generatedAt: new Date().toISOString(),
+    generatedAt,
     ...(gitInfo.commit === undefined ? {} : { gitCommit: gitInfo.commit }),
     gitDirtyFiles: gitInfo.dirtyFiles,
   }
@@ -436,6 +446,13 @@ function arrayLength(value: unknown): number | undefined {
 
 function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function manifestSnapshotDate(dataset: unknown): string | undefined {
+  if (!isRecord(dataset)) {
+    return undefined
+  }
+  return typeof dataset.snapshot_date === 'string' ? dataset.snapshot_date : undefined
 }
 
 function parseCliArgs(argv: readonly string[]): LocalBenchOptions {

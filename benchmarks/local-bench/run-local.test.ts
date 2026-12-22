@@ -28,7 +28,7 @@ describe('local bench runner', () => {
         category: 'structured-data',
         difficulty: 'medium',
         language: 'zh-CN',
-        as_of: null,
+        as_of: '2000-01-01',
         probe_tags: ['json-api'],
         question: 'What is the answer?',
       },
@@ -47,6 +47,11 @@ describe('local bench runner', () => {
     ]
     await writeFile(casesPath, `${cases.map((item) => JSON.stringify(item)).join('\n')}\n`, 'utf8')
     await writeFile(goldPath, `${gold.map((item) => JSON.stringify(item)).join('\n')}\n`, 'utf8')
+    await writeFile(
+      join(directory, 'manifest.json'),
+      JSON.stringify({ snapshot_date: '2000-01-01', question_count: 1 }),
+      'utf8',
+    )
 
     const runTrace = {
       schemaVersion: 1,
@@ -97,6 +102,7 @@ describe('local bench runner', () => {
       apiKey: 'temporary-secret',
       outputDirectory,
       datasetDirectory: directory,
+      runDate: '2000-01-02',
       invokeRunner: async (invocation) => {
         seenQuestions.push(invocation.args.at(-1) ?? '')
         await mkdir(join(runnerTemp, 'run-store', 'run-1'), { recursive: true })
@@ -131,6 +137,7 @@ describe('local bench runner', () => {
       tokenUsageStatus: 'reported',
       usage: { inputTokens: 30, outputTokens: 12, totalTokens: 42 },
       mechanical: { mechanicalPass: true },
+      snapshotDriftRisk: true,
     })
     expect(run.summary).toMatchObject({
       total: 1,
@@ -139,6 +146,7 @@ describe('local bench runner', () => {
       unknownTokenUsage: 0,
       medianWallTimeMs: 123,
       medianTotalTokens: 42,
+      snapshotDriftRiskCases: 1,
     })
 
     const resultsText = await readFile(join(outputDirectory, 'results.jsonl'), 'utf8')

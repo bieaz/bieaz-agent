@@ -25,6 +25,7 @@ import { processToolResult } from './results.js'
 const DEFAULT_RUN_BUDGET_PROFILE: RunBudgetProfileName = 'balanced'
 const MAX_SEEN_QUERIES = 512
 const MAX_SEEN_URLS = 512
+const MAX_SEEN_EXTRACTS = 512
 const NEAR_QUERY_THRESHOLD = 0.8
 const TRACKING_QUERY_PARAMS = new Set([
   'dclid',
@@ -129,6 +130,7 @@ export function createToolRunState(
     readonly features: ReadonlySet<string>
   }> = []
   const seenUrls = new Map<string, string>()
+  const seenExtracts = new Map<string, string>()
   let searches = 0
   let fetches = 0
   let redirects = 0
@@ -263,6 +265,30 @@ export function createToolRunState(
       }
       return { status: 'allowed' }
     },
+    releaseFetchClaim(url) {
+      return seenUrls.delete(canonicalizeToolUrl(url))
+    },
+    claimExtract(queryKey) {
+      const normalized = queryKey.trim()
+      const existing = seenExtracts.get(normalized)
+      if (existing !== undefined) {
+        return {
+          status: 'duplicate',
+          kind: 'exact',
+          duplicateOf: existing,
+          similarity: 1,
+        }
+      }
+      const digest = budgetDigest('extract', normalized)
+      seenExtracts.set(normalized, digest)
+      if (seenExtracts.size > MAX_SEEN_EXTRACTS) {
+        const oldest = seenExtracts.keys().next()
+        if (!oldest.done) {
+          seenExtracts.delete(oldest.value)
+        }
+      }
+      return { status: 'allowed' }
+    },
     recordRedirects(count) {
       const safeCount = normalizeNonNegativeInteger(count)
       if (safeCount === 0) {
@@ -318,6 +344,7 @@ export function createToolRunState(
     dispose() {
       seenQueries.length = 0
       seenUrls.clear()
+      seenExtracts.clear()
     },
   }
 }
@@ -725,6 +752,18 @@ function validateProperty(
       return validateRange(path, value, schema.minimum, schema.maximum)
     case 'boolean':
       return typeof value === 'boolean' ? undefined : `argument ${path} must be a boolean`
+    case 'array': {
+      if (!Array.isArray(value)) {
+        return `argument ${path} must be an array`
+      }
+      for (let index = 0; index < value.length; index++) {
+        const error = validateProperty(`${path}[${index}]`, value[index], schema.items)
+        if (error) {
+          return error
+        }
+      }
+      return undefined
+    }
     case 'object':
       return validateObjectProperty(path, value, schema)
   }

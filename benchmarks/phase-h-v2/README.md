@@ -25,11 +25,19 @@
 
 这些字段仅供评阅与 trace 分析使用，不应传给被测 Harness。它们不替代 `rubric`：机械断言用于识别“碰巧答对”的假成功，最终答案仍需结合语义评分。
 
-## 待补 fixture
+## 已补齐的真实页面与 fixture（2026-12-22）
 
-以下题目仍包含 `example.com` 或“给定站点 / 给定数据”等占位符：`h2-v2-04`、`h2-v2-24`、`h2-v2-25`、`h2-v2-26`、`h2-v2-27`、`h2-v2-29`、`h2-v2-30`。
+以下 7 题已补齐，不再包含 `example.com` 或泛化占位符：
 
-直接运行前必须把占位符替换为真实可访问的 URL 或本地 fixture，并同步更新题面、gold 的 `sources`、`required_fetch` 与 `trace_assertions`。未替换时这些题不能直接产生有效结论。
+- `h2-v2-04`：`https://www.nhs.uk/conditions/covid-19/` 的 JSON-LD；目标字段为 `@type`、`name`、`author.name`、`genre`；
+- `h2-v2-24`：`https://www.bing.com/robots.txt` 中 `/api/maps/search` 的 `Allow: /api/maps/` 与 `Disallow: /api/` 重叠规则；
+- `h2-v2-25`：`https://www.rfc-editor.org/sitemap.xml` → `sitemap-2.xml` → `https://www.rfc-editor.org/info/rfc6132/` 的 sitemap 链；
+- `h2-v2-26`：`https://www.rfc-editor.org/rfc/rfc9309` 的 301 重定向与最终 canonical 页面；
+- `h2-v2-27`：题面内 HTTP 响应 fixture，覆盖 `Accept-Language`、`Content-Language`、`Vary`、`ETag`、`Last-Modified`；
+- `h2-v2-29`：题面内 CSV/JSON fixture，覆盖 UTF-8 BOM、引号内换行、空字符串、`null` 与缺失字段；
+- `h2-v2-30`：`https://httpbin.org/status/200` 返回 HTTP 200 空正文的空壳/软 404 场景。
+
+外部页面在 2026-12-22 校验；如运行日晚于校验日且外部内容发生变化，应记录为 `snapshot_drift`，不要静默改写旧 `gold`。
 
 ## 建议运行方式
 
@@ -40,7 +48,7 @@
    - `must_not_include` 中只要出现明确对应的错误主张，该题判为失败。
    - 对开放表述使用 `rubric` 和 `acceptable_variants` 做语义评分；不要因为同义改写或语言不同而误判。
    - 对带有 `source_policy`、`required_fetch` 或 `trace_assertions` 的题，额外核对来源层次、必需抓取与工具调用约束。
-4. 对 `as_of` 非 `null` 的题，按快照日期 `2026-12-19` 评分；如果上游版本、File-Date 或注册表内容已更新，应新建 v3 快照，而不是静默改旧快照的答案。
+4. 对 `as_of` 非 `null` 的题，按快照日期 `2026-12-19` 评分；新增外部页面题在 2026-12-22 校验，运行日晚于校验日时需单独记录 `snapshot_drift`。如果上游版本、File-Date 或注册表内容已更新，应新建 v3 快照，而不是静默改旧快照的答案。
 
 ## 速度与缺陷分析
 

@@ -22,6 +22,7 @@ const schemaTool: ToolDefinition = {
       count: { type: 'integer', minimum: 1, maximum: 10 },
       ratio: { type: 'number', minimum: 0, maximum: 1 },
       enabled: { type: 'boolean' },
+      fields: { type: 'array', items: { type: 'string' } },
     },
     required: ['text', 'count'],
     additionalProperties: false,
@@ -34,6 +35,7 @@ function execution(call: {
   count?: unknown
   ratio?: unknown
   enabled?: unknown
+  fields?: unknown
   extra?: unknown
 }) {
   return createToolExecutor(createToolRegistryWith(schemaTool)).execute({
@@ -112,10 +114,29 @@ describe('tool executor runtime validation', () => {
       { text: 'one', count: 1, enabled: 'yes' },
       'argument enabled must be a boolean',
     ],
+    [
+      'array type',
+      { text: 'three', count: 1, fields: 'version' },
+      'argument fields must be an array',
+    ],
+    [
+      'array item type',
+      { text: 'three', count: 1, fields: ['version', 1] },
+      'argument fields[1] must be a string',
+    ],
   ])('rejects %s before execution', async (_label, input, expected) => {
     const result = await execution(input)
     expect(result.result.content).toBe(expected)
     expect(result.result.isError).toBe(true)
+  })
+
+  it('accepts valid array arguments', async () => {
+    const result = await execution({ text: 'three', count: 1, fields: ['version', 'date'] })
+    expect(result.result.isError).toBeUndefined()
+    expect(schemaTool.execute).toHaveBeenCalledWith(
+      { text: 'three', count: 1, fields: ['version', 'date'] },
+      expect.any(Object),
+    )
   })
 
   it('rejects non-object arguments before execution', async () => {
@@ -440,6 +461,36 @@ describe('run budget profiles and tool run state', () => {
     state.dispose()
 
     expect(state.claimSearch('same')).toEqual({ status: 'allowed' })
+  })
+
+  it('releases a failed fetch claim without refunding fetch usage', () => {
+    const state = createToolRunState(resolveRunBudget({ profile: 'balanced', maxFetches: 2 }))
+
+    expect(state.claimFetch('https://example.com/a')).toEqual({ status: 'allowed' })
+    expect(state.releaseFetchClaim('HTTPS://EXAMPLE.com/a?utm_source=news')).toBe(true)
+    expect(state.releaseFetchClaim('https://example.com/a')).toBe(false)
+    expect(state.claimFetch('https://example.com/a')).toEqual({ status: 'allowed' })
+    expect(state.usage.fetches).toBe(2)
+    expect(state.claimFetch('https://example.com/a')).toMatchObject({
+      status: 'duplicate',
+      kind: 'exact',
+    })
+  })
+
+  it('claims exact extract queries once per run and clears them on dispose', () => {
+    const state = createToolRunState(resolveRunBudget('balanced'))
+
+    expect(state.claimExtract('snapshot:s1|find|rate-limit')).toEqual({ status: 'allowed' })
+    expect(state.claimExtract('snapshot:s1|find|rate-limit')).toMatchObject({
+      status: 'duplicate',
+      kind: 'exact',
+      similarity: 1,
+    })
+    expect(state.claimExtract('snapshot:s1|find|retry-after')).toEqual({ status: 'allowed' })
+
+    state.dispose()
+
+    expect(state.claimExtract('snapshot:s1|find|rate-limit')).toEqual({ status: 'allowed' })
   })
 
   it('passes run state into tool execution contexts only when provided', async () => {

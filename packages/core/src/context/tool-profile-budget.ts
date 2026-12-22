@@ -5,6 +5,7 @@ export interface ToolProfileBudget {
   readonly maxSearchResultBytes: number
   readonly maxSearchTimeoutMs: number
   readonly maxFetchTextBytes: number
+  readonly maxExtractBytes: number
   readonly maxFetchPayloadBytes: number
   readonly maxFetchSegments: number
   readonly maxFetchNavigationLinks: number
@@ -19,6 +20,7 @@ export const DEFAULT_TOOL_PROFILE_BUDGET: ToolProfileBudget = Object.freeze({
   maxSearchResultBytes: 6_144,
   maxSearchTimeoutMs: 5_000,
   maxFetchTextBytes: 4_000,
+  maxExtractBytes: 8_192,
   maxFetchPayloadBytes: 12_288,
   maxFetchSegments: 24,
   maxFetchNavigationLinks: 12,
@@ -33,6 +35,7 @@ export const BALANCED_TOOL_PROFILE_BUDGET: ToolProfileBudget = Object.freeze({
   maxSearchResultBytes: 4_096,
   maxSearchTimeoutMs: 3_500,
   maxFetchTextBytes: 3_000,
+  maxExtractBytes: 4_096,
   maxFetchPayloadBytes: 8_192,
   maxFetchSegments: 12,
   maxFetchNavigationLinks: 8,
@@ -47,6 +50,7 @@ export const HIGH_RECALL_TOOL_PROFILE_BUDGET: ToolProfileBudget = Object.freeze(
   maxSearchResultBytes: 8_192,
   maxSearchTimeoutMs: 5_000,
   maxFetchTextBytes: 6_000,
+  maxExtractBytes: 8_192,
   maxFetchPayloadBytes: 16_384,
   maxFetchSegments: 24,
   maxFetchNavigationLinks: 16,

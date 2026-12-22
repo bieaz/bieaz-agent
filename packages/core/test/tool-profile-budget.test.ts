@@ -11,6 +11,7 @@ describe('tool profile budgets', () => {
       maxSearchResultBytes: 4_096,
       maxSearchTimeoutMs: 3_500,
       maxFetchTextBytes: 3_000,
+      maxExtractBytes: 4_096,
       maxFetchPayloadBytes: 8_192,
       maxFetchSegments: 12,
       maxFetchNavigationLinks: 8,
@@ -24,6 +25,7 @@ describe('tool profile budgets', () => {
       maxSearchResultBytes: 8_192,
       maxSearchTimeoutMs: 5_000,
       maxFetchTextBytes: 6_000,
+      maxExtractBytes: 8_192,
       maxFetchPayloadBytes: 16_384,
       maxFetchSegments: 24,
       maxFetchNavigationLinks: 16,
@@ -44,6 +46,7 @@ describe('tool profile budgets', () => {
     expect(budget.maxSearchSnippetBytes).toBe(480)
     expect(budget.maxSearchResultBytes).toBe(6_144)
     expect(budget.maxFetchTextBytes).toBe(4_000)
+    expect(budget.maxExtractBytes).toBe(8_192)
     expect(budget.maxFetchPayloadBytes).toBe(12_288)
     expect(budget.maxFetchSegments).toBe(24)
     expect(budget.maxFetchNavigationLinks).toBe(12)

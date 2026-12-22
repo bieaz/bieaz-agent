@@ -19,6 +19,8 @@ import type {
   WebFetchDiagnosticStatus,
   WebFetchDiagnostics,
   WebFetchFunction,
+  WebFetchRedirectHop,
+  WebFetchResponseMetadata,
   WebFetchRequestGuard,
 } from './types.js'
 
@@ -83,6 +85,7 @@ export class WebFetchClient {
         ? this.maxRedirects
         : Math.max(0, Math.min(this.maxRedirects, Math.floor(input.maxRedirects)))
     const visited: string[] = []
+    const redirectHops: WebFetchRedirectHop[] = []
     const durations = emptyTimingDurations()
     let latestStatusCode: number | undefined
     let latestContentType: string | undefined
@@ -107,7 +110,9 @@ export class WebFetchClient {
         } catch (cause) {
           throw new WebFetchError('invalid-url', `invalid URL: ${current}`, { cause })
         }
-        await input.requestGuard?.(url)
+        if (input.requestGuard !== undefined) {
+          await abortable(Promise.resolve(input.requestGuard(url)), controller.signal)
+        }
         throwIfTimedOut(controller.signal, timeoutMs)
         let address: ResolvedAddress
         const dnsStartedAt = performance.now()
@@ -135,37 +140,47 @@ export class WebFetchClient {
           const requestStartedAt = performance.now()
           let response: UndiciResponse
           try {
-            response = await this.fetchImpl(url, {
-              method: 'GET',
-              redirect: 'manual',
-              headers: {
-                'user-agent': this.userAgent,
-                accept: this.allowedContentTypes.join(', '),
-              },
-              signal: controller.signal,
-              dispatcher,
+            const responsePromise = Promise.resolve(
+              this.fetchImpl(url, {
+                method: 'GET',
+                redirect: 'manual',
+                headers: {
+                  'user-agent': this.userAgent,
+                  accept: this.allowedContentTypes.join(', '),
+                },
+                signal: controller.signal,
+                dispatcher,
+              }),
+            ).then((lateResponse) => {
+              if (controller.signal.aborted) {
+                cancelBody(lateResponse)
+              }
+              return lateResponse
             })
+            response = await abortable(responsePromise, controller.signal)
           } finally {
             durations.ttfb += Math.max(0, performance.now() - requestStartedAt)
           }
           latestStatusCode = response.status
           if (controller.signal.aborted) {
-            await cancelBody(response)
+            cancelBody(response)
             throw createTimeoutError(timeoutMs, controller.signal.reason)
           }
 
           if (isRedirect(response.status)) {
             const location = response.headers.get('location')
             if (!location) {
-              await cancelBody(response)
+              cancelBody(response)
               throw new WebFetchError(
                 'redirect-missing-location',
                 'redirect response missing location header',
               )
             }
-            await cancelBody(response)
+            cancelBody(response)
             try {
-              current = new URL(location, url).toString()
+              const nextUrl = new URL(location, url).toString()
+              redirectHops.push({ status: response.status, location: nextUrl })
+              current = nextUrl
             } catch (cause) {
               throw new WebFetchError('invalid-url', `invalid redirect location: ${location}`, {
                 cause,
@@ -178,7 +193,7 @@ export class WebFetchClient {
           latestContentType = contentType
           const isSuccessful = response.status >= 200 && response.status < 300
           if (isSuccessful && contentType && !this.isAllowedContentType(contentType)) {
-            await cancelBody(response)
+            cancelBody(response)
             throw new WebFetchError(
               'unsupported-content-type',
               `unsupported content type: ${contentType}`,
@@ -188,7 +203,7 @@ export class WebFetchClient {
           let declaredLengthExceeded = false
           if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
             if (!allowPartial) {
-              await cancelBody(response)
+              cancelBody(response)
               throw new WebFetchError(
                 'response-too-large',
                 `response exceeds size limit: ${declaredLength} bytes`,
@@ -264,6 +279,7 @@ export class WebFetchClient {
           const failure =
             status === 'succeeded' ? undefined : classifyWebFetchFailure(status, response.status)
           const contentDigest = createContentDigest(bodyBytes)
+          const responseMetadata = createResponseMetadata(response, body, url, contentType)
           const page: FetchedPage = {
             finalUrl: url.toString(),
             status: response.status,
@@ -286,6 +302,8 @@ export class WebFetchClient {
             ...(structuredSummary === undefined ? {} : { structuredSummary }),
             ...metadata,
             redirects: visited.slice(0, -1),
+            ...(redirectHops.length === 0 ? {} : { redirectHops }),
+            ...(responseMetadata === undefined ? {} : { responseMetadata }),
             diagnostics: createWebFetchDiagnostics({
               status,
               ...(status === 'succeeded' ? {} : { errorCode: status }),
@@ -313,6 +331,7 @@ export class WebFetchClient {
               durations,
             }),
           }
+          throwIfTimedOut(controller.signal, timeoutMs)
           return page
         } catch (error) {
           if (controller.signal.aborted) {
@@ -323,7 +342,7 @@ export class WebFetchClient {
           }
           throw new WebFetchError('network-error', errorMessage(error), { cause: error })
         } finally {
-          await dispatcher.close()
+          await closeDispatcher(dispatcher, controller.signal)
         }
       }
     } catch (error) {
@@ -401,11 +420,26 @@ function createPinnedDispatcher(address: ResolvedAddress): Agent {
   })
 }
 
-async function cancelBody(response: UndiciResponse): Promise<void> {
+function cancelBody(response: UndiciResponse): void {
   try {
-    await response.body?.cancel()
+    void response.body?.cancel().catch(() => undefined)
   } catch {
     // The body may already be locked or closed.
+  }
+}
+
+async function closeDispatcher(dispatcher: Agent, signal: AbortSignal): Promise<void> {
+  const closing = Promise.resolve()
+    .then(() => dispatcher.close())
+    .catch(() => undefined)
+  if (signal.aborted) {
+    void closing
+    return
+  }
+  try {
+    await abortable(closing, signal)
+  } catch {
+    // The deadline wins; the close operation continues in the background.
   }
 }
 
@@ -443,7 +477,7 @@ async function readBodyWithLimit(
     }
 
     for (;;) {
-      const { done, value } = await reader.read()
+      const { done, value } = await abortable(reader.read(), signal)
       if (done) break
       totalBytes += value.byteLength
       const remaining = maxBytes - keptBytes
@@ -646,4 +680,70 @@ function extractMetadata(html: string): ExtractedMetadata {
   if (ogTitle) metadata.ogTitle = ogTitle
   if (ogImage) metadata.ogImage = ogImage
   return metadata
+}
+
+function createResponseMetadata(
+  response: UndiciResponse,
+  body: string,
+  url: URL,
+  contentType: string | undefined,
+): WebFetchResponseMetadata | undefined {
+  const contentLanguage = safeResponseHeader(response.headers.get('content-language'))
+  const etag = safeResponseHeader(response.headers.get('etag'))
+  const lastModified = safeResponseHeader(response.headers.get('last-modified'))
+  const vary = parseVary(response.headers.get('vary'))
+  const canonical =
+    contentType !== undefined && contentType.toLowerCase().includes('html')
+      ? extractCanonical(body, url)
+      : undefined
+  const metadata: WebFetchResponseMetadata = {
+    ...(contentType === undefined ? {} : { contentType }),
+    ...(contentLanguage === undefined ? {} : { contentLanguage }),
+    ...(etag === undefined ? {} : { etag }),
+    ...(lastModified === undefined ? {} : { lastModified }),
+    ...(vary === undefined ? {} : { vary }),
+    ...(canonical === undefined ? {} : { canonical }),
+  }
+  return Object.keys(metadata).length === 0 ? undefined : metadata
+}
+
+function safeResponseHeader(value: string | null): string | undefined {
+  const trimmed = value?.trim()
+  if (trimmed === undefined || trimmed.length === 0) {
+    return undefined
+  }
+  return trimmed.slice(0, 1_024)
+}
+
+function parseVary(value: string | null): readonly string[] | undefined {
+  const vary = safeResponseHeader(value)
+  if (vary === undefined) {
+    return undefined
+  }
+  const values = vary
+    .split(',')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+    .slice(0, 20)
+  return values.length === 0 ? undefined : values
+}
+
+function extractCanonical(html: string, baseUrl: URL): string | undefined {
+  const root = parse(html)
+  for (const link of root.querySelectorAll('link')) {
+    const rel = link.getAttribute('rel')
+    if (rel === undefined || !rel.toLowerCase().split(/\s+/u).includes('canonical')) {
+      continue
+    }
+    const href = link.getAttribute('href')?.trim()
+    if (href === undefined || href.length === 0) {
+      return undefined
+    }
+    try {
+      return new URL(href, baseUrl).toString()
+    } catch {
+      return href
+    }
+  }
+  return undefined
 }

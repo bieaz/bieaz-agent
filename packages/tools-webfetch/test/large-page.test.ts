@@ -97,9 +97,15 @@ describe('large web pages and partial snapshots', () => {
     expect(Buffer.byteLength(JSON.stringify(payload.navigation), 'utf8')).toBeLessThanOrEqual(2_000)
     expect(execution.result.content).not.toContain('<h2>')
     expect(execution.result.content).not.toContain('<script')
-    expect(payload.artifactRef).toMatch(/^webfetch:sha256:/)
+    expect(payload).not.toHaveProperty('artifactRef')
+    expect(payload.contentFingerprint).toMatch(/^webfetch:sha256:/)
     expect(payload.contentDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
-    expect(execution.result.artifactRefs).toContain(payload.artifactRef)
+    expect(execution.result.artifactRefs).not.toContain(payload.contentFingerprint)
+    expect(execution.result.diagnostics).toMatchObject({
+      snapshotId: payload.snapshotId,
+      contentDigest: payload.contentDigest,
+      contentFingerprint: payload.contentFingerprint,
+    })
 
     const byHeading = await executor.execute({
       id: 'extract-heading',
@@ -134,6 +140,195 @@ describe('large web pages and partial snapshots', () => {
       matched: false,
       reason: 'selector-no-match',
     })
+
+    const byKeyword = await executor.execute({
+      id: 'extract-keyword',
+      name: 'extract_content',
+      arguments: {
+        snapshotId: payload.snapshotId,
+        keyword: 'TARGET-SECTION-MARKER',
+        contextLines: 20,
+      },
+    })
+    expect(byKeyword.result.isError).toBeUndefined()
+    expect(JSON.parse(byKeyword.result.content)).toMatchObject({
+      matched: true,
+      contentKind: 'html',
+      truncated: expect.any(Boolean),
+      range: { unit: expect.stringMatching(/^(lines|bytes)$/) },
+    })
+    expect(byKeyword.result.content).toContain('TARGET-SECTION-MARKER')
+
+    const byLine = await executor.execute({
+      id: 'extract-lines',
+      name: 'extract_content',
+      arguments: { snapshotId: payload.snapshotId, lineStart: 1, lineEnd: 1 },
+    })
+    expect(byLine.result.isError).toBeUndefined()
+    expect(JSON.parse(byLine.result.content)).toMatchObject({
+      matched: true,
+      contentKind: 'html',
+      range: { unit: 'lines', start: 1, end: 1, total: 1 },
+    })
+
+    const byBytes = await executor.execute({
+      id: 'extract-bytes',
+      name: 'extract_content',
+      arguments: { snapshotId: payload.snapshotId, byteStart: 0, byteEnd: 10 },
+    })
+    expect(byBytes.result.isError).toBeUndefined()
+    expect(JSON.parse(byBytes.result.content)).toMatchObject({
+      matched: true,
+      contentKind: 'html',
+      range: { unit: 'bytes', start: 0, end: 10, adjusted: false },
+    })
+
+    const fingerprintAsArtifact = await executor.execute({
+      id: 'extract-fingerprint-as-artifact',
+      name: 'extract_content',
+      arguments: {
+        artifactRef: payload.contentFingerprint,
+        contentKind: 'html',
+        keyword: 'TARGET-SECTION-MARKER',
+      },
+    })
+    expect(fingerprintAsArtifact.result).toMatchObject({
+      isError: true,
+      errorCode: 'invalid-input',
+    })
+    expect(JSON.parse(fingerprintAsArtifact.result.content)).toMatchObject({
+      matched: false,
+      reason: 'invalid-artifact-ref',
+      contentKind: 'html',
+      actionHint: expect.stringContaining('snapshotId'),
+    })
+    expect(fingerprintAsArtifact.result.content).not.toContain('requires an artifact store')
+
+    const keywordMiss = await executor.execute({
+      id: 'extract-keyword-miss',
+      name: 'extract_content',
+      arguments: {
+        snapshotId: payload.snapshotId,
+        keyword: 'definitely-not-present-in-page',
+        contextLines: 5,
+      },
+    })
+    const keywordMissBody = JSON.parse(keywordMiss.result.content) as Record<string, any>
+    expect(keywordMiss.result.isError).toBe(true)
+    expect(keywordMissBody).toMatchObject({
+      matched: false,
+      reason: 'keyword-no-match',
+      available: expect.arrayContaining(['15.5.22 Too Many Requests']),
+      actionHint: expect.stringContaining('heading'),
+    })
+    expect(keywordMiss.result.diagnostics).toMatchObject({
+      reason: 'keyword-no-match',
+      available: expect.arrayContaining(['15.5.22 Too Many Requests']),
+      actionHint: expect.stringContaining('heading'),
+    })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('finds compact normalized snapshot matches without refetching and deduplicates queries', async () => {
+    const sections = Array.from(
+      { length: 8 },
+      (_, index) =>
+        `<section><h2>Retry-After ${index}</h2><p>rate-limit hint ${index} ${'context '.repeat(12)}</p></section>`,
+    ).join('')
+    const html = `<html><body><main><h1>Limits</h1>${sections}</main></body></html>`
+    const fetchImpl = vi.fn().mockResolvedValue(response(html))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache({ maxEntries: 2, maxBytes: 200_000 })
+    const executor = createExecutor(createFetchPageTool(client, { snapshotCache: cache }), cache)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    const fetched = await executor.execute(
+      {
+        id: 'fetch-find-source',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/limits' },
+      },
+      { runState },
+    )
+    const payload = JSON.parse(fetched.result.content) as Record<string, any>
+
+    const found = await executor.execute(
+      {
+        id: 'extract-find',
+        name: 'extract_content',
+        arguments: {
+          snapshotId: payload.snapshotId,
+          find: 'rate-limit',
+          maxBytes: 2_000,
+        },
+      },
+      { runState },
+    )
+    const body = JSON.parse(found.result.content) as Record<string, any>
+
+    expect(found.result.isError).toBeUndefined()
+    expect(Buffer.byteLength(found.result.content, 'utf8')).toBeLessThanOrEqual(2_000)
+    expect(body).toMatchObject({
+      matched: true,
+      query: 'rate-limit',
+      matches: expect.any(Array),
+    })
+    expect(body.matches).toHaveLength(5)
+    expect(
+      body.matches.every(
+        (match: Record<string, any>) =>
+          typeof match.preview === 'string' &&
+          Buffer.byteLength(match.preview, 'utf8') <= 160 &&
+          match.range?.unit === 'bytes' &&
+          typeof match.recoveryRef === 'string' &&
+          match.recoveryRef.includes(`snapshot:${payload.snapshotId}#bytes=`),
+      ),
+    ).toBe(true)
+    expect(found.result.content).not.toContain('<h2>')
+
+    const headingMatch = await executor.execute(
+      {
+        id: 'extract-find-heading',
+        name: 'extract_content',
+        arguments: {
+          snapshotId: payload.snapshotId,
+          find: 'retry after 3',
+          maxMatches: 2,
+          maxBytes: 1_000,
+        },
+      },
+      { runState },
+    )
+    const headingBody = JSON.parse(headingMatch.result.content) as Record<string, any>
+    expect(headingMatch.result.isError).toBeUndefined()
+    expect(headingBody.matches).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ heading: expect.stringContaining('Retry-After 3') }),
+      ]),
+    )
+
+    const duplicate = await executor.execute(
+      {
+        id: 'extract-find-duplicate',
+        name: 'extract_content',
+        arguments: {
+          snapshotId: payload.snapshotId,
+          find: 'rate-limit',
+          maxBytes: 2_000,
+        },
+      },
+      { runState },
+    )
+    expect(duplicate.result).toMatchObject({
+      duplicate: 'exact',
+      duplicateOf: expect.any(String),
+      duplicateSimilarity: 1,
+    })
+    expect(JSON.parse(duplicate.result.content)).toMatchObject({
+      skipped: true,
+      reason: 'duplicate',
+    })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
   it('fetches structured JSON through fetch_page without HTML segment indexing', async () => {
@@ -169,7 +364,8 @@ describe('large web pages and partial snapshots', () => {
     expect(payload.segmentIndex.totalSegments).toBe(0)
     expect(payload.navigation.totalLinks).toBe(0)
     expect(payload.partial).toBe(false)
-    expect(payload.artifactRef).toMatch(/^webfetch:sha256:/)
+    expect(payload).not.toHaveProperty('artifactRef')
+    expect(payload.contentFingerprint).toMatch(/^webfetch:sha256:/)
     expect(payload.contentDigest).toMatch(/^sha256:[0-9a-f]{64}$/)
   })
 
@@ -251,6 +447,83 @@ describe('large web pages and partial snapshots', () => {
     const nextPageBody = JSON.parse(nextPage.result.content) as Record<string, any>
     expect(nextPageBody.matched).toBe(true)
     expect(nextPageBody.text).not.toBe(firstPageBody.text)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('projects large JSON release pages and paginates with nextItemStart', async () => {
+    const raw = JSON.stringify(
+      Array.from({ length: 892 }, (_, index) => ({
+        version: `v${index}.0.0`,
+        date: `2026-01-${String((index % 28) + 1).padStart(2, '0')}`,
+        lts: index % 3 === 0 ? 'Lithium' : false,
+        files: ['linux-x64', 'linux-arm64', 'darwin-arm64', 'win-x64'],
+      })),
+    )
+    const fetchImpl = vi
+      .fn()
+      .mockImplementation(async () => response(raw, 'application/json; charset=utf-8'))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache()
+    const executor = createExecutor(createFetchPageTool(client, { snapshotCache: cache }), cache)
+
+    const fetched = await executor.execute({
+      id: 'fetch-release-index',
+      name: 'fetch_page',
+      arguments: { url: 'https://nodejs.org/dist/index.json' },
+    })
+    const payload = JSON.parse(fetched.result.content) as Record<string, any>
+
+    const firstPage = await executor.execute({
+      id: 'extract-release-page-1',
+      name: 'extract_content',
+      arguments: {
+        snapshotId: payload.snapshotId,
+        jsonPath: '$',
+        itemStart: 0,
+        itemEnd: 100,
+        fields: ['version', 'date', 'lts'],
+        maxBytes: 4_096,
+      },
+    })
+    const firstBody = JSON.parse(firstPage.result.content) as Record<string, any>
+
+    expect(firstPage.result.isError).toBeUndefined()
+    expect(Buffer.byteLength(firstPage.result.content, 'utf8')).toBeLessThanOrEqual(4_096)
+    expect(firstBody).toMatchObject({
+      matched: true,
+      contentKind: 'json',
+      path: '$',
+      nextRange: { unit: 'items', start: expect.any(Number), total: 892 },
+    })
+    expect(firstBody.nextItemStart).toEqual(expect.any(Number))
+    expect(firstBody.nextItemStart).toBe(firstBody.nextRange.start)
+    expect(firstBody.nextItemStart).toBeGreaterThan(0)
+    expect(firstBody.text).not.toContain('"files"')
+    expect(firstBody).not.toHaveProperty('files')
+
+    const firstItems = JSON.parse(firstBody.text) as Array<Record<string, unknown>>
+    expect(firstItems.length).toBeGreaterThan(0)
+    expect(firstItems.every((item) => !Object.hasOwn(item, 'files'))).toBe(true)
+
+    const nextPage = await executor.execute({
+      id: 'extract-release-page-2',
+      name: 'extract_content',
+      arguments: {
+        snapshotId: payload.snapshotId,
+        jsonPath: '$',
+        itemStart: firstBody.nextItemStart,
+        itemEnd: 100,
+        fields: ['version', 'date', 'lts'],
+        maxBytes: 4_096,
+      },
+    })
+    const nextBody = JSON.parse(nextPage.result.content) as Record<string, any>
+    const nextItems = JSON.parse(nextBody.text) as Array<Record<string, unknown>>
+
+    expect(nextPage.result.isError).toBeUndefined()
+    expect(nextItems[0]?.version).not.toBe(firstItems[0]?.version)
+    expect(nextBody.nextItemStart).toEqual(expect.any(Number))
+    expect(nextBody.nextItemStart).toBeGreaterThan(firstBody.nextItemStart)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 
@@ -397,7 +670,8 @@ describe('large web pages and partial snapshots', () => {
       actionHint: expect.any(String),
     })
     expect(payload.partial).toBe(true)
-    expect(payload.artifactRef).toMatch(/^webfetch:sha256:/)
+    expect(payload).not.toHaveProperty('artifactRef')
+    expect(payload.contentFingerprint).toMatch(/^webfetch:sha256:/)
     expect(payload.partialArtifactRef).toMatch(/^\.artifacts\/sha256\//)
     expect(store.values.size).toBeGreaterThanOrEqual(1)
     expect(await store.get(payload.partialArtifactRef)).toContain('<main>')

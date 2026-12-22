@@ -114,8 +114,20 @@ describe('mini harness run persistence', () => {
     }
     const maxStepsHarness = await createMiniHarness({
       provider: createMockProvider({
-        toolCall: { id: 'loop-1', name: 'echo', arguments: { value: 'again' } },
-        finalAnswer: () => 'must not finish',
+        script: [
+          {
+            response: {
+              type: 'tool-calls',
+              toolCalls: [{ id: 'loop-1', name: 'echo', arguments: { value: 'again' } }],
+            },
+          },
+          {
+            response: {
+              type: 'tool-calls',
+              toolCalls: [{ id: 'loop-2', name: 'echo', arguments: { value: 'still looping' } }],
+            },
+          },
+        ],
       }),
       plugins: [runStorePreset({ store }), echoPlugin],
       maxSteps: 1,

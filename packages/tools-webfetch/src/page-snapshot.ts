@@ -20,6 +20,8 @@ import type {
   StructuredContentSummary,
   WebFetchContentKind,
   WebFetchDiagnostics,
+  WebFetchRedirectHop,
+  WebFetchResponseMetadata,
 } from './types.js'
 
 const DEFAULT_MAX_ENTRIES = 4
@@ -48,6 +50,7 @@ export interface PageSnapshot {
   readonly text: string
   readonly links: readonly FetchedLink[]
   readonly artifactRef?: string
+  readonly contentFingerprint?: string
   readonly contentDigest?: string
   readonly contentKind: WebFetchContentKind
   readonly partial?: boolean
@@ -55,6 +58,8 @@ export interface PageSnapshot {
   readonly truncationReason?: string
   readonly structuredSummary?: StructuredContentSummary
   readonly redirects: readonly string[]
+  readonly redirectHops?: readonly WebFetchRedirectHop[]
+  readonly responseMetadata?: WebFetchResponseMetadata
   readonly diagnostics?: WebFetchDiagnostics
   readonly pageQuality: PageQuality
   readonly segmentIndex: SegmentIndex
@@ -320,6 +325,13 @@ function createSnapshot(
 ): PageSnapshot {
   const finalUrl = normalizeSnapshotUrl(page.finalUrl || request.url)
   const maxParseLength = Math.max(1_000_000, rawHtml.length)
+  const artifactRef =
+    page.artifactRef !== undefined && isReadableArtifactRef(page.artifactRef)
+      ? page.artifactRef
+      : undefined
+  const contentFingerprint =
+    page.contentFingerprint ??
+    (page.artifactRef !== undefined && artifactRef === undefined ? page.artifactRef : undefined)
   const text =
     page.text ??
     (contentKind === 'html'
@@ -347,7 +359,8 @@ function createSnapshot(
     ...(page.ogImage === undefined ? {} : { ogImage: page.ogImage }),
     text,
     links,
-    ...(page.artifactRef === undefined ? {} : { artifactRef: page.artifactRef }),
+    ...(artifactRef === undefined ? {} : { artifactRef }),
+    ...(contentFingerprint === undefined ? {} : { contentFingerprint }),
     ...(page.contentDigest === undefined ? {} : { contentDigest: page.contentDigest }),
     contentKind,
     ...(page.partial === true ? { partial: true } : {}),
@@ -355,10 +368,16 @@ function createSnapshot(
     ...(page.truncationReason === undefined ? {} : { truncationReason: page.truncationReason }),
     ...(page.structuredSummary === undefined ? {} : { structuredSummary: page.structuredSummary }),
     redirects: page.redirects,
+    ...(page.redirectHops === undefined ? {} : { redirectHops: page.redirectHops }),
+    ...(page.responseMetadata === undefined ? {} : { responseMetadata: page.responseMetadata }),
     ...(page.diagnostics === undefined ? {} : { diagnostics: page.diagnostics }),
     pageQuality,
     segmentIndex: effectiveSegmentIndex,
   }
+}
+
+function isReadableArtifactRef(value: string): boolean {
+  return value.startsWith('.artifacts/')
 }
 
 function normalizeCapacity(value: number | undefined, fallback: number): number {

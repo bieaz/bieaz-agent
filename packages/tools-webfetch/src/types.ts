@@ -18,6 +18,20 @@ export type WebFetchContentKind = 'html' | 'json' | 'xml' | 'text' | 'csv'
 
 export type WebFetchFailureKind = 'deterministic' | 'transient'
 
+export interface WebFetchRedirectHop {
+  readonly status: number
+  readonly location: string
+}
+
+export interface WebFetchResponseMetadata {
+  readonly contentType?: string
+  readonly contentLanguage?: string
+  readonly etag?: string
+  readonly lastModified?: string
+  readonly vary?: readonly string[]
+  readonly canonical?: string
+}
+
 export interface StructuredContentSummary {
   readonly kind: Exclude<WebFetchContentKind, 'html'>
   readonly rootType?: 'object' | 'array' | 'value'
@@ -86,6 +100,7 @@ export interface FetchedPage {
   readonly text?: string
   readonly links?: readonly FetchedLink[]
   readonly artifactRef?: string
+  readonly contentFingerprint?: string
   readonly contentDigest?: string
   readonly contentKind?: WebFetchContentKind
   readonly partial?: boolean
@@ -97,6 +112,8 @@ export interface FetchedPage {
   readonly ogTitle?: string
   readonly ogImage?: string
   readonly redirects: readonly string[]
+  readonly redirectHops?: readonly WebFetchRedirectHop[]
+  readonly responseMetadata?: WebFetchResponseMetadata
   readonly diagnostics?: WebFetchDiagnostics
 }
 

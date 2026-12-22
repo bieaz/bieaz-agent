@@ -1,6 +1,6 @@
 import type { WebFetchContentKind } from './types.js'
 
-export type StructuredRangeContentKind = Exclude<WebFetchContentKind, 'html'>
+export type StructuredRangeContentKind = WebFetchContentKind
 export type StructuredRangeUnit = 'bytes' | 'lines' | 'rows' | 'items'
 
 export type StructuredRangeFailureReason =
@@ -39,6 +39,7 @@ export interface StructuredRangeExtractionInput {
   readonly includeHeader?: boolean
   readonly itemStart?: number
   readonly itemEnd?: number
+  readonly fields?: readonly string[]
   readonly maxBytes?: number
 }
 
@@ -52,9 +53,16 @@ export interface StructuredRangeExtractionResult {
   readonly truncated: boolean
   readonly hasMore: boolean
   readonly nextRange?: StructuredRange
+  readonly nextItemStart?: number
   readonly recoveryRef?: string
   readonly nextRecoveryRef?: string
   readonly available?: readonly string[]
+  readonly actionHint?: string
+}
+
+export interface TextMatchOccurrence {
+  readonly index: number
+  readonly length: number
 }
 
 const DEFAULT_MAX_BYTES = 4_000
@@ -73,6 +81,12 @@ export function extractStructuredRange(
 
   if (input.contentKind === 'json') {
     return extractJson(input, maxBytes)
+  }
+  if (input.contentKind === 'html') {
+    if (input.jsonPath !== undefined || input.xmlPath !== undefined) {
+      return failure(input, 'invalid-path')
+    }
+    return extractTextLike(input, maxBytes)
   }
   if (input.contentKind === 'csv') {
     return extractCsv(input, maxBytes)
@@ -111,6 +125,10 @@ function extractJson(
   }
 
   const value = resolved.value
+  const fields = normalizeJsonFields(input.fields)
+  if (fields === null) {
+    return failure(input, 'invalid-range', { path: pathText })
+  }
   if (Array.isArray(value)) {
     const start = input.itemStart ?? 0
     const end = input.itemEnd ?? value.length
@@ -127,7 +145,10 @@ function extractJson(
       return failure(input, 'empty-extraction', { path: pathText })
     }
 
-    const requested = value.slice(start, end)
+    const requested = projectJsonArray(value.slice(start, end), fields)
+    if (requested === undefined) {
+      return failure(input, 'invalid-range', { path: pathText })
+    }
     const fullText = JSON.stringify(requested)
     const pathQuery = `json=${encodeURIComponent(pathText)}`
     if (Buffer.byteLength(fullText, 'utf8') <= maxBytes) {
@@ -143,6 +164,7 @@ function extractJson(
           ? {}
           : {
               nextRange,
+              nextItemStart: nextRange.start,
               nextRecoveryRef: makeRecoveryRef(
                 input,
                 `${pathQuery}&items=${nextRange.start}-${nextRange.end}`,
@@ -176,6 +198,7 @@ function extractJson(
           ? {}
           : {
               nextRange,
+              nextItemStart: nextRange.start,
               nextRecoveryRef: makeRecoveryRef(
                 input,
                 `${pathQuery}&items=${nextRange.start}-${nextRange.end}`,
@@ -197,6 +220,7 @@ function extractJson(
         ? {}
         : {
             nextRange,
+            nextItemStart: nextRange.start,
             nextRecoveryRef: makeRecoveryRef(
               input,
               `${pathQuery}&items=${nextRange.start}-${nextRange.end}`,
@@ -209,7 +233,15 @@ function extractJson(
     return failure(input, 'item-range-out-of-bounds', { path: pathText })
   }
 
-  const fullText = scalarText(value)
+  let fullText: string
+  if (fields === undefined) {
+    fullText = scalarText(value)
+  } else {
+    if (!isRecord(value)) {
+      return failure(input, 'invalid-range', { path: pathText })
+    }
+    fullText = JSON.stringify(projectJsonObject(value, fields)) ?? ''
+  }
   const recoveryRef = makeRecoveryRef(input, `json=${encodeURIComponent(pathText)}`)
   if (Buffer.byteLength(fullText, 'utf8') <= maxBytes) {
     return success(input, fullText, {
@@ -413,25 +445,168 @@ function extractKeyword(
     return failure(input, 'invalid-range')
   }
 
-  const loweredRaw = input.rawContent.toLocaleLowerCase()
-  const loweredKeyword = keyword.toLocaleLowerCase()
-  const matchIndex =
-    loweredRaw.length === input.rawContent.length
-      ? loweredRaw.indexOf(loweredKeyword)
-      : input.rawContent.indexOf(keyword)
-  if (matchIndex < 0) {
+  const match = findKeywordMatch(input.rawContent, keyword)
+  if (match === undefined) {
     return failure(input, 'keyword-no-match')
   }
   const matchLine =
-    lines.find((line) => matchIndex >= line.charStart && matchIndex < line.charEnd) ??
-    lines.find((line) => matchIndex <= line.charEnd)
+    lines.find((line) => match.index >= line.charStart && match.index < line.charEnd) ??
+    lines.find((line) => match.index <= line.charEnd)
   if (matchLine === undefined) {
     return failure(input, 'keyword-no-match')
   }
 
   const start = Math.max(1, matchLine.number - contextLines)
   const end = Math.min(lines.length, matchLine.number + contextLines)
+  const selectedText = lines
+    .slice(start - 1, end)
+    .map((line) => line.text)
+    .join('\n')
+  if (Buffer.byteLength(selectedText, 'utf8') > maxBytes) {
+    return extractKeywordByteWindow(input, match.index, match.length, maxBytes)
+  }
   return extractLineWindow(input, lines, start, end, maxBytes)
+}
+
+interface KeywordMatch {
+  readonly index: number
+  readonly length: number
+}
+
+function findKeywordMatch(raw: string, keyword: string): KeywordMatch | undefined {
+  const loweredRaw = raw.toLocaleLowerCase()
+  const loweredKeyword = keyword.toLocaleLowerCase()
+  const direct =
+    loweredRaw.length === raw.length ? loweredRaw.indexOf(loweredKeyword) : raw.indexOf(keyword)
+  if (direct >= 0) {
+    return { index: direct, length: keyword.length }
+  }
+
+  const compact = buildCompactSearchIndex(raw)
+  const compactKeyword = compactSearchText(keyword)
+  if (compactKeyword.length === 0) {
+    return undefined
+  }
+  const position = compact.text.indexOf(compactKeyword)
+  if (position < 0) {
+    return undefined
+  }
+  const start = compact.starts[position]
+  const end = compact.ends[position + compactKeyword.length - 1]
+  if (start === undefined || end === undefined) {
+    return undefined
+  }
+  return { index: start, length: Math.max(1, end - start) }
+}
+
+export function findTextOccurrences(
+  raw: string,
+  query: string,
+  limit = Number.POSITIVE_INFINITY,
+): readonly TextMatchOccurrence[] {
+  const compactQuery = compactSearchText(query)
+  const maxMatches = Number.isFinite(limit)
+    ? Math.max(0, Math.floor(limit))
+    : Number.POSITIVE_INFINITY
+  if (compactQuery.length === 0 || maxMatches === 0) {
+    return []
+  }
+  const compact = buildCompactSearchIndex(raw)
+  const matches: TextMatchOccurrence[] = []
+  let from = 0
+  while (matches.length < maxMatches) {
+    const position = compact.text.indexOf(compactQuery, from)
+    if (position < 0) {
+      break
+    }
+    const start = compact.starts[position]
+    const end = compact.ends[position + compactQuery.length - 1]
+    if (start === undefined || end === undefined) {
+      break
+    }
+    matches.push({ index: start, length: Math.max(1, end - start) })
+    from = position + compactQuery.length
+  }
+  return matches
+}
+
+function compactSearchText(value: string): string {
+  return value
+    .normalize('NFKC')
+    .toLocaleLowerCase()
+    .replace(/[\s\p{P}]/gu, '')
+}
+
+function buildCompactSearchIndex(raw: string): {
+  readonly text: string
+  readonly starts: readonly number[]
+  readonly ends: readonly number[]
+} {
+  const chars: string[] = []
+  const starts: number[] = []
+  const ends: number[] = []
+  let offset = 0
+  for (const character of raw) {
+    const normalized = character
+      .normalize('NFKC')
+      .toLocaleLowerCase()
+      .replace(/[\s\p{P}]/gu, '')
+    for (const output of normalized) {
+      chars.push(output)
+      starts.push(offset)
+      ends.push(offset + character.length)
+    }
+    offset += character.length
+  }
+  return { text: chars.join(''), starts, ends }
+}
+
+function extractKeywordByteWindow(
+  input: StructuredRangeExtractionInput,
+  matchIndex: number,
+  keywordLength: number,
+  maxBytes: number,
+): StructuredRangeExtractionResult {
+  const raw = input.rawContent
+  const totalBytes = Buffer.byteLength(raw, 'utf8')
+  const matchStartByte = Buffer.byteLength(raw.slice(0, matchIndex), 'utf8')
+  const matchEndByte = Math.min(
+    totalBytes,
+    matchStartByte + Buffer.byteLength(raw.slice(matchIndex, matchIndex + keywordLength), 'utf8'),
+  )
+  const boundaries = utf8Boundaries(raw)
+  const desiredStart = Math.max(0, matchStartByte - Math.floor(maxBytes * 0.4))
+  const desiredEnd = Math.min(totalBytes, desiredStart + maxBytes)
+  let start = boundaries.find((boundary) => boundary >= desiredStart) ?? 0
+  if (start > matchStartByte) {
+    start = matchStartByte
+  }
+  let end = [...boundaries].reverse().find((boundary) => boundary <= desiredEnd) ?? totalBytes
+  if (end < matchEndByte) {
+    end =
+      [...boundaries]
+        .reverse()
+        .find((boundary) => boundary <= Math.min(totalBytes, start + maxBytes)) ?? start
+  }
+  if (end <= start) {
+    return failure(input, 'empty-extraction')
+  }
+  const adjusted = start !== desiredStart || end !== desiredEnd
+  const text = sliceUtf8Bytes(raw, start, end)
+  const hasMore = end < totalBytes
+  const nextRange = hasMore ? range('bytes', end, totalBytes, totalBytes) : undefined
+  return success(input, text, {
+    range: range('bytes', start, end, totalBytes, adjusted),
+    truncated: true,
+    hasMore,
+    recoveryRef: makeRecoveryRef(input, `bytes=${start}-${end}`),
+    ...(nextRange === undefined
+      ? {}
+      : {
+          nextRange,
+          nextRecoveryRef: makeRecoveryRef(input, `bytes=${nextRange.start}-${nextRange.end}`),
+        }),
+  })
 }
 
 function extractCsv(
@@ -670,12 +845,16 @@ function hasConflictingSelectors(input: StructuredRangeExtractionInput): boolean
   const json = input.jsonPath !== undefined
   const xml = input.xmlPath !== undefined
   const item = input.itemStart !== undefined || input.itemEnd !== undefined
+  const fields = input.fields !== undefined
 
   if ([line, byte, keyword].filter(Boolean).length > 1) {
     return true
   }
   if (input.contentKind === 'json') {
     return line || byte || keyword || xml
+  }
+  if (fields) {
+    return true
   }
   if (item) {
     return true
@@ -756,6 +935,55 @@ function resolveJsonPath(
     }
   }
   return { found: true, value: current }
+}
+
+function normalizeJsonFields(value: unknown): readonly string[] | null | undefined {
+  if (value === undefined) {
+    return undefined
+  }
+  if (!Array.isArray(value)) {
+    return null
+  }
+  const fields: string[] = []
+  for (const field of value) {
+    if (typeof field !== 'string' || field.length === 0) {
+      return null
+    }
+    if (!fields.includes(field)) {
+      fields.push(field)
+    }
+  }
+  return fields
+}
+
+function projectJsonArray(
+  items: readonly unknown[],
+  fields: readonly string[] | undefined,
+): readonly unknown[] | undefined {
+  if (fields === undefined) {
+    return items
+  }
+  const projected: Record<string, unknown>[] = []
+  for (const item of items) {
+    if (!isRecord(item)) {
+      return undefined
+    }
+    projected.push(projectJsonObject(item, fields))
+  }
+  return projected
+}
+
+function projectJsonObject(
+  value: Readonly<Record<string, unknown>>,
+  fields: readonly string[],
+): Record<string, unknown> {
+  const projected: Record<string, unknown> = {}
+  for (const field of fields) {
+    if (Object.hasOwn(value, field)) {
+      projected[field] = value[field]
+    }
+  }
+  return projected
 }
 
 function scalarText(value: unknown): string {
@@ -1107,6 +1335,7 @@ function success(
     readonly truncated: boolean
     readonly hasMore: boolean
     readonly nextRange?: StructuredRange
+    readonly nextItemStart?: number
     readonly recoveryRef?: string
     readonly nextRecoveryRef?: string
     readonly available?: readonly string[]
@@ -1121,6 +1350,7 @@ function success(
     ...(extras.path === undefined ? {} : { path: extras.path }),
     ...(extras.range === undefined ? {} : { range: extras.range }),
     ...(extras.nextRange === undefined ? {} : { nextRange: extras.nextRange }),
+    ...(extras.nextItemStart === undefined ? {} : { nextItemStart: extras.nextItemStart }),
     ...(extras.recoveryRef === undefined ? {} : { recoveryRef: extras.recoveryRef }),
     ...(extras.nextRecoveryRef === undefined ? {} : { nextRecoveryRef: extras.nextRecoveryRef }),
     ...(extras.available === undefined

@@ -48,6 +48,9 @@ export interface RunCaseResult {
   readonly tokenUsageStatus?: 'reported' | 'not-reported'
   readonly usage?: TokenUsage
   readonly mechanical?: AnswerEvaluation
+  readonly snapshotDate?: string
+  readonly runDate?: string
+  readonly snapshotDriftRisk?: boolean
   readonly errorCategory?: 'output_error'
   readonly error?: string
   readonly budgetProfile?: string
@@ -69,6 +72,7 @@ export interface BenchRunSummary {
   readonly mechanicalPassed: number
   readonly mustNotIncludeViolations: number
   readonly unknownTokenUsage: number
+  readonly snapshotDriftRiskCases: number
   readonly medianWallTimeMs: number | undefined
   readonly medianTotalTokens: number | undefined
   readonly medianInputTokens: number | undefined
@@ -82,15 +86,22 @@ export function evaluateAnswer(
   answer: string,
   gold: Pick<BenchGold, 'must_include_groups' | 'must_not_include'>,
 ): AnswerEvaluation {
-  const normalized = answer.toLowerCase()
+  const normalized = normalizeMechanicalText(answer)
+  const normalizedWithoutParticles = normalized.replace(/的/gu, '')
   const groups = gold.must_include_groups
   const missingGroups = groups.filter(
     (group) =>
       group.length === 0 ||
-      !group.some((candidate) => normalized.includes(candidate.toLowerCase())),
+      !group.some((candidate) => {
+        const normalizedCandidate = normalizeMechanicalText(candidate)
+        return (
+          normalized.includes(normalizedCandidate) ||
+          normalizedWithoutParticles.includes(normalizedCandidate.replace(/的/gu, ''))
+        )
+      }),
   )
   const violations = (gold.must_not_include ?? []).filter((candidate) =>
-    normalized.includes(candidate.toLowerCase()),
+    normalized.includes(normalizeMechanicalText(candidate)),
   )
   return {
     caseId,
@@ -100,6 +111,34 @@ export function evaluateAnswer(
     missingGroups,
     violations,
   }
+}
+
+export function normalizeMechanicalText(value: string): string {
+  let normalized = value.normalize('NFKC').toLowerCase()
+  normalized = normalized.replace(/[\u2010-\u2015\u2212]/gu, '-')
+  normalized = normalized.replace(
+    /(\d{4})\s*(?:年|[./-])\s*(\d{1,2})\s*(?:月|[./-])\s*(\d{1,2})\s*日?/gu,
+    (_match, year: string, month: string, day: string) =>
+      `${year}-${Number.parseInt(month, 10)}-${Number.parseInt(day, 10)}`,
+  )
+  return normalized.replace(/\s+/gu, '')
+}
+
+export function isSnapshotDriftRisk(
+  caseAsOf: string | null,
+  snapshotDate: string | undefined,
+  runDate: string,
+): boolean {
+  if (caseAsOf === null || snapshotDate === undefined) {
+    return false
+  }
+  const caseDate = Date.parse(caseAsOf)
+  const snapshot = Date.parse(snapshotDate)
+  const run = Date.parse(runDate)
+  if (!Number.isFinite(caseDate) || !Number.isFinite(snapshot) || !Number.isFinite(run)) {
+    return false
+  }
+  return run > snapshot
 }
 
 export function median(values: readonly number[]): number | undefined {
@@ -143,6 +182,7 @@ export function summarizeRunResults(results: readonly RunCaseResult[]): BenchRun
       0,
     ),
     unknownTokenUsage: results.filter((result) => result.tokenUsageStatus !== 'reported').length,
+    snapshotDriftRiskCases: results.filter((result) => result.snapshotDriftRisk === true).length,
     medianWallTimeMs: median(results.map((result) => result.wallTimeMs)),
     medianTotalTokens: median(reportedTotals),
     medianInputTokens: median(reportedInputs),

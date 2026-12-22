@@ -371,6 +371,90 @@ describe('WebFetchClient', () => {
     expect(cancelled).toBe(true)
   }, 1000)
 
+  it('enforces a hard deadline for hanging fetch implementations that ignore abort', async () => {
+    let abortObserved = false
+    let closeCalled = false
+    const fetchImpl = vi.fn(
+      (
+        _input: URL,
+        init?: RequestInit & { dispatcher?: { close(): Promise<void> } },
+      ): Promise<Response> => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => {
+            abortObserved = true
+          },
+          { once: true },
+        )
+        const dispatcher = init?.dispatcher
+        if (dispatcher !== undefined) {
+          vi.spyOn(dispatcher, 'close').mockImplementation(() => {
+            closeCalled = true
+            return new Promise<void>(() => undefined)
+          })
+        }
+        return new Promise<Response>(() => undefined)
+      },
+    )
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const started = performance.now()
+
+    const error = await captureError(
+      client.fetchPage({ url: 'https://example.com/hangs', timeoutMs: 20 }),
+    )
+
+    expect(performance.now() - started).toBeLessThan(300)
+    expect(error).toMatchObject({
+      code: 'timeout',
+      diagnostics: {
+        status: 'timeout',
+        errorCode: 'timeout',
+        failureKind: 'transient',
+        retryable: true,
+        actionHint: expect.any(String),
+      },
+    })
+    expect(abortObserved).toBe(true)
+    expect(closeCalled).toBe(true)
+  }, 1000)
+
+  it('enforces a hard deadline while reading a hanging response body', async () => {
+    let cancelCalled = false
+    const hangingResponse = {
+      status: 200,
+      headers: new Headers({ 'content-type': 'text/html; charset=utf-8' }),
+      body: {
+        getReader() {
+          return {
+            read: () => new Promise<never>(() => undefined),
+            cancel: () => {
+              cancelCalled = true
+              return new Promise<void>(() => undefined)
+            },
+          }
+        },
+      },
+    } as unknown as Response
+    const fetchImpl = vi.fn().mockResolvedValue(hangingResponse)
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+
+    const error = await captureError(
+      client.fetchPage({ url: 'https://example.com/slow-body', timeoutMs: 20 }),
+    )
+
+    expect(error).toMatchObject({
+      code: 'timeout',
+      diagnostics: {
+        status: 'timeout',
+        errorCode: 'timeout',
+        failureKind: 'transient',
+        retryable: true,
+        actionHint: expect.any(String),
+      },
+    })
+    expect(cancelCalled).toBe(true)
+  }, 1000)
+
   it('records safe page diagnostics and separates raw, parsed, link, and artifact fields', async () => {
     const body =
       '<!doctype html><html><head><title>Structured</title></head><body><a href="/next">Next</a><p>Readable text</p></body></html>'
@@ -468,6 +552,51 @@ describe('WebFetchClient', () => {
         stages: expect.arrayContaining([expect.objectContaining({ stage: 'dns' })]),
       },
     })
+  })
+
+  it('records safe response metadata and redirect hops without exposing sensitive headers', async () => {
+    const body =
+      '<html><head><link rel="canonical" href="https://example.com/final"></head><body>ok</body></html>'
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response('', {
+          status: 301,
+          headers: { location: 'https://example.com/final' },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(body, {
+          status: 200,
+          headers: {
+            'content-type': 'text/html; charset=utf-8',
+            'content-language': 'zh-CN',
+            etag: '"v1"',
+            'last-modified': 'Sat, 01 Jan 2022 00:00:00 GMT',
+            vary: 'Accept-Language, Accept-Encoding',
+            'set-cookie': 'secret=1',
+          },
+        }),
+      )
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+
+    const page = await client.fetchPage({ url: 'https://example.com/start' })
+
+    expect(page.redirectHops).toEqual([{ status: 301, location: 'https://example.com/final' }])
+    expect(page.responseMetadata).toMatchObject({
+      contentType: 'text/html; charset=utf-8',
+      contentLanguage: 'zh-CN',
+      etag: '"v1"',
+      lastModified: 'Sat, 01 Jan 2022 00:00:00 GMT',
+      vary: ['Accept-Language', 'Accept-Encoding'],
+      canonical: 'https://example.com/final',
+    })
+    const serialized = JSON.stringify({
+      redirectHops: page.redirectHops,
+      responseMetadata: page.responseMetadata,
+    })
+    expect(serialized).not.toContain('secret')
+    expect(serialized).not.toContain('set-cookie')
   })
 
   it('attaches safe timeout diagnostics to fetch errors', async () => {
