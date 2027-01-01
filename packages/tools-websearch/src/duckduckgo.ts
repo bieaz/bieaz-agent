@@ -1,3 +1,4 @@
+import { requestSearchJson } from './request.js'
 import type { WebSearchClient, WebSearchInput, WebSearchOutput } from './types.js'
 
 export interface DuckDuckGoClientOptions {
@@ -19,41 +20,42 @@ interface DuckDuckGoResponse {
   RelatedTopics?: DuckDuckGoTopic[]
 }
 
+const DEFAULT_DUCKDUCKGO_BASE_URL = 'https://api.duckduckgo.com/'
+const DEFAULT_TIMEOUT_MS = 15_000
+const DEFAULT_MAX_RESULTS = 5
+
 export class DuckDuckGoClient implements WebSearchClient {
-  constructor(private readonly options: DuckDuckGoClientOptions = {}) {}
+  readonly #fetchImpl: typeof fetch | undefined
+  readonly #baseUrl: string
+  readonly #timeoutMs: number
+
+  constructor(options: DuckDuckGoClientOptions = {}) {
+    this.#fetchImpl = options.fetchImpl
+    this.#baseUrl = options.baseUrl ?? DEFAULT_DUCKDUCKGO_BASE_URL
+    this.#timeoutMs = normalizeTimeout(options.timeoutMs)
+  }
 
   async search(input: WebSearchInput): Promise<WebSearchOutput> {
-    const query = input.query.trim()
-    if (!query) {
+    const query = input.query
+    if (query.trim().length === 0) {
       throw new Error('query must not be blank')
     }
-    const url = new URL(this.options.baseUrl ?? 'https://api.duckduckgo.com/')
+    const url = new URL(this.#baseUrl)
     url.searchParams.set('q', query)
     url.searchParams.set('format', 'json')
     url.searchParams.set('no_html', '1')
-    const fetchImpl = this.options.fetchImpl ?? fetch
-    const timeoutMs = resolveTimeout(input.timeoutMs, this.options.timeoutMs)
-    const controller = new AbortController()
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      controller.abort()
-    }, timeoutMs)
-    let response: Response
-    try {
-      response = await fetchImpl(url, { signal: controller.signal })
-      if (!response.ok) {
-        throw new Error(`DuckDuckGo request failed: HTTP ${response.status}`)
-      }
-    } catch (error) {
-      if (timedOut) {
-        throw new Error(`DuckDuckGo request timed out after ${timeoutMs}ms`, { cause: error })
-      }
-      throw error
-    } finally {
-      clearTimeout(timer)
-    }
-    const data = (await response.json()) as DuckDuckGoResponse
+    const maxResults = clampMaxResults(input.maxResults ?? DEFAULT_MAX_RESULTS)
+    const timeoutMs = resolveInputTimeout(input.timeoutMs, this.#timeoutMs)
+    const data = await requestSearchJson<DuckDuckGoResponse>({
+      url,
+      init: {
+        method: 'GET',
+        headers: { accept: 'application/json' },
+      },
+      timeoutMs,
+      ...(input.signal === undefined ? {} : { signal: input.signal }),
+      ...(this.#fetchImpl === undefined ? {} : { fetchImpl: this.#fetchImpl }),
+    })
     const results: WebSearchOutput['results'] = []
     const pushTopic = (topic: DuckDuckGoTopic): void => {
       if (topic.FirstURL && topic.Text) {
@@ -80,21 +82,28 @@ export class DuckDuckGoClient implements WebSearchClient {
     return {
       provider: 'duckduckgo',
       query,
-      results: results.slice(0, Math.max(1, Math.min(input.maxResults ?? 5, 10))),
+      results: results.slice(0, maxResults),
     }
   }
 }
 
-function resolveTimeout(
-  inputTimeoutMs: number | undefined,
-  optionTimeoutMs: number | undefined,
-): number {
-  const option =
-    optionTimeoutMs !== undefined && Number.isFinite(optionTimeoutMs) && optionTimeoutMs > 0
-      ? Math.max(1, Math.floor(optionTimeoutMs))
-      : 5_000
-  if (inputTimeoutMs === undefined || !Number.isFinite(inputTimeoutMs) || inputTimeoutMs <= 0) {
-    return option
+function clampMaxResults(value: number): number {
+  if (!Number.isFinite(value)) {
+    return DEFAULT_MAX_RESULTS
   }
-  return Math.min(option, Math.max(1, Math.floor(inputTimeoutMs)))
+  return Math.max(1, Math.min(10, Math.round(value)))
+}
+
+function normalizeTimeout(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value) || value <= 0) {
+    return DEFAULT_TIMEOUT_MS
+  }
+  return Math.max(1, Math.floor(value))
+}
+
+function resolveInputTimeout(inputTimeoutMs: number | undefined, fallback: number): number {
+  if (inputTimeoutMs === undefined || !Number.isFinite(inputTimeoutMs) || inputTimeoutMs <= 0) {
+    return fallback
+  }
+  return Math.max(1, Math.floor(inputTimeoutMs))
 }

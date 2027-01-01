@@ -22,9 +22,11 @@ export interface WebSearchBackend {
 
 export type WebSearchFusionStrategy = 'order' | 'interleave' | 'weighted' | 'rrf'
 export type WebSearchFailurePolicy = 'ignore' | 'degrade' | 'partial' | 'fail'
+export type MultiWebSearchMode = 'fanout' | 'fallback'
 
 export interface MultiWebSearchClientOptions {
   readonly backends: readonly WebSearchBackend[]
+  readonly mode?: MultiWebSearchMode
   readonly strategy?: WebSearchFusionStrategy
   readonly failurePolicy?: WebSearchFailurePolicy
   readonly maxResults?: number
@@ -57,6 +59,7 @@ interface BackendOutcome {
 
 export class MultiWebSearchClient implements WebSearchClient {
   private readonly backends: readonly WebSearchBackend[]
+  private readonly mode: MultiWebSearchMode
   private readonly strategy: WebSearchFusionStrategy
   private readonly failurePolicy: WebSearchFailurePolicy
   private readonly maxResults: number | undefined
@@ -72,6 +75,7 @@ export class MultiWebSearchClient implements WebSearchClient {
       throw new Error('MultiWebSearchClient requires at least one backend')
     }
     this.backends = options.backends
+    this.mode = options.mode ?? 'fanout'
     this.strategy = options.strategy ?? 'interleave'
     this.failurePolicy = options.failurePolicy ?? 'partial'
     this.maxResults = options.maxResults
@@ -88,7 +92,11 @@ export class MultiWebSearchClient implements WebSearchClient {
       throw new Error('query must not be blank')
     }
     const maxResults = clampMaxResults(this.maxResults ?? input.maxResults ?? 5)
-    const outcomes = await this.runBackends({ ...input, query, maxResults }, maxResults)
+    const normalizedInput = { ...input, query, maxResults }
+    if (this.mode === 'fallback') {
+      return this.searchFallback(normalizedInput, maxResults)
+    }
+    const outcomes = await this.runBackends(normalizedInput, maxResults)
 
     const successes = outcomes
       .filter((outcome): outcome is BackendOutcome & { result: BackendResult } =>
@@ -127,6 +135,62 @@ export class MultiWebSearchClient implements WebSearchClient {
       ...(this.failurePolicy === 'degrade' && failures.length > 0 ? { failures } : {}),
     }
     return output
+  }
+
+  private async searchFallback(
+    input: WebSearchInput,
+    maxResults: number,
+  ): Promise<WebSearchOutput> {
+    const outcomes = new Array<BackendOutcome | undefined>(this.backends.length)
+    const slowThresholdMs = normalizeSlowThreshold(this.healthOptions?.slowThresholdMs)
+
+    for (let index = 0; index < this.backends.length; index++) {
+      const backend = this.backends[index]
+      if (backend === undefined) continue
+      const outcome = withHealth(await this.runBackend(backend, input), slowThresholdMs)
+      outcomes[index] = outcome
+      this.healthStates.set(index, { degraded: outcome.diagnostic.health === 'degraded' })
+      if ((outcome.result?.results.length ?? 0) > 0) {
+        break
+      }
+    }
+
+    const complete = this.backends.map((backend, index) => {
+      return outcomes[index] ?? fallbackSkippedOutcome(backend.name)
+    })
+    const winner = complete.find((outcome) => (outcome.result?.results.length ?? 0) > 0)?.result
+    const failures = collectFallbackFailures(complete)
+    const results =
+      winner === undefined
+        ? []
+        : this.rankResults(fuseOrder([winner], maxResults, this.canonicalizeUrl), maxResults)
+    const errorCount = complete.filter((outcome) => outcome.error !== undefined).length
+    const emptyResults =
+      winner !== undefined || errorCount > 0
+        ? []
+        : complete
+            .filter((outcome) => outcome.diagnostic.status === 'empty')
+            .map((outcome) => ({ name: outcome.diagnostic.name, results: [] }))
+    const successesForDiagnostics = winner === undefined ? emptyResults : [winner]
+    const diagnostics = createDiagnostics(
+      complete.map((outcome) => outcome.diagnostic),
+      successesForDiagnostics,
+      results,
+      winner === undefined ? errorCount : failures.length,
+      this.canonicalizeUrl,
+    )
+
+    if (this.failurePolicy === 'fail' && failures.length > 0) {
+      throw new Error(failures.join('; '))
+    }
+
+    return {
+      provider: 'multi',
+      query: input.query,
+      results,
+      diagnostics,
+      ...(failures.length === 0 ? {} : { failures }),
+    }
   }
 
   private async runBackends(input: WebSearchInput, maxResults: number): Promise<BackendOutcome[]> {
@@ -199,12 +263,25 @@ export class MultiWebSearchClient implements WebSearchClient {
   ): Promise<BackendOutcome> {
     const backendAttemptId = randomUUID()
     const startedAt = performance.now()
+    const timeoutMs = resolveBackendTimeout(input.timeoutMs, backend.timeoutMs)
+    const backendController = new AbortController()
+    const externalSignal = input.signal
+    const onExternalAbort = () => backendController.abort(externalSignal?.reason)
+    if (externalSignal?.aborted) {
+      onExternalAbort()
+    } else {
+      externalSignal?.addEventListener('abort', onExternalAbort, { once: true })
+    }
     try {
-      const timeoutMs = resolveBackendTimeout(input.timeoutMs, backend.timeoutMs)
       const output = await withTimeout(
-        backend.client.search(input),
+        backend.client.search({
+          ...input,
+          timeoutMs,
+          signal: backendController.signal,
+        }),
         timeoutMs,
         `${backend.name} timed out`,
+        () => backendController.abort('timeout'),
       )
       const results = output.results.map((item) => ({
         ...item,
@@ -244,6 +321,8 @@ export class MultiWebSearchClient implements WebSearchClient {
         },
         error: message,
       }
+    } finally {
+      externalSignal?.removeEventListener('abort', onExternalAbort)
     }
   }
 
@@ -503,27 +582,36 @@ function resolveBackendTimeout(
   inputTimeoutMs: number | undefined,
   backendTimeoutMs: number | undefined,
 ): number {
-  const backendTimeout = normalizePositiveTimeout(backendTimeoutMs, 5_000)
-  if (inputTimeoutMs === undefined) {
-    return backendTimeout
+  const inputTimeout = normalizeOptionalPositiveTimeout(inputTimeoutMs)
+  const backendTimeout = normalizeOptionalPositiveTimeout(backendTimeoutMs)
+  if (inputTimeout !== undefined && backendTimeout !== undefined) {
+    return Math.min(inputTimeout, backendTimeout)
   }
-  return Math.min(backendTimeout, normalizePositiveTimeout(inputTimeoutMs, backendTimeout))
+  return inputTimeout ?? backendTimeout ?? 15_000
 }
 
-function normalizePositiveTimeout(value: number | undefined, fallback: number): number {
+function normalizeOptionalPositiveTimeout(value: number | undefined): number | undefined {
   if (value === undefined || !Number.isFinite(value) || value <= 0) {
-    return fallback
+    return undefined
   }
   return Math.max(1, Math.floor(value))
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  message: string,
+  onTimeout?: () => void,
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new BackendTimeoutError(message)), timeoutMs)
+        timer = setTimeout(() => {
+          reject(new BackendTimeoutError(message))
+          onTimeout?.()
+        }, timeoutMs)
       }),
     ])
   } finally {
@@ -552,6 +640,50 @@ function skippedOutcome(name: string): BackendOutcome {
       health: 'degraded',
     },
   }
+}
+
+function fallbackSkippedOutcome(name: string): BackendOutcome {
+  return {
+    diagnostic: {
+      backendAttemptId: randomUUID(),
+      name,
+      status: 'skipped',
+      durationMs: 0,
+      resultCount: 0,
+      sourceIds: [],
+      errorCode: 'fallback-skipped',
+      fallbackReason: 'primary-succeeded',
+      health: 'unknown',
+    },
+  }
+}
+
+function withHealth(outcome: BackendOutcome, slowThresholdMs: number): BackendOutcome {
+  const health =
+    outcome.diagnostic.status === 'timeout' || outcome.diagnostic.status === 'failed'
+      ? 'degraded'
+      : outcome.diagnostic.durationMs >= slowThresholdMs
+        ? 'degraded'
+        : 'healthy'
+  return {
+    ...outcome,
+    diagnostic: {
+      ...outcome.diagnostic,
+      health,
+    },
+  }
+}
+
+function collectFallbackFailures(outcomes: readonly BackendOutcome[]): string[] {
+  const failures: string[] = []
+  for (const outcome of outcomes) {
+    if (outcome.error !== undefined) {
+      failures.push(`${outcome.diagnostic.name}: ${outcome.error}`)
+    } else if (outcome.diagnostic.status === 'empty') {
+      failures.push(`${outcome.diagnostic.name}: no results`)
+    }
+  }
+  return failures
 }
 
 function normalizeFanout(value: number | undefined, fallback: number): number {

@@ -1111,7 +1111,238 @@ describe('bounded retrieval and partial finalization', () => {
     )
   })
 
-  it('preserves budget error, evidence, and omissions when final synthesis fails', async () => {
+  it('starts tool-free finalization before the next provider step when context has less than 20 percent remaining', async () => {
+    let providerCalls = 0
+    const finalRequests: LlmRequest[] = []
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          finalRequests.push(request)
+          return { type: 'final', content: 'context threshold final answer' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: `extract-${providerCalls}`, name: 'extract_content', arguments: {} }],
+        }
+      },
+    }
+    const extractTool: ToolDefinition = {
+      name: 'extract_content',
+      description: 'Return a large extract result.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: 'x'.repeat(16_001),
+          contentSummary: 'deterministic evidence summary',
+          terminationReason: 'completed',
+          artifactRefs: ['.artifacts/sha256/soft-context'],
+          segmentRefs: ['snapshot:snap-context#segment=body-1'],
+          sources: [
+            {
+              sourceId: 'source:context',
+              title: 'Context source',
+              url: 'https://evidence.example/context',
+            },
+          ],
+        }
+      },
+    }
+
+    const result = await createRetrievalLoop([extractTool], provider).run(
+      createSession('soft-context-finalization'),
+      'research',
+      {
+        runId: 'soft-context-finalization-run',
+        maxSteps: 5,
+        budgetOverride: {
+          maxContextBytes: 20_000,
+          maxContextTokens: 100_000,
+          maxSearches: 10,
+        },
+      },
+    )
+
+    expect(providerCalls).toBe(2)
+    expect(finalRequests).toHaveLength(1)
+    expect(finalRequests[0]?.tools).toEqual([])
+    const finalContent = JSON.stringify(finalRequests[0]?.messages ?? [])
+    expect(finalContent).toContain('Question: research')
+    expect(finalContent).toContain('deterministic evidence summary')
+    expect(finalContent).toContain('https://evidence.example/context')
+    expect(finalContent).toContain('.artifacts/sha256/soft-context')
+    expect(finalContent).not.toContain('x'.repeat(200))
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('context threshold final answer')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('budget-exhausted')
+    expect(result.evidence?.sources).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          sourceId: 'source:context',
+          url: 'https://evidence.example/context',
+        }),
+      ]),
+    )
+  })
+
+  it('keeps the soft budget trigger when final synthesis fails', async () => {
+    let providerCalls = 0
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          throw new ProviderRequestError('soft final synthesis unavailable', {
+            code: 'server-error',
+            retryable: false,
+          })
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: 'extract-1', name: 'extract_content', arguments: {} }],
+        }
+      },
+    }
+    const extractTool: ToolDefinition = {
+      name: 'extract_content',
+      description: 'Return a large extract result.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: 'y'.repeat(9_001),
+          contentSummary: 'soft finalization evidence',
+          terminationReason: 'completed',
+          sources: [
+            {
+              sourceId: 'source:soft-failure',
+              title: 'Soft failure source',
+              url: 'https://evidence.example/soft-failure',
+            },
+          ],
+        }
+      },
+    }
+
+    const result = await createRetrievalLoop([extractTool], provider).run(
+      createSession('soft-finalization-failure'),
+      'research',
+      {
+        runId: 'soft-finalization-failure-run',
+        maxSteps: 5,
+        budgetOverride: {
+          maxContextBytes: 10_000,
+          maxContextTokens: 100_000,
+          maxSearches: 10,
+        },
+      },
+    )
+
+    expect(providerCalls).toBe(2)
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        errorCode: 'resource-limit',
+        completionReason: 'budget-exhausted',
+        partial: true,
+      }),
+    )
+    expect(result.status === 'failed' ? result.error : '').toContain('context budget')
+    expect(result.status === 'failed' ? result.error : '').toContain(
+      'soft final synthesis unavailable',
+    )
+    expect(result.evidence?.sources).toEqual(
+      expect.arrayContaining([expect.objectContaining({ sourceId: 'source:soft-failure' })]),
+    )
+  })
+
+  it('projects older large extract results to deterministic summaries and artifact refs', async () => {
+    const rawMarker = `OLD-EXTRACT-RAW-MARKER-${'x'.repeat(6_000)}`
+    const requests: LlmRequest[] = []
+    let step = 0
+    const provider: Provider = {
+      async request(request) {
+        requests.push({ ...request, messages: structuredClone(request.messages) })
+        step++
+        if (step === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'extract-1', name: 'extract_content', arguments: {} }],
+          }
+        }
+        if (step === 2) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'search-2', name: 'websearch', arguments: { query: 'followup' } }],
+          }
+        }
+        return { type: 'final', content: 'projected extract answer' }
+      },
+    }
+    const extractTool: ToolDefinition = {
+      name: 'extract_content',
+      description: 'Return a large extract result.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: rawMarker,
+          contentSummary: 'Deterministic old extract summary',
+          terminationReason: 'completed',
+          artifactRefs: ['.artifacts/sha256/old-extract'],
+          segmentRefs: ['snapshot:snap-old#segment=body-1'],
+          sources: [
+            {
+              sourceId: 'source:old-extract',
+              title: 'Old extract source',
+              url: 'https://evidence.example/old-extract',
+            },
+          ],
+        }
+      },
+    }
+    const searchTool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Return a fresh small search result.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: JSON.stringify({
+            results: [{ title: 'Fresh result', url: 'https://evidence.example/fresh' }],
+          }),
+          contentSummary: 'Fresh search summary',
+          terminationReason: 'completed',
+        }
+      },
+    }
+    const session = createSession('old-extract-projection')
+
+    const result = await createRetrievalLoop([extractTool, searchTool], provider).run(
+      session,
+      'research',
+      {
+        runId: 'old-extract-projection-run',
+        maxSteps: 6,
+        budgetOverride: {
+          maxContextBytes: 100_000,
+          maxContextTokens: 100_000,
+        },
+      },
+    )
+
+    expect(result.status).toBe('completed')
+    expect(requests).toHaveLength(3)
+    const thirdRequest = JSON.stringify(requests[2]?.messages ?? [])
+    expect(thirdRequest).toContain('Deterministic old extract summary')
+    expect(thirdRequest).toContain('.artifacts/sha256/old-extract')
+    expect(thirdRequest).toContain('snapshot:snap-old#segment=body-1')
+    expect(thirdRequest).not.toContain('OLD-EXTRACT-RAW-MARKER')
+    expect(JSON.stringify(session.messages())).toContain('OLD-EXTRACT-RAW-MARKER')
+  })
+
+  it('preserves budget error, evidence, and trigger when final synthesis fails', async () => {
     let providerCalls = 0
     const padding = 'projection-omission-padding-'.repeat(70)
     const provider: Provider = {
@@ -1142,7 +1373,7 @@ describe('bounded retrieval and partial finalization', () => {
     ).run(createSession('finalization-failure'), 'search', {
       runId: 'finalization-failure-run',
       maxSteps: 10,
-      budgetOverride: { maxSearches: 1, maxContextBytes: 2200, maxContextTokens: 20_000 },
+      budgetOverride: { maxSearches: 1, maxContextBytes: 20_000, maxContextTokens: 20_000 },
     })
 
     expect(providerCalls).toBe(3)
@@ -1160,7 +1391,6 @@ describe('bounded retrieval and partial finalization', () => {
         }),
       }),
     )
-    expect((result.evidence?.omitted.bytes ?? 0) > 0).toBe(true)
   })
 
   it('compresses finalization evidence and retries once with a shorter summary after an oversized request', async () => {

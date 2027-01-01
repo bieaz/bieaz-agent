@@ -9,6 +9,18 @@ import {
 import { createExtractContentTool, createFetchPageTool, WebFetchClient } from '../src/index.js'
 import { PageSnapshotCache } from '../src/page-snapshot.js'
 
+const compactIndexStats = vi.hoisted(() => ({ builds: 0 }))
+vi.mock('../src/range-extraction.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/range-extraction.js')>()
+  return {
+    ...actual,
+    buildCompactSearchIndex: (raw: string) => {
+      compactIndexStats.builds += 1
+      return actual.buildCompactSearchIndex(raw)
+    },
+  }
+})
+
 const publicDns = async () => [{ address: '93.184.216.34', family: 4 }]
 
 function response(body: string, contentType = 'text/html; charset=utf-8', status = 200): Response {
@@ -328,6 +340,57 @@ describe('large web pages and partial snapshots', () => {
       skipped: true,
       reason: 'duplicate',
     })
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('finds matches on a large HTML snapshot without rebuilding the page index per heading', async () => {
+    const html = largeRfcHtml()
+    const fetchImpl = vi.fn().mockResolvedValue(response(html))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache({ maxEntries: 2, maxBytes: 2_000_000 })
+    const executor = createExecutor(createFetchPageTool(client, { snapshotCache: cache }), cache)
+
+    const fetched = await executor.execute({
+      id: 'fetch-large-find',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/rfc-9110-find' },
+    })
+    const payload = JSON.parse(fetched.result.content) as Record<string, any>
+    compactIndexStats.builds = 0
+    const startedAt = performance.now()
+
+    const found = await executor.execute({
+      id: 'extract-large-find',
+      name: 'extract_content',
+      arguments: { snapshotId: payload.snapshotId, find: 'body filler', maxMatches: 5 },
+    })
+    const secondFound = await executor.execute({
+      id: 'extract-large-find-second',
+      name: 'extract_content',
+      arguments: {
+        snapshotId: payload.snapshotId,
+        find: 'TARGET-SECTION-MARKER',
+        maxMatches: 2,
+      },
+    })
+    const elapsedMs = performance.now() - startedAt
+    const foundBody = JSON.parse(found.result.content) as Record<string, any>
+    const secondBody = JSON.parse(secondFound.result.content) as Record<string, any>
+
+    expect(found.result.isError).toBeUndefined()
+    expect(foundBody).toMatchObject({
+      matched: true,
+      matches: expect.any(Array),
+    })
+    expect(foundBody.matches).toHaveLength(5)
+    expect(secondFound.result.isError).toBeUndefined()
+    expect(secondBody).toMatchObject({
+      matched: true,
+      matches: expect.any(Array),
+    })
+    expect(secondBody.matches.length).toBeGreaterThan(0)
+    expect(compactIndexStats.builds).toBe(1)
+    expect(elapsedMs).toBeLessThan(1_500)
     expect(fetchImpl).toHaveBeenCalledTimes(1)
   })
 

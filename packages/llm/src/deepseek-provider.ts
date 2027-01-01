@@ -13,6 +13,9 @@ export interface DeepSeekProviderOptions {
   readonly baseUrl?: string | undefined
   readonly model?: string | undefined
   readonly fetchImpl?: typeof fetch
+  readonly temperature?: number | undefined
+  readonly topP?: number | undefined
+  readonly seed?: number | undefined
 }
 
 export class DeepSeekProvider implements StreamingProvider {
@@ -137,6 +140,9 @@ export class DeepSeekProvider implements StreamingProvider {
   private requestBody(request: LlmRequest, stream: boolean): Record<string, unknown> {
     return {
       model: this.options.model ?? 'deepseek-chat',
+      ...(this.options.temperature === undefined ? {} : { temperature: this.options.temperature }),
+      ...(this.options.topP === undefined ? {} : { top_p: this.options.topP }),
+      ...(this.options.seed === undefined ? {} : { seed: this.options.seed }),
       messages: toWireMessages(request.messages),
       tools: request.tools.map((tool) => ({
         type: 'function',

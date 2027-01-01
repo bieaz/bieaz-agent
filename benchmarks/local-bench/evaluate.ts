@@ -37,6 +37,15 @@ export interface TokenUsage {
 export type RunCaseStatus =
   'completed' | 'failed' | 'cancelled' | 'max-steps-reached' | 'output_error'
 
+export type BenchFailureCategory =
+  | 'ok'
+  | 'tool-timeout'
+  | 'max-steps'
+  | 'execution-error'
+  | 'output-error'
+  | 'answer-mismatch'
+  | 'format-error'
+
 export interface RunCaseResult {
   readonly caseId: string
   readonly status: RunCaseStatus
@@ -44,6 +53,8 @@ export interface RunCaseResult {
   readonly wallTimeMs: number
   readonly answer?: string
   readonly toolCalls?: number
+  readonly searchToolCalls?: number
+  readonly searchNonEmpty?: boolean
   readonly providerAttempts?: number
   readonly tokenUsageStatus?: 'reported' | 'not-reported'
   readonly usage?: TokenUsage
@@ -79,6 +90,9 @@ export interface BenchRunSummary {
   readonly medianOutputTokens: number | undefined
   readonly totalToolCalls: number
   readonly totalProviderAttempts: number
+  readonly failureCategories: Readonly<Record<BenchFailureCategory, number>>
+  readonly searchToolCalls: number
+  readonly searchNonEmptyCases: number
 }
 
 export function evaluateAnswer(
@@ -169,6 +183,19 @@ export function summarizeRunResults(results: readonly RunCaseResult[]): BenchRun
     result.tokenUsageStatus === 'reported' ? result.usage?.outputTokens : undefined,
   )
 
+  const failureCategories: Record<BenchFailureCategory, number> = {
+    ok: 0,
+    'tool-timeout': 0,
+    'max-steps': 0,
+    'execution-error': 0,
+    'output-error': 0,
+    'answer-mismatch': 0,
+    'format-error': 0,
+  }
+  for (const result of results) {
+    failureCategories[classifyBenchFailure(result)]++
+  }
+
   return {
     total: results.length,
     completed: results.filter((result) => result.status === 'completed').length,
@@ -192,6 +219,27 @@ export function summarizeRunResults(results: readonly RunCaseResult[]): BenchRun
       (total, result) => total + (result.providerAttempts ?? 0),
       0,
     ),
+    failureCategories,
+    searchToolCalls: results.reduce((total, result) => total + (result.searchToolCalls ?? 0), 0),
+    searchNonEmptyCases: results.filter((result) => result.searchNonEmpty === true).length,
+  }
+}
+
+export function classifyBenchFailure(result: RunCaseResult): BenchFailureCategory {
+  switch (result.status) {
+    case 'output_error':
+      return 'output-error'
+    case 'max-steps-reached':
+      return 'max-steps'
+    case 'cancelled':
+      return 'execution-error'
+    case 'failed':
+      return /timeout|timed out/iu.test(result.error ?? '') ? 'tool-timeout' : 'execution-error'
+    case 'completed':
+      if (result.mechanical?.mechanicalPass === true) {
+        return 'ok'
+      }
+      return (result.mechanical?.violations.length ?? 0) > 0 ? 'format-error' : 'answer-mismatch'
   }
 }
 

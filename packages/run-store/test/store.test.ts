@@ -987,15 +987,18 @@ describe('run trace budget and skipped tool records', () => {
       toolProfile: {
         maxSearchSnippetBytes: 640,
         maxSearchResultBytes: 8_192,
-        maxSearchTimeoutMs: 5_000,
+        maxSearchTimeoutMs: 20_000,
         maxFetchTextBytes: 6_000,
+        maxExtractBytes: 8_192,
+        maxExtractCalls: 12,
+        maxExtractCallsPerSnapshot: 4,
         maxFetchPayloadBytes: 16_384,
         maxFetchSegments: 24,
         maxFetchNavigationLinks: 16,
         maxFetchNavigationBytes: 1_600,
         maxFetchSegmentPreviewBytes: 128,
-        maxFetchTimeoutMs: 10_000,
-        maxToolTimeoutMs: 12_000,
+        maxFetchTimeoutMs: 20_000,
+        maxToolTimeoutMs: 30_000,
       },
     })
     expect(loaded.trace.toolCalls.map((call) => call.status)).toEqual(['completed', 'skipped'])

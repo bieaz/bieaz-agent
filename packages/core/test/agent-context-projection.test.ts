@@ -65,7 +65,13 @@ describe('agent context projection', () => {
         if (step === 1) {
           return {
             type: 'tool-calls',
-            toolCalls: [{ id: 'search-1', name: 'websearch', arguments: { query: 'evidence' } }],
+            toolCalls: [
+              {
+                id: 'search-1',
+                name: 'websearch',
+                arguments: { query: 'q'.repeat(1_000) },
+              },
+            ],
           }
         }
         return { type: 'final', content: 'projected answer' }
@@ -121,13 +127,13 @@ describe('agent context projection', () => {
     const result = await loop.run(session, 'summarize the evidence', {
       runId: 'projected-run',
       budgetProfile: 'high-recall',
-      budgetOverride: { maxContextBytes: 2_100, maxContextTokens: 20_000 },
+      budgetOverride: { maxContextBytes: 3_000, maxContextTokens: 20_000 },
     })
 
     expect(result.status).toBe('completed')
     expect(requests).toHaveLength(2)
     expect(Buffer.byteLength(JSON.stringify(requests[1]?.messages), 'utf8')).toBeLessThanOrEqual(
-      2_100,
+      3_000,
     )
     expect(JSON.stringify(requests[1]?.messages)).not.toContain(LARGE_BODY_MARKER)
     expect(JSON.stringify(requests[1]?.messages)).toContain('https://example.com/source')

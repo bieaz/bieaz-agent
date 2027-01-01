@@ -1,14 +1,18 @@
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { AgentRunResult, Provider } from '@crawler-agent/core/index.js'
+import type { AgentRunResult, Provider, Session, SessionRecord } from '@crawler-agent/core/index.js'
 import { DeepSeekProvider } from '@crawler-agent/llm/index.js'
+import { createJsonlRunStore } from '@crawler-agent/run-store/index.js'
+import type { RunStore } from '@crawler-agent/run-store/index.js'
 import type { WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
 import type { WebFetchClient } from '@crawler-agent/tools-webfetch/index.js'
 import { RUNNER_SYSTEM_PROMPT, createRunnerHarness } from './harness.js'
 import { parseRunnerArgs } from './args.js'
 import { formatRunnerResult } from './protocol.js'
-import { sanitizeText, truncateUtf8 } from './redaction.js'
+import { sanitizeText, sanitizeValue, truncateUtf8 } from './redaction.js'
+import { parseRunnerBudgetEnv } from './budget.js'
+import { parseRunnerSamplingEnv } from './sampling.js'
 import { createRunnerSearchClient } from './search.js'
 import { writeRunnerTrace } from './trace.js'
 
@@ -44,13 +48,33 @@ export async function executeRunnerCommand(
   }
 
   const env = dependencies.env ?? process.env
+  let sampling
+  let runtime
+  try {
+    sampling = parseRunnerSamplingEnv(env)
+    runtime = parseRunnerBudgetEnv(env)
+  } catch (error) {
+    return {
+      exitCode: 2,
+      stdout: '',
+      stderr: `runner: ${error instanceof Error ? error.message : String(error)}\n`,
+    }
+  }
   const traceDirectory =
     dependencies.traceDirectory ?? (await mkdtemp(join(tmpdir(), 'crawler-agent-runner-')))
+  const runStore = withSecretRedaction(
+    createJsonlRunStore({ rootDir: join(traceDirectory, 'run-store') }),
+    args.apiKey,
+  )
   const provider =
     dependencies.provider ??
     new DeepSeekProvider({
       apiKey: args.apiKey,
       baseUrl: args.baseUrl,
+      model: sampling.model,
+      ...(sampling.temperature === undefined ? {} : { temperature: sampling.temperature }),
+      ...(sampling.topP === undefined ? {} : { topP: sampling.topP }),
+      ...(sampling.seed === undefined ? {} : { seed: sampling.seed }),
     })
   const searchClient = dependencies.searchClient ?? createRunnerSearchClient(env)
   let result: AgentRunResult
@@ -59,6 +83,10 @@ export async function executeRunnerCommand(
     harness = await createRunnerHarness({
       provider,
       searchClient,
+      runStore,
+      budgetProfile: runtime.budgetProfile,
+      ...(runtime.maxSteps === undefined ? {} : { maxSteps: runtime.maxSteps }),
+      ...(runtime.toolTimeoutMs === undefined ? {} : { toolTimeoutMs: runtime.toolTimeoutMs }),
       ...(dependencies.fetchClient === undefined ? {} : { fetchClient: dependencies.fetchClient }),
     })
     result = await harness.run(args.prompt)
@@ -83,6 +111,37 @@ export async function executeRunnerCommand(
     exitCode: result.status === 'completed' ? 0 : 1,
     stdout: formatRunnerResult({ answer, outputs: [], trace }),
     stderr,
+  }
+}
+
+function withSecretRedaction(store: RunStore, secret: string): RunStore {
+  return {
+    ...store,
+    async beginRun(input) {
+      const persistedSession: Session = {
+        id: input.session.id,
+        appendMessage(message) {
+          input.session.appendMessage(message)
+        },
+        appendRun(record) {
+          input.session.appendRun(record)
+        },
+        messages() {
+          return input.session.messages()
+        },
+        records() {
+          return sanitizeValue(input.session.records(), secret) as readonly SessionRecord[]
+        },
+      }
+      const writer = await store.beginRun({ ...input, session: persistedSession })
+      return {
+        runId: writer.runId,
+        sessionId: writer.sessionId,
+        async commit(result) {
+          await writer.commit(sanitizeValue(result, secret) as AgentRunResult)
+        },
+      }
+    },
   }
 }
 

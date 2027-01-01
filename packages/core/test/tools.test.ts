@@ -493,6 +493,31 @@ describe('run budget profiles and tool run state', () => {
     expect(state.claimExtract('snapshot:s1|find|rate-limit')).toEqual({ status: 'allowed' })
   })
 
+  it('enforces per-snapshot and whole-run extract attempt limits', () => {
+    const state = createToolRunState(resolveRunBudget('balanced'))
+    const limits = { maxCalls: 4, maxCallsPerSnapshot: 2 }
+
+    expect(state.claimExtractAttempt('snapshot:a', limits)).toEqual({ status: 'allowed' })
+    expect(state.claimExtractAttempt('snapshot:a', limits)).toEqual({ status: 'allowed' })
+    expect(state.claimExtractAttempt('snapshot:a', limits)).toEqual({
+      status: 'budget-exhausted',
+      scope: 'snapshot',
+      limit: 2,
+      used: 2,
+    })
+    expect(state.claimExtractAttempt('snapshot:b', limits)).toEqual({ status: 'allowed' })
+    expect(state.claimExtractAttempt('snapshot:b', limits)).toEqual({ status: 'allowed' })
+    expect(state.claimExtractAttempt('snapshot:c', limits)).toEqual({
+      status: 'budget-exhausted',
+      scope: 'run',
+      limit: 4,
+      used: 4,
+    })
+
+    state.dispose()
+    expect(state.claimExtractAttempt('snapshot:a', limits)).toEqual({ status: 'allowed' })
+  })
+
   it('passes run state into tool execution contexts only when provided', async () => {
     const execute = vi.fn(
       (_input: Record<string, unknown>, _context?: { signal: AbortSignal; timeoutMs: number }) => ({
@@ -529,14 +554,14 @@ describe('run budget profiles and tool run state', () => {
     }
     const state = createToolRunState(resolveRunBudget('balanced'))
 
-    await createToolExecutor(createToolRegistryWith(tool), 20_000).execute(
+    await createToolExecutor(createToolRegistryWith(tool), 40_000).execute(
       { id: 'profile-timeout-call', name: 'profile-timeout-tool', arguments: {} },
       { runState: state },
     )
 
     expect(execute).toHaveBeenCalledWith(
       {},
-      { signal: expect.any(AbortSignal), timeoutMs: 9_000, runState: state },
+      { signal: expect.any(AbortSignal), timeoutMs: 30_000, runState: state },
     )
   })
 

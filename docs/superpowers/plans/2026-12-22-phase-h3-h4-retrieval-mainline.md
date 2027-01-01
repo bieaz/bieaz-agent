@@ -18,7 +18,9 @@
 
 - 本文件只维护 H3、H4；H1/H2 计划保留在 H1/H2 文件中，不在这里重写 H2 Task 12 的 baseline/验收定义。
 - H3 是已完成的回归收口记录，任务 1–9 均已完成，保留用于审计和独立对照。
-- H4 是下一阶段的检索主链路 P0，尚未实现；先做基线和默认路径，不把正文抽取、查询规划、PDF/JS/OCR 一并塞入。
+- H4 是当前进行中的检索主链路 P0；Task 1–5 已有实现，Task 6 决策门尚未通过。2026-12-28 确认先完成
+  Task 7–10 的评测校准、Runner/TUI 装配统一和成本收敛，再重新执行 Task 6 最终对照；不把正文抽取、
+  查询规划、PDF/JS/OCR 或自动抓取塞入。
 - H4 完成后，再评估 H5：正文抽取与 `focus` 片段、查询规划/gap query、Top 2–3 自动抓取、正常完成时的独立作答/verify、工具输出文本化和评测协议。
 - 本轮只写计划和边界审计，不自动提交、推送或合并。
 
@@ -54,7 +56,7 @@
 - Modify（H3-Task 4 / P0-4）: `packages/core/src/context/tool-profile-budget.ts`、`packages/tools-webfetch/src/tools.ts`、`packages/tools-websearch/src/tool.ts`（如描述膨胀）及测试 — `maxExtractBytes`、schema 压缩和 `toolSchema` 固定成本测量。
 - Modify（H3-Task 5–9）: `packages/core/src/tools/types.ts`、`executor.ts`、`packages/core/src/agent/agent.ts`；`packages/tools-webfetch/src/client.ts`、`page-snapshot.ts`、`types.ts`、`embedded-json.ts`、`range-extraction.ts`、`tools.ts`、`index.ts` 及对应测试 — claim 回收、响应元数据、内嵌 JSON、snapshot find/outline 与压缩最终综合。
 
-### H4（待开发）
+### H4（进行中）
 
 - Create: `packages/tools-websearch/src/request.ts` — 搜索客户端共享的 HTTP 请求封装：超时、外部 AbortSignal、JSON 读取和 408/429/5xx 有界重试。
 - Create: `packages/tools-websearch/src/bocha.ts` — 博查网页搜索适配器。
@@ -63,6 +65,10 @@
 - Modify: `packages/core/src/context/tool-profile-budget.ts`、`packages/tools-webfetch/src/client.ts` — ToolRuntime、搜索/抓取超时与 profile 上限对齐。
 - Modify: `benchmarks/local-bench/evaluate.ts`、`run-local.ts` 及测试 — 失败分类和默认路径基线报告；不新增题目、不改 gold。
 - Modify: `README.md`、`.env.example` — 说明 `TAVILY_API_KEY`、`BOCHA_API_KEY` 和无 Key 的 DuckDuckGo demo 路径。
+- Create: `packages/tui-core/src/search-client.ts` — TUI/Runner 共用的环境变量搜索装配；不把供应商选择放回 Core。
+- Modify: `packages/llm/src/deepseek-provider.ts`、`apps/runner/src/command.ts`、`benchmarks/local-bench/run-local.ts` — 固定采样参数、profile 透传和实际参数记录。
+- Modify: `packages/core/src/context/tool-profile-budget.ts`、`packages/core/src/tools/types.ts`、`packages/core/src/tools/executor.ts` — extract 调用预算与状态。
+- Modify: `packages/core/src/agent/agent.ts`、`packages/tools-webfetch/src/tools.ts` — 软预算收束、fetch 重试上限和工具历史投影校验。
 
 ---
 
@@ -553,10 +559,12 @@ Expected: PASS。
 > 当作优化收益。H3-Task 5–9 完成后先运行目标测试、类型检查和全量 `npm run check`，再按用户确认重跑本地
 > 对照；测试运行记录写入 `benchmarks/docs/`，不写入主线开发日志。
 
-## H4：检索主链路与默认路径（待开发）
+## H4：检索主链路与默认路径（进行中）
 
 > H4 只做“默认路径能不能稳定搜到、抓到、作答”的 P0。H4 不改变 H3 的 snapshot/extract 语义，
 > 不重写 Core 的可观测性、Session、RunStore 或 TaskScheduler。
+> 2026-12-28 复核：先完成 Task 7–10，再用固定采样参数、重复运行和统一的 Runner/TUI 装配执行
+> Task 6 的最终对照；不再另起子阶段编号。
 
 ### H4-Task 1：建立默认路径失败分类基线
 
@@ -791,7 +799,190 @@ Expected: PASS。
 Run: `npm run typecheck -w @crawler-agent/tui-core -w @crawler-agent/tui`
 Expected: PASS。
 
-### H4-Task 6：H4 前后对照与决策门
+### H4-Task 7：固定采样参数与可重复评测基线
+
+**Files:**
+
+- Modify: `packages/llm/src/deepseek-provider.ts`、`packages/llm/test/providers.test.ts`
+- Modify: `apps/runner/src/command.ts`、`apps/runner/test/command.test.ts`
+- Modify: `benchmarks/local-bench/run-local.ts`、`benchmarks/local-bench/run-local.test.ts`
+
+**Interfaces:**
+
+- `DeepSeekProviderOptions` 增加可选 `temperature?: number`、`topP?: number`、`seed?: number`；只有显式提供时才写入 request body，默认请求行为保持不变；
+- Runner 从 `CRAWLER_AGENT_TEMPERATURE`、`CRAWLER_AGENT_TOP_P`、`CRAWLER_AGENT_SEED` 读取可选采样参数；非法值在发起 Provider 请求前返回明确错误；
+- `LocalBenchSummary.sampling` 记录实际 `model` 和显式采样参数；评测报告同时保留 `gitCommit`/`gitDirtyFiles`；
+- 固定参数下的 H3 基线必须先重复 2 轮记录；同一代码两轮机械通过差异目标 ≤ 2/30，总 Token 差异目标 ≤ 5%，否则先调查非确定性来源，不做收益结论。
+
+- [x] **Step 1: 写采样参数与 summary 测试**
+
+在 `providers.test.ts` 断言默认 request body 不包含 temperature/topP/seed；显式提供时按原名发送。在
+`run-local.test.ts` 断言 summary 记录 model 与实际采样参数，Runner command 测试断言 Provider 收到环境变量值。
+
+Run: `npx vitest run packages/llm/test/providers.test.ts apps/runner/test/command.test.ts benchmarks/local-bench/run-local.test.ts`
+Expected: FAIL。
+
+- [x] **Step 2: 实现采样参数解析和 summary**
+
+在 Runner 构造 `DeepSeekProvider` 时传入可选采样参数；在 local-bench 的 child env 和 summary 中记录实际参数。
+若真实 Provider 不接受某一可选参数，必须明确报告不支持，不能静默忽略后仍宣称该参数生效。
+
+- [ ] **Step 3: 运行目标测试并建立固定采样基线**
+
+Run: `npx vitest run packages/llm/test/providers.test.ts apps/runner/test/command.test.ts benchmarks/local-bench/run-local.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/llm`
+Expected: PASS。
+
+使用同一代码、同一网络、`CRAWLER_AGENT_TEMPERATURE=0` 连续跑两轮 H3/当前基线，将参数、两轮结果和差异写入
+`benchmarks/docs/local-dataset-runs.md`。后续 H4 对照都必须复用这组参数。
+
+> 2026-12-29 状态：目标测试与类型检查已通过；固定采样两轮基线尚未执行，因此 Task 7 尚未收口。
+
+### H4-Task 8：Runner/TUI 默认检索装配、提示词和预算透传统一
+
+**Files:**
+
+- Create: `packages/tui-core/src/search-client.ts`
+- Create: `packages/tui-core/test/search-client.test.ts`
+- Modify: `packages/tui-core/src/index.ts`、`apps/tui/src/search-client.ts`、`apps/runner/src/search.ts`
+- Modify: `apps/runner/src/command.ts`、`apps/runner/src/harness.ts`
+- Modify: `apps/tui/test/search-client.test.ts`、`apps/runner/test/search.test.ts`、`apps/runner/test/harness.test.ts`
+- Modify: `benchmarks/local-bench/run-local.test.ts`
+
+**Interfaces:**
+
+- 新增 `createEnvSearchClient(env: NodeJS.ProcessEnv = process.env, options?: EnvSearchClientOptions): WebSearchClient`，放在共享装配层 `packages/tui-core`；TUI 和 Runner 都复用，不在 Core 中出现供应商分支；
+- 选择规则：同时有 `BOCHA_API_KEY`/`TAVILY_API_KEY` 时顺序为 `bocha → tavily`，只用一个真实 Key 时只用该后端，无真实 Key 时显式使用 DuckDuckGo demo；有真实 Key 时不混入 DuckDuckGo；
+- Runner 默认不再维护独立的 Tavily → Bing RSS → DuckDuckGo 搜索链；`FallbackWebSearchClient` 如无其它消费者则删除或只作为测试辅助；
+- `MultiWebSearchClient.resolveBackendTimeout` 保留 `min(input, backend)` 语义；显式 `backend.timeoutMs` 仍是单后端上限。修复 Runner/共享工厂中硬编码的 5s 后端上限，使 balanced 15s、high-recall 20s 的输入超时能真正到达后端；
+- Runner 读取 `CRAWLER_AGENT_BUDGET_PROFILE`（`balanced`/`high-recall`，默认 `balanced`），将它传入 `harness.run`；可选读取 `CRAWLER_AGENT_MAX_STEPS`/`CRAWLER_AGENT_TOOL_TIMEOUT_MS`，非法值明确失败；
+- Runner 系统提示词复用 `RETRIEVAL_SYSTEM_PROMPT` 的检索纪律，再叠加 Runner 输出协议边界；Runner trace 记录实际使用的 system prompt；
+- `local-bench` 结果中的 `budgetProfile` 必须与实际 trace 的 `budget.profile` 一致；如果 `--profile` 与 trace 不一致，测试或运行必须失败，不能静默记录成另一档位。
+
+- [x] **Step 1: 写共享装配、profile 和超时测试**
+
+在 `search-client.test.ts` / `apps/runner/test/search.test.ts` 覆盖：
+
+- 两个 Key 时 Bocha 优先、失败后 Tavily；
+- 单 Key 时只用真实后端，无 Key 时 DDG demo；
+- 工具传入 `timeoutMs=15_000` 时，底层搜索请求不会在 5s 被 Runner 配置截断；
+- 显式 backend timeout 仍按 `min(input, backend)` 生效，不被错误地改成 input 优先。
+
+在 `apps/runner/test/harness.test.ts` / `run-local.test.ts` 覆盖：
+
+- `CRAWLER_AGENT_BUDGET_PROFILE=high-recall` 时 trace 的 `budget.profile` 为 `high-recall`，`maxSearches` 上限为 16；
+- Runner 首次 system message 包含检索提示词的关键约束；
+- `--profile high-recall` 的 local-bench summary/result 与 trace 一致。
+
+Run: `npx vitest run packages/tui-core/test/search-client.test.ts apps/tui/test/search-client.test.ts apps/runner/test/search.test.ts apps/runner/test/harness.test.ts benchmarks/local-bench/run-local.test.ts`
+Expected: FAIL。
+
+- [x] **Step 2: 统一装配并验证**
+
+让 TUI 和 Runner 都调用 `createEnvSearchClient`；移除 Runner 默认搜索链和固定 5s 配置；读取并传递
+`CRAWLER_AGENT_BUDGET_PROFILE`；复用 `RETRIEVAL_SYSTEM_PROMPT`；更新 `run-local` 的实际 profile 校验。
+博查没有 Key 时只保留适配器和 fake-client 测试，真实网络验证标记 pending。
+
+- [x] **Step 3: 运行目标测试和类型检查**
+
+Run: `npx vitest run packages/tui-core/test/search-client.test.ts apps/tui/test/search-client.test.ts apps/runner/test/search.test.ts apps/runner/test/harness.test.ts apps/runner/test/command.test.ts benchmarks/local-bench/run-local.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/tui-core -w @crawler-agent/tools-websearch`
+Expected: PASS。
+
+### H4-Task 9：extract_content 调用预算、失败恢复与索引复用
+
+**Files:**
+
+- Modify: `packages/core/src/context/tool-profile-budget.ts`
+- Modify: `packages/core/src/tools/types.ts`、`packages/core/src/tools/executor.ts`
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/core/test/tool-profile-budget.test.ts`、`packages/core/test/tools.test.ts`
+- Modify: `packages/tools-webfetch/test/tools.test.ts`、`packages/tools-webfetch/test/large-page.test.ts`
+
+**Interfaces:**
+
+- `ToolProfileBudget` 增加 `maxExtractCalls` 和 `maxExtractCallsPerSnapshot`：默认/balanced 初始值 8/3，
+  high-recall 12/4；现有非 extract 预算字段不变；
+- `ToolRunState.claimExtractAttempt(snapshotId: string, limits: { maxCalls: number; maxCallsPerSnapshot: number }): ExtractAttemptClaim`，返回 allowed 或带 `scope: 'run' | 'snapshot'`、`limit`、`used` 的 `budget-exhausted`；
+- 保留 `claimExtract(queryKey)` 的精确/近似重复 query 语义；extract attempt 预算不新增 `RunBudgetResource` 或 RunStore 持久字段，避免破坏旧记录加载；
+- 超过预算时 `extract_content` 返回结构化 `isError: true`、`errorCode: 'resource-limit'`、诊断
+  `reason: 'extract-budget-exhausted'`、scope、limit、used 和 actionHint；
+- `keyword-no-match`、`find-no-match`、越界/非法范围返回可操作的 headings/ranges/outline 提示，大页面优先引导 outline/分段读取；
+- 同一 `PageSnapshot` 的 compact search index 在多次 `extract_content find` 之间复用（使用有界/WeakMap 缓存），不按调用重复构建整页索引。
+
+- [x] **Step 1: 写预算、恢复和索引复用测试**
+
+在 `packages/core/test/tools.test.ts` 覆盖同 snapshot 与整 Run 的 extract 次数上限；在
+`packages/tools-webfetch/test/tools.test.ts` 覆盖重复 query 仍返回 duplicate、超预算返回结构化失败、
+keyword/find 未命中返回 outline/heading 提示；在 `large-page.test.ts` 覆盖同一大 snapshot 两次 find 的性能回归。
+
+Run: `npx vitest run packages/core/test/tools.test.ts packages/tools-webfetch/test/tools.test.ts packages/tools-webfetch/test/large-page.test.ts`
+Expected: FAIL。
+
+- [x] **Step 2: 实现预算和恢复提示**
+
+在 `ToolRunState` 增加 extract attempt 计数；在 `extract_content` 中先做 query 去重、再做 attempt 预算检查；
+缓存 compact index 并按 snapshot 复用；大页面失败路径返回 outline/分段建议而不是让模型继续猜关键词。
+
+- [x] **Step 3: 运行目标测试和类型检查**
+
+Run: `npx vitest run packages/core/test/tool-profile-budget.test.ts packages/core/test/tools.test.ts packages/tools-webfetch/test/tools.test.ts packages/tools-webfetch/test/large-page.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/core -w @crawler-agent/tools-webfetch`
+Expected: PASS。
+
+### H4-Task 10：收紧 fetch 重试与软预算收敛
+
+**Files:**
+
+- Modify: `packages/tools-webfetch/src/tools.ts`
+- Modify: `packages/core/src/agent/agent.ts`
+- Modify: `packages/tools-webfetch/test/tools.test.ts`
+- Modify: `packages/core/test/agent-control.test.ts`、`packages/core/test/agent-loop.test.ts`
+
+**Interfaces:**
+
+- 瞬态 fetch 自动重试仍最多一次，但只有第一次失败耗时 ≤ 2,000ms 且剩余 wall budget > 5,000ms 时才重试；确定性失败和 `unsafe-address` 永不重试；claim、Run 预算和 SSRF 语义不变；
+- AgentLoop 在开始下一轮 Provider 请求前，若已有可用证据且 wall time 已使用到 80% 或 context 剩余不足 20%，
+  复用 H3-Task 9 的无工具最终综合路径，不再开启新的研究步骤；硬取消和硬预算仍然优先；
+- 确认 H2-Task 10 的工具历史投影在 Runner 路径生效；对旧的大型 extract 结果使用确定性摘要/artifact 恢复引用，
+  不把完整 diagnostics 或原始大文本重新注入 Provider context；
+- 参考验收目标（固定采样基线建立后按同口径重设）：总 Token ≤ 511,195、p95 Token ≤ 47,141、p95 墙钟 ≤ 17,878ms、
+  最大墙钟 ≤ 45s；30 题 completed 不下降。
+
+- [x] **Step 1: 写慢失败不重试与软预算测试**
+
+在 `packages/tools-webfetch/test/tools.test.ts` 用可控时钟/定时器覆盖：
+
+- 快速瞬态失败自动重试一次；
+- 慢失败（超过 2s）不重试；
+- 确定性失败不重试。
+
+在 `packages/core/test/agent-control.test.ts` / `agent-loop.test.ts` 覆盖 80% 墙钟或 20% 剩余上下文时只进入一次
+无工具最终综合，已有证据保留、不伪造答案。
+
+Run: `npx vitest run packages/tools-webfetch/test/tools.test.ts packages/core/test/agent-control.test.ts packages/core/test/agent-loop.test.ts`
+Expected: FAIL。
+
+- [x] **Step 2: 实现重试上限、软收敛和历史投影检查**
+
+在 fetch tool 中记录首次尝试耗时并限制重试条件；在 AgentLoop 中复用现有 finalization 路径并填充触发原因；
+检查 Runner 的上下文投影和历史工具结果清理是否生效，必要时补接线和回归测试。
+
+- [x] **Step 3: 运行目标测试和类型检查**
+
+Run: `npx vitest run packages/tools-webfetch/test/tools.test.ts packages/core/test/agent-control.test.ts packages/core/test/agent-loop.test.ts`
+Expected: PASS。
+
+Run: `npm run typecheck -w @crawler-agent/tools-webfetch -w @crawler-agent/core`
+Expected: PASS。
+
+### H4-Task 6：H4 最终对照与决策门（在 Task 7–10 之后执行）
 
 **Files:**
 
@@ -800,15 +991,18 @@ Expected: PASS。
 
 **Interfaces:**
 
-- Consumes: H4-Task 1 的 `failureCategories`、H4-Task 2–5 的默认装配与预算。
+- Consumes: H4-Task 1 的 `failureCategories`、H4-Task 2–5 的默认装配与预算、H4-Task 7–10 的固定采样、Runner/TUI 统一装配和成本收敛。
 - Produces: 一份同题集、同模型参数、同网络条件的 H4 baseline/optimized 对照记录。
 
-- [ ] **Step 1: 运行 H4 相关回归**
+> 2026-12-28 复核：Task 1–5 的代码能力已落地，但 Runner 评测路径尚未吃到完整装配、采样参数也未固定。
+> 因此先完成 H4-Task 7–10，再重新执行本 Task 的 Step 3/4；未完成前不得按单轮结果判定 H4 收益。
 
-Run: `npx vitest run packages/tools-websearch/test packages/tui-core/test/harness-controls.test.ts apps/tui/test/harness.test.ts packages/core/test/tool-profile-budget.test.ts`
+- [x] **Step 1: 运行 H4 相关回归**
+
+Run: `npx vitest run packages/tools-websearch/test packages/tui-core/test packages/core/test/tool-profile-budget.test.ts packages/core/test/tools.test.ts packages/core/test/agent-control.test.ts packages/tools-webfetch/test apps/runner/test/search.test.ts apps/runner/test/command.test.ts benchmarks/local-bench/run-local.test.ts`
 Expected: PASS。
 
-- [ ] **Step 2: 运行全量产品检查**
+- [x] **Step 2: 运行全量产品检查**
 
 Run: `npm run format:check && npm run typecheck && npm run build`
 Expected: PASS。
@@ -817,12 +1011,20 @@ Run: `npm run check`
 Expected: 产品测试通过；若因独立维护的 Runner harness 既有预算用例失败，则记录为外部组件边界问题，
 不得在本轮修改 Runner 或把该失败伪装成产品通过。
 
+> 2026-12-29 状态：H4-Task 7–10 的代码实现与全仓 `npm run check`（62 个测试文件、621 个测试）已通过；
+> 已复跑一次 `phase-h-v2`（结果目录 `2026-12-29-h4-v2-fixed-sampling-balanced`），但该轮未显式设置
+> `CRAWLER_AGENT_TEMPERATURE=0`，不是严格固定采样基线；固定采样两轮基线、Task 6 Step 3/4 与 H4
+> 决策门尚未执行，仍不进入 H5。复跑后修复 RunStore trace 对 `maxExtractBytes`、
+> `maxExtractCalls` 和 `maxExtractCallsPerSnapshot` 的解析漏项。
+
 - [ ] **Step 3: 运行默认路径对照**
 
-用同一题集、同一模型采样参数和同一网络条件分别记录 H4 前的默认路径与 H4 后的默认路径，至少报告：
+在 H4-Task 7–10 完成后，用同一题集、同一模型采样参数（至少 `CRAWLER_AGENT_TEMPERATURE=0`）、同一网络条件，
+分别记录固定参数下的 H3/优化前默认路径与 H4 当前默认路径，至少运行两轮并报告：
 
 - 搜索非空率、真实后端使用比例和 fallback 次数（来自 `searchToolCalls`/`searchNonEmptyCases` 和搜索 diagnostics，不混入 result-level 失败分类）；
 - 工具失败/超时率、max-steps 率、平均步数和 p95 时延；
+- p95 Token、最大墙钟、`extract_content` 调用数和两轮之间的波动；
 - Provider inputs/outputs/total tokens（未知 usage 保持未知）；
 - 机械通过率/答案正确性、格式错误、引用不可追溯和失败分类；
 - 无 Key demo 路径与有 Bocha/Tavily Key 路径的差异。
@@ -831,6 +1033,12 @@ Expected: 产品测试通过；若因独立维护的 Runner harness 既有预算
 pending，不能宣称 H4 全部完成。测试运行记录写入 `benchmarks/docs/`，不写入主线开发日志。
 
 - [ ] **Step 4: H4 决策门**
+
+以固定采样重新测得的 H3 基线为最终比较基准。参考门槛为：30/30 completed、无 failed/max-steps；
+机械通过不低于固定采样 H3 基线；总 Token 不高于约 511,195、p95 Token 不高于约 47,141、p95 墙钟
+不高于约 17,878ms、最大墙钟不高于约 45s；`extract_content` 不超过 40 次、工具失败/超时不超过 10 次；
+搜索非空覆盖率达到约 28/30；同一代码连续两轮机械通过差异不超过 2/30、总 Token 差异不超过约 5%。
+这些数值先作为目标，固定采样基线建立后按同口径校准；未达到就继续在 H4 下补充任务和复跑，不进入 H5。
 
 只有默认路径的搜索非空率、工具失败/超时和 max-steps 指标改善，且安全/预算/恢复回归通过，才进入 H5。
 H5 另行计划：正文抽取与 `focus` 片段、查询规划/gap query、Top 2–3 自动抓取、正常完成时的独立
@@ -857,6 +1065,10 @@ H5 另行计划：正文抽取与 `focus` 片段、查询规划/gap query、Top 
 | H4 fallback                   | `packages/tools-websearch/test/multi.test.ts`、`apps/tui/test/search-client.test.ts`                                                               | 博查/Tavily 顺序 fallback；DDG 只在无 Key 时 demo 兜底                 |
 | H4 超时链                     | `packages/core/test/tool-profile-budget.test.ts`、`packages/tui-core/test/harness-controls.test.ts`、`packages/tools-webfetch/test/client.test.ts` | MiniHarness 30s、profile 15/20s、工具层不再被旧 5s 暗杀                |
 | H4 提示词                     | `apps/tui/test/harness.test.ts`、`packages/tui-core/test/harness.test.ts`                                                                          | TUI 使用通用检索提示词，普通 MiniHarness 保持兼容                      |
+| H4 固定采样与重复基线         | `packages/llm/test/providers.test.ts`、`benchmarks/local-bench/run-local.test.ts`                                                                  | 采样参数可显式设置并记录，两轮基线可比较                               |
+| H4 Runner/TUI 装配统一        | `packages/tui-core/test/search-client.test.ts`、`apps/runner/test/search.test.ts`、`apps/runner/test/harness.test.ts`                              | 搜索链、提示词、profile、超时由同一装配驱动                            |
+| H4 extract 预算与恢复         | `packages/core/test/tools.test.ts`、`packages/tools-webfetch/test/tools.test.ts`、`packages/tools-webfetch/test/large-page.test.ts`                | 单 snapshot/整 Run 次数受限，失败给出 outline/分段恢复提示             |
+| H4 fetch 收束与长尾           | `packages/tools-webfetch/test/tools.test.ts`、`packages/core/test/agent-control.test.ts`                                                           | 慢失败不重试，80% 预算时进入压缩最终综合                               |
 
 ## Execution Notes
 
@@ -864,6 +1076,13 @@ H5 另行计划：正文抽取与 `focus` 片段、查询规划/gap query、Top 
   H4 的收益分别记录，不能混成一个“总提升”。
 - H4 先做基线和默认搜索/超时/提示词，不把正文抽取、查询规划、自动抓取、PDF/JS/OCR 或完整
   Runner 协议一起塞入；H5 另写计划并重新确认指标。
+- H4 当前收口统一使用 `H4-Task 7` 起的任务编号，不另起子阶段编号；方向调整时继续在
+  本文件内追加或修订 H4-Task。
+- Runner 是评测包装层，但评测路径必须使用与 TUI 相同的默认搜索装配、检索提示词、预算 profile 和超时链；
+  否则不能把 TUI 的收益写成 H4 的验证证据。
+- `MultiWebSearchClient.resolveBackendTimeout` 的 `min(input, backend)` 语义是显式后端上限，不要改成
+  input 无条件优先；应修正 Runner/共享工厂中硬编码的 5s 后端超时。
+- 先固定模型采样参数并重复运行，再做优化收益判断；单轮分数波动不能作为 H4 结论。
 - 搜索供应商选择必须由应用装配层完成；Core 不出现 `bocha`、`tavily`、`deepseek-search` 等
   供应商分支，也不把某个供应商的字段写进 Session/Evidence 公共契约。
 - `MultiWebSearchClient` 的 fallback 顺序和 `mode` 是产品配置，不是题面或数据集分支；如需调整顺序，

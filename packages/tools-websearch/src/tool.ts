@@ -26,6 +26,7 @@ import type {
 
 export const DEFAULT_WEBSEARCH_MAX_SNIPPET_BYTES = 480
 export const DEFAULT_WEBSEARCH_MAX_RESULT_BYTES = 6_144
+export const DEFAULT_WEBSEARCH_MAX_RESULTS = 8
 
 interface ProviderSearchResultItem {
   readonly title: string
@@ -86,7 +87,10 @@ export function createWebSearchTool(
       type: 'object',
       properties: {
         query: { type: 'string', description: 'The search query.' },
-        maxResults: { type: 'integer', description: 'Maximum results, between 1 and 10.' },
+        maxResults: {
+          type: 'integer',
+          description: 'Maximum results, between 1 and 10 (default 8).',
+        },
       },
       required: ['query'],
       additionalProperties: false,
@@ -105,10 +109,7 @@ export function createWebSearchTool(
           return createBudgetExhaustedToolResult(claim)
         }
       }
-      const maxResults =
-        typeof input.maxResults === 'number' && Number.isFinite(input.maxResults)
-          ? input.maxResults
-          : 5
+      const maxResults = resolveMaxResults(input.maxResults)
       const profileBudget = resolveToolProfileBudget(context?.runState?.budget.profile)
       const maxSnippetBytes = Math.min(
         configuredSnippetBytes ?? profileBudget.maxSearchSnippetBytes,
@@ -122,10 +123,18 @@ export function createWebSearchTool(
         query,
         maxResults,
         timeoutMs: profileBudget.maxSearchTimeoutMs,
+        ...(context?.signal === undefined ? {} : { signal: context.signal }),
       })
       return buildToolResult(output, maxSnippetBytes, maxResultBytes, context)
     },
   }
+}
+
+function resolveMaxResults(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isFinite(value)) {
+    return DEFAULT_WEBSEARCH_MAX_RESULTS
+  }
+  return Math.max(1, Math.min(10, Math.round(value)))
 }
 
 async function buildToolResult(

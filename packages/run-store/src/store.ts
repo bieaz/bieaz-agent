@@ -590,7 +590,8 @@ function isToolErrorCode(value: unknown): boolean {
     value === 'not-found' ||
     value === 'execution-error' ||
     value === 'artifact-error' ||
-    value === 'budget-exhausted'
+    value === 'budget-exhausted' ||
+    value === 'resource-limit'
   )
 }
 

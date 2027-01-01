@@ -3,8 +3,13 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { parseRunnerBudgetEnv } from '../../apps/runner/src/budget.js'
 import { parseRunnerResult } from '../../apps/runner/src/protocol.js'
 import { sanitizeText, sanitizeValue } from '../../apps/runner/src/redaction.js'
+import {
+  parseRunnerSamplingEnv,
+  type RunnerSamplingOptions,
+} from '../../apps/runner/src/sampling.js'
 import {
   evaluateAnswer,
   isSnapshotDriftRisk,
@@ -57,12 +62,14 @@ export interface LocalBenchOptions {
 export interface LocalBenchSummary extends BenchRunSummary {
   readonly label?: string
   readonly profile: 'default' | 'balanced' | 'high-recall'
+  readonly budgetProfile: 'balanced' | 'high-recall'
   readonly dataset?: unknown
   readonly runner: string
   readonly baseUrl: string
   readonly generatedAt: string
   readonly gitCommit?: string
   readonly gitDirtyFiles: readonly string[]
+  readonly sampling: RunnerSamplingOptions
 }
 
 export interface LocalBenchRun {
@@ -124,10 +131,13 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
 
   const invokeRunner = options.invokeRunner ?? spawnRunner
   const baseEnv = options.env ?? process.env
-  const childEnv: NodeJS.ProcessEnv =
-    options.profile === undefined
-      ? baseEnv
-      : { ...baseEnv, CRAWLER_AGENT_BUDGET_PROFILE: options.profile }
+  const sampling = parseRunnerSamplingEnv(baseEnv)
+  const baseRuntime = parseRunnerBudgetEnv(baseEnv)
+  const budgetProfile = options.profile ?? baseRuntime.budgetProfile
+  const childEnv: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    CRAWLER_AGENT_BUDGET_PROFILE: budgetProfile,
+  }
   const runnerCwd = options.runnerCwd ?? process.cwd()
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
   const results: RunCaseResult[] = []
@@ -225,6 +235,17 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
     const loadedH1Trace =
       contextRunTrace === undefined ? await loadRunStoreTrace(traceSourcePath) : undefined
     const runTrace = contextRunTrace ?? loadedH1Trace?.trace
+    const observedBudgetProfile = readBudgetProfile(runTrace)
+    if (observedBudgetProfile === undefined) {
+      throw new Error(
+        `case ${item.id}: trace did not report budget.profile (expected ${budgetProfile})`,
+      )
+    }
+    if (observedBudgetProfile !== budgetProfile) {
+      throw new Error(
+        `case ${item.id}: trace budget profile ${observedBudgetProfile} does not match requested profile ${budgetProfile}`,
+      )
+    }
     const h1TracePath =
       loadedH1Trace === undefined ? undefined : join(h1TracesDirectory, `${item.id}.json`)
     if (loadedH1Trace !== undefined && h1TracePath !== undefined) {
@@ -237,6 +258,7 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
     }
     const status = normalizeStatus(runTrace?.status, invocation.exitCode)
     const usage = extractUsage(runTrace)
+    const searchStats = extractSearchStats(runTrace)
     const answer = sanitizeText(parsed.answer, options.apiKey)
     const mechanical = evaluateAnswer(item.id, answer, goldById.get(item.id)!)
     const driftRisk = isSnapshotDriftRisk(item.as_of, snapshotDate, runDate)
@@ -248,6 +270,8 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
       wallTimeMs: invocation.wallTimeMs,
       answer,
       toolCalls: arrayLength(runTrace?.toolCalls),
+      searchToolCalls: searchStats.searchToolCalls,
+      searchNonEmpty: searchStats.searchNonEmpty,
       providerAttempts: arrayLength(runTrace?.providerAttempts),
       tokenUsageStatus: usage.status,
       ...(usage.usage === undefined ? {} : { usage: usage.usage }),
@@ -255,11 +279,7 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
       ...(snapshotDate === undefined || item.as_of === null
         ? {}
         : { snapshotDate, runDate, snapshotDriftRisk: driftRisk }),
-      ...(runTrace !== undefined &&
-      isRecord(runTrace.budget) &&
-      typeof runTrace.budget.profile === 'string'
-        ? { budgetProfile: runTrace.budget.profile }
-        : {}),
+      budgetProfile: observedBudgetProfile,
       tracePath,
       traceOriginalPath,
       ...(h1TracePath === undefined ? {} : { h1TracePath }),
@@ -282,12 +302,14 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
     ...summarizeRunResults(results),
     ...(options.label === undefined ? {} : { label: options.label }),
     profile: options.profile ?? 'default',
+    budgetProfile,
     ...(dataset === undefined ? {} : { dataset }),
     runner: options.runner,
     baseUrl: options.baseUrl,
     generatedAt,
     ...(gitInfo.commit === undefined ? {} : { gitCommit: gitInfo.commit }),
     gitDirtyFiles: gitInfo.dirtyFiles,
+    sampling,
   }
   await writeFile(summaryPath, `${JSON.stringify(summary, null, 2)}\n`, 'utf8')
   return { resultsPath, summaryPath, results, summary }
@@ -401,6 +423,18 @@ async function readGitMetadata(cwd: string): Promise<{
   }
 }
 
+function readBudgetProfile(
+  runTrace: Readonly<Record<string, unknown>> | undefined,
+): 'balanced' | 'high-recall' | undefined {
+  const budget = runTrace?.budget
+  if (!isRecord(budget)) {
+    return undefined
+  }
+  return budget.profile === 'balanced' || budget.profile === 'high-recall'
+    ? budget.profile
+    : undefined
+}
+
 function extractUsage(runTrace: Readonly<Record<string, unknown>> | undefined): {
   readonly status: 'reported' | 'not-reported'
   readonly usage?: TokenUsage
@@ -423,6 +457,28 @@ function extractUsage(runTrace: Readonly<Record<string, unknown>> | undefined): 
     usage.totalTokens = observation.usage.totalTokens
   }
   return { status: 'reported', ...(Object.keys(usage).length === 0 ? {} : { usage }) }
+}
+
+function extractSearchStats(runTrace: Readonly<Record<string, unknown>> | undefined): {
+  readonly searchToolCalls: number
+  readonly searchNonEmpty: boolean
+} {
+  const traceToolCalls = Array.isArray(runTrace?.toolCalls) ? runTrace.toolCalls : []
+  const searchCalls = traceToolCalls.filter(
+    (toolCall) => isRecord(toolCall) && toolCall.name === 'websearch',
+  )
+  return {
+    searchToolCalls: searchCalls.length,
+    searchNonEmpty: searchCalls.some((toolCall) => {
+      if (!isRecord(toolCall) || !isRecord(toolCall.diagnostics)) {
+        return false
+      }
+      const recall = toolCall.diagnostics.recall
+      return (
+        isRecord(recall) && typeof recall.retainedCount === 'number' && recall.retainedCount > 0
+      )
+    }),
+  }
 }
 
 function normalizeStatus(

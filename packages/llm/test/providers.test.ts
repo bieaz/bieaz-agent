@@ -143,6 +143,40 @@ describe('providers', () => {
     await expect(provider.request({ messages: [], tools: [] })).rejects.toThrow('network failed')
   })
 
+  it('DeepSeek provider only sends sampling parameters when explicitly configured', async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ choices: [{ message: { content: 'ok' } }] }), {
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
+    const defaultProvider = new DeepSeekProvider({ apiKey: 'test-key', fetchImpl })
+    await defaultProvider.request({ messages: [], tools: [] })
+
+    const defaultBody = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as Record<
+      string,
+      unknown
+    >
+    expect(defaultBody).not.toHaveProperty('temperature')
+    expect(defaultBody).not.toHaveProperty('top_p')
+    expect(defaultBody).not.toHaveProperty('seed')
+
+    const configuredProvider = new DeepSeekProvider({
+      apiKey: 'test-key',
+      fetchImpl,
+      temperature: 0,
+      topP: 0.85,
+      seed: 42,
+    })
+    await configuredProvider.request({ messages: [], tools: [] })
+
+    const configuredBody = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body)) as Record<
+      string,
+      unknown
+    >
+    expect(configuredBody).toMatchObject({ temperature: 0, top_p: 0.85, seed: 42 })
+  })
+
   it('DeepSeek provider reports malformed responses as a diagnostic error', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(
       new Response(JSON.stringify({ choices: [] }), {

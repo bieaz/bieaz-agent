@@ -5,6 +5,10 @@ export interface WebSearchInput {
   readonly query: string
   readonly maxResults?: number
   readonly timeoutMs?: number
+  readonly signal?: AbortSignal
+  readonly topic?: 'general' | 'news'
+  readonly timeRange?: 'day' | 'week' | 'month' | 'year'
+  readonly searchDepth?: 'basic' | 'advanced'
 }
 
 export interface WebSearchResultItem {

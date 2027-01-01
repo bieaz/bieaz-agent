@@ -49,6 +49,7 @@ export type ToolErrorCode =
   | 'execution-error'
   | 'artifact-error'
   | 'budget-exhausted'
+  | 'resource-limit'
 
 export type ToolTerminationReason =
   | 'completed'
@@ -116,6 +117,20 @@ export interface ToolBudgetExhausted {
   readonly used: number
 }
 
+export interface ExtractAttemptLimits {
+  readonly maxCalls: number
+  readonly maxCallsPerSnapshot: number
+}
+
+export type ExtractAttemptClaim =
+  | { readonly status: 'allowed' }
+  | {
+      readonly status: 'budget-exhausted'
+      readonly scope: 'run' | 'snapshot'
+      readonly limit: number
+      readonly used: number
+    }
+
 export type ToolRunClaim =
   | { readonly status: 'allowed' }
   | {
@@ -143,6 +158,7 @@ export interface ToolRunState {
   claimFetch(url: string): ToolRunClaim
   releaseFetchClaim(url: string): boolean
   claimExtract(queryKey: string): ToolRunClaim
+  claimExtractAttempt(snapshotId: string, limits: ExtractAttemptLimits): ExtractAttemptClaim
   recordRedirects(count: number): ToolRunClaim
   checkBudget(resource: RunBudgetResource): ToolRunClaim
   consumeContext(bytes: number, tokens: number): ToolRunClaim

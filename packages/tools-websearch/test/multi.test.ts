@@ -234,6 +234,63 @@ describe('multi websearch client', () => {
     expect(output.failures).toEqual(['slow: slow timed out'])
   })
 
+  it('defaults each backend timeout to 15 seconds and forwards the effective timeout', async () => {
+    let observedTimeoutMs: number | undefined
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'capture',
+          client: {
+            async search(input) {
+              observedTimeoutMs = input.timeoutMs
+              return { provider: 'capture', query: input.query, results: [] }
+            },
+          },
+        },
+      ],
+      failurePolicy: 'ignore',
+    })
+
+    await client.search({ query: 'default timeout' })
+
+    expect(observedTimeoutMs).toBe(15_000)
+  })
+
+  it('aborts the underlying backend request when the backend timeout fires', async () => {
+    let observedSignal: AbortSignal | undefined
+    let aborted = false
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'slow',
+          timeoutMs: 5,
+          client: {
+            search(input) {
+              observedSignal = input.signal
+              return new Promise((_resolve, reject) => {
+                input.signal?.addEventListener(
+                  'abort',
+                  () => {
+                    aborted = true
+                    reject(new Error('backend aborted'))
+                  },
+                  { once: true },
+                )
+              })
+            },
+          },
+        },
+      ],
+      failurePolicy: 'ignore',
+    })
+
+    const output = await client.search({ query: 'slow backend' })
+
+    expect(output.results).toEqual([])
+    expect(aborted).toBe(true)
+    expect(observedSignal?.aborted).toBe(true)
+  })
+
   it('records per-backend diagnostics and search recall without changing result order', async () => {
     const client = new MultiWebSearchClient({
       backends: [
@@ -561,5 +618,207 @@ describe('multi websearch source ranking', () => {
     expect(sameDomainSecond!.sourceIndependence).toBeLessThan(independent!.sourceIndependence!)
     expect(blocked!.quality).toBe('captcha')
     expect(independent!.rankingReasons).not.toContain('preferred-domain')
+  })
+})
+
+describe('multi websearch fallback mode', () => {
+  function trackingBackend(
+    name: string,
+    results: WebSearchResultItem[],
+    calls: string[],
+    delayMs = 0,
+  ): WebSearchClient {
+    return {
+      async search(input) {
+        calls.push(name)
+        if (delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, delayMs))
+        }
+        return { provider: name, query: input.query, results }
+      },
+    }
+  }
+
+  it('stops at the first non-empty backend and marks later backends skipped', async () => {
+    const calls: string[] = []
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'primary',
+          client: trackingBackend('primary', [result('https://primary.example/1')], calls),
+        },
+        {
+          name: 'secondary',
+          client: trackingBackend('secondary', [result('https://secondary.example/1')], calls),
+        },
+      ],
+      mode: 'fallback',
+      maxResults: 3,
+    })
+
+    const output = await client.search({ query: 'fallback' })
+
+    expect(calls).toEqual(['primary'])
+    expect(output.results.map((item) => item.url)).toEqual(['https://primary.example/1'])
+    expect(output.diagnostics?.backends).toEqual([
+      expect.objectContaining({ name: 'primary', status: 'succeeded' }),
+      expect.objectContaining({ name: 'secondary', status: 'skipped' }),
+    ])
+  })
+
+  it('continues after an empty primary backend', async () => {
+    const calls: string[] = []
+    const client = new MultiWebSearchClient({
+      backends: [
+        { name: 'empty', client: trackingBackend('empty', [], calls) },
+        {
+          name: 'next',
+          client: trackingBackend('next', [result('https://next.example/1')], calls),
+        },
+      ],
+      mode: 'fallback',
+      maxResults: 3,
+    })
+
+    const output = await client.search({ query: 'empty fallback' })
+
+    expect(calls).toEqual(['empty', 'next'])
+    expect(output.results.map((item) => item.url)).toEqual(['https://next.example/1'])
+    expect(output.diagnostics?.backends.map((backend) => backend.status)).toEqual([
+      'empty',
+      'succeeded',
+    ])
+    expect(output.failures).toContain('empty: no results')
+  })
+
+  it('continues after a timed-out or failed primary backend', async () => {
+    const timeoutCalls: string[] = []
+    const timeoutClient = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'slow',
+          timeoutMs: 1,
+          client: trackingBackend('slow', [result('https://slow.example/1')], timeoutCalls, 20),
+        },
+        {
+          name: 'next',
+          client: trackingBackend('next', [result('https://next.example/1')], timeoutCalls),
+        },
+      ],
+      mode: 'fallback',
+      maxResults: 3,
+    })
+    const timedOut = await timeoutClient.search({ query: 'timeout fallback' })
+    expect(timeoutCalls).toEqual(['slow', 'next'])
+    expect(timedOut.results.map((item) => item.url)).toEqual(['https://next.example/1'])
+    expect(timedOut.diagnostics?.backends.map((backend) => backend.status)).toEqual([
+      'timeout',
+      'succeeded',
+    ])
+
+    const failureCalls: string[] = []
+    const failureClient = new MultiWebSearchClient({
+      backends: [
+        { name: 'broken', client: failingBackend('broken', 'network down') },
+        {
+          name: 'next',
+          client: trackingBackend('next', [result('https://next.example/2')], failureCalls),
+        },
+      ],
+      mode: 'fallback',
+      maxResults: 3,
+    })
+    const failed = await failureClient.search({ query: 'failure fallback' })
+    expect(failureCalls).toEqual(['next'])
+    expect(failed.results.map((item) => item.url)).toEqual(['https://next.example/2'])
+    expect(failed.diagnostics?.backends.map((backend) => backend.status)).toEqual([
+      'failed',
+      'succeeded',
+    ])
+  })
+
+  it('returns structured failures and diagnostics when every backend fails', async () => {
+    const client = new MultiWebSearchClient({
+      backends: [
+        { name: 'a', client: failingBackend('a', 'a failed') },
+        { name: 'b', client: failingBackend('b', 'b failed') },
+      ],
+      mode: 'fallback',
+    })
+
+    const output = await client.search({ query: 'all failed' })
+
+    expect(output.results).toEqual([])
+    expect(output.failures).toEqual(['a: a failed', 'b: b failed'])
+    expect(output.diagnostics?.backends.map((backend) => backend.status)).toEqual([
+      'failed',
+      'failed',
+    ])
+    expect(output.diagnostics?.fallback).toBe('all-backends-failed')
+  })
+
+  it('returns empty-results diagnostics when every fallback backend is empty', async () => {
+    const calls: string[] = []
+    const client = new MultiWebSearchClient({
+      backends: [
+        { name: 'a', client: trackingBackend('a', [], calls) },
+        { name: 'b', client: trackingBackend('b', [], calls) },
+      ],
+      mode: 'fallback',
+    })
+
+    const output = await client.search({ query: 'all empty' })
+
+    expect(calls).toEqual(['a', 'b'])
+    expect(output.results).toEqual([])
+    expect(output.failures).toEqual(['a: no results', 'b: no results'])
+    expect(output.diagnostics?.fallback).toBe('empty-results')
+  })
+
+  it('keeps fanout fusion behavior unchanged when mode is fanout', async () => {
+    const calls: string[] = []
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'a',
+          client: trackingBackend('a', [result('https://a.example/1')], calls),
+        },
+        {
+          name: 'b',
+          client: trackingBackend('b', [result('https://b.example/1')], calls),
+        },
+      ],
+      mode: 'fanout',
+      strategy: 'order',
+      maxResults: 3,
+    })
+
+    const output = await client.search({ query: 'fanout' })
+
+    expect(calls).toEqual(['a', 'b'])
+    expect(output.results.map((item) => item.url)).toEqual([
+      'https://a.example/1',
+      'https://b.example/1',
+    ])
+  })
+
+  it('does not let a failed backend weight suppress the fallback winner results', async () => {
+    const client = new MultiWebSearchClient({
+      backends: [
+        { name: 'failed', weight: 9, client: failingBackend('failed', 'network down') },
+        {
+          name: 'winner',
+          weight: 1,
+          client: backend('winner', [result('https://winner.example/1')]),
+        },
+      ],
+      mode: 'fallback',
+      strategy: 'weighted',
+      maxResults: 1,
+    })
+
+    const output = await client.search({ query: 'weighted fallback' })
+
+    expect(output.results.map((item) => item.url)).toEqual(['https://winner.example/1'])
   })
 })

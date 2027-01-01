@@ -144,6 +144,41 @@ describe('WebFetchClient', () => {
     expect(outcome).toMatchObject({ code: 'timeout' })
   })
 
+  it('uses a 15 second default timeout and aborts the fetch', async () => {
+    vi.useFakeTimers()
+    let observedSignal: AbortSignal | undefined
+    const fetchImpl = vi.fn(
+      (_input: unknown, init?: { readonly signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          observedSignal = init?.signal
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('The operation was aborted.', 'AbortError')),
+            { once: true },
+          )
+        }),
+    )
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    let outcome: unknown = 'pending'
+    const promise = client.fetchPage({ url: 'https://example.com/' }).then(
+      () => {
+        outcome = 'resolved'
+      },
+      (error: unknown) => {
+        outcome = error
+      },
+    )
+
+    await vi.advanceTimersByTimeAsync(14_999)
+    expect(outcome).toBe('pending')
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(outcome).toBeInstanceOf(WebFetchError)
+    expect(outcome).toMatchObject({ code: 'timeout' })
+    expect(observedSignal?.aborted).toBe(true)
+    await promise
+  })
+
   it('runs the request guard before DNS on every redirect hop', async () => {
     const resolveHostname = vi.fn(publicDns)
     const fetchImpl = vi

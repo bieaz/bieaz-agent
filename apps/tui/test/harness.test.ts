@@ -137,4 +137,40 @@ describe('TUI harness', () => {
       await harness.dispose()
     }
   })
+
+  it('injects the generic retrieval prompt into the first model request', async () => {
+    const runsDir = await createTemporaryDirectory()
+    const prompts: string[] = []
+    const harness = await createTuiHarness({
+      provider: {
+        async request(request) {
+          const systemMessage = request.messages.find((message) => message.role === 'system')
+          if (systemMessage?.role === 'system') {
+            prompts.push(systemMessage.content)
+          }
+          return { type: 'final', content: 'answer' }
+        },
+      },
+      searchClient,
+      runsDir,
+    })
+
+    try {
+      await harness.run('find and verify a fact')
+    } finally {
+      await harness.dispose()
+    }
+
+    expect(prompts).toHaveLength(1)
+    const prompt = prompts[0]?.toLowerCase() ?? ''
+    expect(prompt).toContain('only evidence returned by tools')
+    expect(prompt).toContain('summaries are leads')
+    expect(prompt).toContain('original source')
+    expect(prompt).toContain('first sentence')
+    expect(prompt).toContain('do not invent')
+    expect(prompt).toContain('language, format, units')
+    expect(prompt).toContain('insufficient')
+    expect(prompt).toContain('identical search query')
+    expect(prompt).toContain('remaining budget')
+  })
 })

@@ -5,6 +5,7 @@ import {
   createRecallObservation,
   estimateTextTokens,
   resolveToolProfileBudget,
+  type ExtractAttemptClaim,
   type RecallObservation,
   type ToolDefinition,
   type ToolExecutionContext,
@@ -26,10 +27,17 @@ import {
 import { parseLinks } from './parse.js'
 import { extractEmbeddedJsonBlocks } from './embedded-json.js'
 import type { EmbeddedJsonKind } from './embedded-json.js'
-import { extractStructuredRange, findTextOccurrences } from './range-extraction.js'
+import {
+  buildCompactSearchIndex,
+  extractStructuredRange,
+  findTextOccurrences,
+} from './range-extraction.js'
+import type { CompactSearchIndex } from './range-extraction.js'
 import type {
   StructuredRangeExtractionInput,
   StructuredRangeExtractionResult,
+  StructuredRecoveryOutlineItem,
+  StructuredRecoveryRangeHint,
 } from './range-extraction.js'
 import { PageSnapshotCache } from './page-snapshot.js'
 import type { PageSnapshot } from './page-snapshot.js'
@@ -49,6 +57,11 @@ const MAX_NAVIGATION_TEXT_BYTES = 80
 const DEFAULT_FIND_MATCHES = 5
 const MAX_FIND_MATCHES = 10
 const MAX_FIND_PREVIEW_BYTES = 160
+const MAX_RECOVERY_HEADINGS = 20
+const MAX_RECOVERY_OUTLINE = 12
+const LARGE_SNAPSHOT_SEGMENT_THRESHOLD = 12
+const MAX_AUTO_RETRY_ATTEMPT_MS = 2_000
+const COMPACT_INDEX_CACHE = new WeakMap<PageSnapshot, CompactSearchIndex>()
 
 export interface FetchPageToolOptions {
   readonly snapshotCache?: PageSnapshotCache
@@ -126,54 +139,75 @@ export function createFetchPageTool(
           ? Math.max(1, Math.floor(input.maxBytes))
           : defaultSoftMaxBytes
 
-      let snapshot: PageSnapshot
-      try {
-        snapshot = await snapshotCache.getOrFetch(
-          {
-            url,
-            maxBytes: softMaxBytes,
-            allowPartial: true,
-            timeoutMs: fetchTimeoutMs,
-            ...(maxRedirects === undefined ? {} : { maxRedirects }),
-          },
-          (request) =>
-            client.fetchPage({
-              url: request.url,
-              ...(request.maxBytes === undefined ? {} : { softMaxBytes: request.maxBytes }),
+      let snapshot: PageSnapshot | undefined
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const attemptStartedAt = performance.now()
+        try {
+          snapshot = await snapshotCache.getOrFetch(
+            {
+              url,
+              maxBytes: softMaxBytes,
               allowPartial: true,
-              timeoutMs: request.timeoutMs ?? fetchTimeoutMs,
-              ...(request.maxRedirects === undefined ? {} : { maxRedirects: request.maxRedirects }),
-            }),
-        )
-      } catch (error) {
-        if (
-          runState !== undefined &&
-          error instanceof WebFetchError &&
-          error.code === 'too-many-redirects'
-        ) {
-          return createBudgetExhaustedToolResult({
-            status: 'budget-exhausted',
-            resource: 'maxRedirects',
-            limit: runState.budget.limits.maxRedirects,
-            used: runState.budget.limits.maxRedirects,
-          })
-        }
-        if (error instanceof WebFetchError) {
-          const classification = classifyWebFetchFailure(error.code, error.diagnostics?.statusCode)
-          const failure: RememberedFetchFailure = {
-            code: error.code,
-            ...(error.diagnostics?.statusCode === undefined
-              ? {}
-              : { statusCode: error.diagnostics.statusCode }),
-            ...classification,
+              timeoutMs: fetchTimeoutMs,
+              ...(maxRedirects === undefined ? {} : { maxRedirects }),
+            },
+            (request) =>
+              client.fetchPage({
+                url: request.url,
+                ...(request.maxBytes === undefined ? {} : { softMaxBytes: request.maxBytes }),
+                allowPartial: true,
+                timeoutMs: request.timeoutMs ?? fetchTimeoutMs,
+                ...(request.maxRedirects === undefined
+                  ? {}
+                  : { maxRedirects: request.maxRedirects }),
+              }),
+          )
+          break
+        } catch (error) {
+          if (
+            runState !== undefined &&
+            error instanceof WebFetchError &&
+            error.code === 'too-many-redirects'
+          ) {
+            return createBudgetExhaustedToolResult({
+              status: 'budget-exhausted',
+              resource: 'maxRedirects',
+              limit: runState.budget.limits.maxRedirects,
+              used: runState.budget.limits.maxRedirects,
+            })
           }
-          if (classification.retryable) {
-            runState?.releaseFetchClaim(url)
+          if (error instanceof WebFetchError) {
+            const attemptDurationMs = Math.max(0, performance.now() - attemptStartedAt)
+            const classification = classifyWebFetchFailure(
+              error.code,
+              error.diagnostics?.statusCode,
+            )
+            if (
+              attempt === 0 &&
+              classification.retryable &&
+              attemptDurationMs <= MAX_AUTO_RETRY_ATTEMPT_MS &&
+              shouldAutoRetryFetch(runState, context?.signal)
+            ) {
+              continue
+            }
+            const failure: RememberedFetchFailure = {
+              code: error.code,
+              ...(error.diagnostics?.statusCode === undefined
+                ? {}
+                : { statusCode: error.diagnostics.statusCode }),
+              ...classification,
+            }
+            if (classification.retryable) {
+              runState?.releaseFetchClaim(url)
+            }
+            rememberDeterministicFailure(runState, url, failure)
+            return webFetchFailureToolResult(failure, error.message, error.diagnostics)
           }
-          rememberDeterministicFailure(runState, url, failure)
-          return webFetchFailureToolResult(failure, error.message, error.diagnostics)
+          throw error
         }
-        throw error
+      }
+      if (snapshot === undefined) {
+        throw new Error('fetch_page did not produce a snapshot')
       }
 
       if (runState !== undefined) {
@@ -553,6 +587,16 @@ function resolveFetchTimeout(
   return candidates.length === 0 ? 10_000 : Math.min(...candidates)
 }
 
+function shouldAutoRetryFetch(
+  runState: ToolExecutionContext['runState'],
+  signal: AbortSignal | undefined,
+): boolean {
+  if (runState === undefined || signal?.aborted === true) {
+    return false
+  }
+  return runState.remainingWallTimeMs() > 5_000
+}
+
 export function createParseLinksTool(snapshotCache?: PageSnapshotCache): ToolDefinition {
   return {
     name: 'parse_links',
@@ -784,6 +828,14 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
         }
         if (claim.status === 'budget-exhausted') {
           return createBudgetExhaustedToolResult(claim)
+        }
+        const profileBudget = resolveToolProfileBudget(context.runState.budget.profile)
+        const attempt = context.runState.claimExtractAttempt(extractSourceIdentity(resolved), {
+          maxCalls: profileBudget.maxExtractCalls,
+          maxCallsPerSnapshot: profileBudget.maxExtractCallsPerSnapshot,
+        })
+        if (attempt.status === 'budget-exhausted') {
+          return extractBudgetExhaustedToolResult(attempt, baseDiagnostics)
         }
       }
 
@@ -1067,6 +1119,12 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
         ...(anchor === undefined ? {} : { anchor }),
       })
       if (!result.matched) {
+        const recovery = buildRecoveryHints(
+          resolved,
+          snapshotCache,
+          resolved.structuredText ?? resolved.rawContent ?? '',
+          resolved.contentKind ?? 'html',
+        )
         return structuredExtractionError(
           {
             matched: false,
@@ -1080,6 +1138,12 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
             ...(result.availableAnchors === undefined
               ? {}
               : { availableAnchors: result.availableAnchors }),
+            ...(recovery.outline.length === 0 ? {} : { outline: recovery.outline }),
+            ...(recovery.ranges.length === 0 ? {} : { ranges: recovery.ranges }),
+            ...(resolved.snapshotId === undefined
+              ? {}
+              : { recoveryRef: `snapshot:${resolved.snapshotId}#index` }),
+            actionHint: selectorFailureActionHint(recovery.prefersOutline),
           },
           result.reason === 'invalid-selector' ? 'invalid-input' : 'not-found',
           baseDiagnostics,
@@ -1138,27 +1202,23 @@ function findSnapshotMatches(
     )
   }
 
-  const occurrences = findTextOccurrences(text, query, maxMatches + 1)
+  const snapshot =
+    resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId)
+  const compactIndex = compactIndexForSnapshot(snapshot, text)
+  const occurrences = findTextOccurrences(text, query, maxMatches + 1, compactIndex)
   if (occurrences.length === 0) {
-    const snapshot =
-      resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId)
-    const headings =
-      snapshot === undefined
-        ? []
-        : uniqueStrings(
-            snapshot.segmentIndex.segments
-              .filter((segment) => segment.kind === 'heading' && segment.preview !== undefined)
-              .map((segment) => segment.preview as string),
-          ).slice(0, 20)
+    const recovery = buildRecoveryHints(resolved, snapshotCache, text, contentKind, snapshot)
     return structuredExtractionError(
       {
         matched: false,
         reason: 'find-no-match',
         contentKind,
         query,
-        ...(headings.length === 0 ? {} : { availableHeadings: headings }),
-        actionHint:
-          'Use a shorter normalized text fragment or one of the available heading previews.',
+        ...(recovery.headings.length === 0 ? {} : { availableHeadings: recovery.headings }),
+        ...(recovery.outline.length === 0 ? {} : { outline: recovery.outline }),
+        ...(recovery.ranges.length === 0 ? {} : { ranges: recovery.ranges }),
+        ...(snapshot === undefined ? {} : { recoveryRef: `snapshot:${snapshot.snapshotId}#index` }),
+        actionHint: findFailureActionHint(recovery.prefersOutline),
       },
       'not-found',
       baseDiagnostics,
@@ -1168,7 +1228,9 @@ function findSnapshotMatches(
   const totalBytes = Buffer.byteLength(text, 'utf8')
   const recoveryPrefix = extractRecoveryPrefix(resolved)
   const headingSpans =
-    contentKind === 'html' ? buildHeadingSpans(text, resolved.snapshotId, snapshotCache) : []
+    contentKind === 'html'
+      ? buildHeadingSpans(text, resolved.snapshotId, snapshotCache, compactIndex)
+      : []
   const candidates: SnapshotFindMatch[] = occurrences.slice(0, maxMatches).map((occurrence) => {
     const startByte = Buffer.byteLength(text.slice(0, occurrence.index), 'utf8')
     const endByte = Math.min(
@@ -1238,6 +1300,7 @@ function buildHeadingSpans(
   text: string,
   snapshotId: string | undefined,
   snapshotCache: PageSnapshotCache | undefined,
+  compactIndex?: CompactSearchIndex,
 ): readonly HeadingSpan[] {
   const snapshot = snapshotId === undefined ? undefined : snapshotCache?.get(snapshotId)
   if (snapshot === undefined) {
@@ -1247,7 +1310,7 @@ function buildHeadingSpans(
     if (segment.kind !== 'heading' || segment.preview === undefined) {
       return []
     }
-    const occurrence = findTextOccurrences(text, segment.preview, 1)[0]
+    const occurrence = findTextOccurrences(text, segment.preview, 1, compactIndex)[0]
     if (occurrence === undefined) {
       return []
     }
@@ -1547,6 +1610,11 @@ function buildStructuredExtractionToolResult(
     ...(final.recoveryRef === undefined ? {} : { recoveryRef: final.recoveryRef }),
     ...(final.nextRecoveryRef === undefined ? {} : { nextRecoveryRef: final.nextRecoveryRef }),
     ...(final.available === undefined ? {} : { available: final.available }),
+    ...(final.availableHeadings === undefined
+      ? {}
+      : { availableHeadings: final.availableHeadings }),
+    ...(final.outline === undefined ? {} : { outline: final.outline }),
+    ...(final.ranges === undefined ? {} : { ranges: final.ranges }),
     ...(final.actionHint === undefined ? {} : { actionHint: final.actionHint }),
   }
 
@@ -1593,16 +1661,39 @@ function extractStructuredRangeWithinBudget(
   return extracted
 }
 
-function enrichStructuredExtractionFailure(
-  extracted: StructuredRangeExtractionResult,
+interface RecoveryHints {
+  readonly headings: readonly string[]
+  readonly outline: readonly StructuredRecoveryOutlineItem[]
+  readonly ranges: readonly StructuredRecoveryRangeHint[]
+  readonly prefersOutline: boolean
+}
+
+function compactIndexForSnapshot(
+  snapshot: PageSnapshot | undefined,
+  text: string,
+): CompactSearchIndex {
+  if (snapshot === undefined) {
+    return buildCompactSearchIndex(text)
+  }
+  const cached = COMPACT_INDEX_CACHE.get(snapshot)
+  if (cached !== undefined) {
+    return cached
+  }
+  const index = buildCompactSearchIndex(text)
+  COMPACT_INDEX_CACHE.set(snapshot, index)
+  return index
+}
+
+function buildRecoveryHints(
   resolved: ResolvedSnapshotInput,
   snapshotCache: PageSnapshotCache | undefined,
-): StructuredRangeExtractionResult {
-  if (extracted.matched || extracted.reason !== 'keyword-no-match') {
-    return extracted
-  }
+  fallbackText: string,
+  contentKind: WebFetchContentKind,
+  snapshotOverride?: PageSnapshot,
+): RecoveryHints {
   const snapshot =
-    resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId)
+    snapshotOverride ??
+    (resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId))
   const headings =
     snapshot === undefined
       ? []
@@ -1610,17 +1701,126 @@ function enrichStructuredExtractionFailure(
           snapshot.segmentIndex.segments
             .filter((segment) => segment.kind === 'heading' && segment.preview !== undefined)
             .map((segment) => segment.preview as string),
-        ).slice(0, 20)
+        ).slice(0, MAX_RECOVERY_HEADINGS)
+  const outline =
+    snapshot === undefined
+      ? []
+      : snapshot.segmentIndex.segments.slice(0, MAX_RECOVERY_OUTLINE).map((segment) => ({
+          id: segment.id,
+          kind: segment.kind,
+          ...(segment.preview === undefined ? {} : { preview: segment.preview }),
+          byteStart: segment.byteStart,
+          byteEnd: segment.byteEnd,
+          recoveryRef: segment.recoveryRef,
+        }))
+  const rangeText =
+    contentKind === 'html'
+      ? (resolved.structuredText ?? fallbackText)
+      : (resolved.rawContent ?? resolved.structuredText ?? fallbackText)
+  const ranges = buildAvailableRanges(rangeText, contentKind)
+  const prefersOutline =
+    snapshot !== undefined &&
+    (snapshot.partial === true ||
+      snapshot.segmentIndex.segments.length > LARGE_SNAPSHOT_SEGMENT_THRESHOLD)
+  return { headings, outline, ranges, prefersOutline }
+}
+
+function buildAvailableRanges(
+  rawContent: string,
+  contentKind: WebFetchContentKind,
+): readonly StructuredRecoveryRangeHint[] {
+  if (contentKind === 'json') {
+    try {
+      const parsed: unknown = JSON.parse(rawContent)
+      if (Array.isArray(parsed)) {
+        return [{ unit: 'items', start: 0, end: parsed.length, total: parsed.length }]
+      }
+    } catch {
+      return []
+    }
+    return []
+  }
+  const totalLines = rawContent.length === 0 ? 0 : rawContent.split('\n').length
+  if (contentKind === 'csv') {
+    return totalLines === 0 ? [] : [{ unit: 'rows', start: 1, end: totalLines, total: totalLines }]
+  }
+  const totalBytes = Buffer.byteLength(rawContent, 'utf8')
+  return [
+    { unit: 'bytes', start: 0, end: totalBytes, total: totalBytes },
+    ...(totalLines === 0
+      ? []
+      : [{ unit: 'lines' as const, start: 1, end: totalLines, total: totalLines }]),
+  ]
+}
+
+function findFailureActionHint(prefersOutline: boolean): string {
+  return prefersOutline
+    ? 'No matching text was found. Use the outline or a segment recoveryRef to read a smaller section, then retry with a shorter normalized fragment or one of the available heading previews.'
+    : 'No matching text was found. Try a shorter normalized fragment or one of the available heading previews, or use lineStart/lineEnd or byteStart/byteEnd.'
+}
+
+function selectorFailureActionHint(prefersOutline: boolean): string {
+  return prefersOutline
+    ? 'The selector or heading did not match. Use the outline or a segment recoveryRef to read a smaller section, or retry with one of the available headings/anchors.'
+    : 'The selector or heading did not match. Use one of the available headings/anchors, or read a smaller range with lineStart/lineEnd or byteStart/byteEnd.'
+}
+
+function structuredFailureActionHint(
+  reason: StructuredRangeExtractionResult['reason'],
+  prefersOutline: boolean,
+): string {
+  switch (reason) {
+    case 'keyword-no-match':
+      return prefersOutline
+        ? 'Keyword did not match. Use the outline or a segment recoveryRef to choose a smaller section, then retry with a heading or a shorter, more distinctive keyword.'
+        : 'Keyword did not match the extracted visible text. Try one of the available heading previews with heading, or use lineStart/lineEnd or byteStart/byteEnd.'
+    case 'line-range-out-of-bounds':
+    case 'byte-range-out-of-bounds':
+    case 'row-range-out-of-bounds':
+    case 'item-range-out-of-bounds':
+      return 'The requested range is outside the available content. Retry within the returned ranges hints, or use a heading/outline segment to read a smaller section.'
+    case 'invalid-range':
+      return 'The requested range is invalid for this content kind. Use the returned ranges or outline hints instead of guessing.'
+    case 'json-path-no-match':
+    case 'xml-path-no-match':
+      return 'The requested path did not match. Choose one of the returned available keys or path previews instead of guessing.'
+    case 'invalid-path':
+      return 'The requested path is invalid for this content kind. Use the returned available keys or headings hints.'
+    case 'empty-extraction':
+      return 'No extractable text was found in this target. Use the outline or fetch a different source.'
+    case undefined:
+      return 'Use the available headings, outline, or ranges hints to choose a smaller extraction target.'
+  }
+}
+
+function enrichStructuredExtractionFailure(
+  extracted: StructuredRangeExtractionResult,
+  resolved: ResolvedSnapshotInput,
+  snapshotCache: PageSnapshotCache | undefined,
+): StructuredRangeExtractionResult {
+  if (extracted.matched) {
+    return extracted
+  }
+  const contentKind = resolved.contentKind ?? extracted.contentKind
+  const fallbackText =
+    contentKind === 'html'
+      ? (resolved.structuredText ?? resolved.rawContent ?? '')
+      : (resolved.rawContent ?? resolved.structuredText ?? '')
+  const hints = buildRecoveryHints(resolved, snapshotCache, fallbackText, contentKind)
   return {
     ...extracted,
-    ...(headings.length === 0 ? {} : { available: headings }),
+    ...(hints.headings.length === 0 ? {} : { availableHeadings: hints.headings }),
+    ...(extracted.reason === 'keyword-no-match' &&
+    extracted.available === undefined &&
+    hints.headings.length > 0
+      ? { available: hints.headings }
+      : {}),
+    ...(hints.outline.length === 0 ? {} : { outline: hints.outline }),
+    ...(hints.ranges.length === 0 ? {} : { ranges: hints.ranges }),
     ...(resolved.snapshotId === undefined
       ? {}
       : { recoveryRef: `snapshot:${resolved.snapshotId}#index` }),
-    actionHint:
-      headings.length === 0
-        ? 'Keyword did not match the extracted visible text. Try a shorter or more distinctive keyword, or use lineStart/lineEnd or byteStart/byteEnd.'
-        : 'Keyword did not match the extracted visible text. Try one of the available heading previews with heading, or use lineStart/lineEnd or byteStart/byteEnd with the snapshot recoveryRef.',
+    actionHint: structuredFailureActionHint(extracted.reason, hints.prefersOutline),
   }
 }
 
@@ -1638,6 +1838,11 @@ function encodeStructuredExtractionEnvelope(result: StructuredRangeExtractionRes
     ...(result.recoveryRef === undefined ? {} : { recoveryRef: result.recoveryRef }),
     ...(result.nextRecoveryRef === undefined ? {} : { nextRecoveryRef: result.nextRecoveryRef }),
     ...(result.available === undefined ? {} : { available: result.available }),
+    ...(result.availableHeadings === undefined
+      ? {}
+      : { availableHeadings: result.availableHeadings }),
+    ...(result.outline === undefined ? {} : { outline: result.outline }),
+    ...(result.ranges === undefined ? {} : { ranges: result.ranges }),
     ...(result.actionHint === undefined ? {} : { actionHint: result.actionHint }),
   })
 }
@@ -1859,6 +2064,31 @@ function webFetchFailureToolResult(
       retryable: failure.retryable,
       actionHint: failure.actionHint,
     },
+  }
+}
+
+function extractBudgetExhaustedToolResult(
+  claim: Extract<ExtractAttemptClaim, { readonly status: 'budget-exhausted' }>,
+  baseDiagnostics: Record<string, unknown>,
+): ToolResult {
+  const actionHint =
+    claim.scope === 'snapshot'
+      ? 'Stop extracting from this snapshot. Use the available outline or headings, existing evidence, or fetch a different source.'
+      : 'Stop calling extract_content and synthesize the best answer from the evidence already collected.'
+  const details = {
+    matched: false,
+    reason: 'extract-budget-exhausted',
+    scope: claim.scope,
+    limit: claim.limit,
+    used: claim.used,
+    actionHint,
+  }
+  return {
+    content: JSON.stringify(details),
+    isError: true,
+    errorCode: 'resource-limit',
+    terminationReason: 'budget-exhausted',
+    diagnostics: { ...baseDiagnostics, ...details },
   }
 }
 

@@ -1,6 +1,8 @@
 export type {
   ArtifactWriteResult,
   CreateToolResultOptions,
+  ExtractAttemptClaim,
+  ExtractAttemptLimits,
   ProcessToolResultOptions,
   ResolvedRunBudget,
   RunBudgetLimits,

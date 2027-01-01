@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { estimateTextTokens } from '../context/token-estimate.js'
 import { resolveToolProfileBudget } from '../context/tool-profile-budget.js'
 import type {
+  ExtractAttemptClaim,
   ProcessToolResultOptions,
   ResolvedRunBudget,
   RunBudgetLimits,
@@ -131,12 +132,14 @@ export function createToolRunState(
   }> = []
   const seenUrls = new Map<string, string>()
   const seenExtracts = new Map<string, string>()
+  const extractAttemptsBySnapshot = new Map<string, number>()
   let searches = 0
   let fetches = 0
   let redirects = 0
   let contextBytes = 0
   let contextTokens = 0
   let retrievalRounds = 0
+  let extractAttempts = 0
 
   const elapsedMs = (): number => Math.max(0, now() - startedAt)
   const limits = resolved.limits
@@ -289,6 +292,37 @@ export function createToolRunState(
       }
       return { status: 'allowed' }
     },
+    claimExtractAttempt(snapshotId, limits) {
+      const key = snapshotId.trim() || 'unknown'
+      const maxCalls = normalizeAttemptLimit(limits.maxCalls)
+      const maxCallsPerSnapshot = normalizeAttemptLimit(limits.maxCallsPerSnapshot)
+      if (extractAttempts >= maxCalls) {
+        return {
+          status: 'budget-exhausted',
+          scope: 'run',
+          limit: maxCalls,
+          used: extractAttempts,
+        }
+      }
+      const snapshotUsed = extractAttemptsBySnapshot.get(key) ?? 0
+      if (snapshotUsed >= maxCallsPerSnapshot) {
+        return {
+          status: 'budget-exhausted',
+          scope: 'snapshot',
+          limit: maxCallsPerSnapshot,
+          used: snapshotUsed,
+        }
+      }
+      extractAttempts++
+      extractAttemptsBySnapshot.set(key, snapshotUsed + 1)
+      if (extractAttemptsBySnapshot.size > MAX_SEEN_EXTRACTS) {
+        const oldest = extractAttemptsBySnapshot.keys().next()
+        if (!oldest.done) {
+          extractAttemptsBySnapshot.delete(oldest.value)
+        }
+      }
+      return { status: 'allowed' } satisfies ExtractAttemptClaim
+    },
     recordRedirects(count) {
       const safeCount = normalizeNonNegativeInteger(count)
       if (safeCount === 0) {
@@ -345,6 +379,8 @@ export function createToolRunState(
       seenQueries.length = 0
       seenUrls.clear()
       seenExtracts.clear()
+      extractAttemptsBySnapshot.clear()
+      extractAttempts = 0
     },
   }
 }
@@ -449,6 +485,13 @@ function normalizeBudgetNumber(value: number, fallback: number, minimum: number)
     return fallback
   }
   return Math.max(minimum, Math.floor(value))
+}
+
+function normalizeAttemptLimit(value: number): number {
+  if (!Number.isFinite(value) || value <= 0) {
+    return 0
+  }
+  return Math.floor(value)
 }
 
 function normalizeNonNegativeInteger(value: number): number {

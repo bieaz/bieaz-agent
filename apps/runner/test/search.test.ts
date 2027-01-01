@@ -1,96 +1,121 @@
-import { describe, expect, it } from 'vitest'
-import { BingRssClient, FallbackWebSearchClient } from '../src/search.js'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  BochaClient,
+  DuckDuckGoClient,
+  MultiWebSearchClient,
+  TavilyClient,
+} from '@crawler-agent/tools-websearch/index.js'
+import { createRunnerSearchClient } from '../src/search.js'
 
-const rss = `<?xml version="1.0" encoding="utf-8"?>
-<rss version="2.0">
-  <channel>
-    <title>Search results</title>
-    <item>
-      <title>Example &amp; result</title>
-      <link>https://example.org/item/1</link>
-      <description>Short &lt;b&gt;snippet&lt;/b&gt; for the first result.</description>
-    </item>
-    <item>
-      <title>Second result</title>
-      <link>https://example.org/item/2</link>
-      <description><![CDATA[Second description]]></description>
-    </item>
-  </channel>
-</rss>`
-
-describe('Bing RSS search client', () => {
-  it('parses RSS results and preserves the query, limit, and URL parameters', async () => {
-    let requestedUrl: URL | undefined
-    const client = new BingRssClient({
-      fetchImpl: async (input) => {
-        requestedUrl = new URL(String(input))
-        return new Response(rss, {
-          headers: { 'content-type': 'application/rss+xml' },
-        })
-      },
-    })
-
-    const output = await client.search({ query: 'crawler agent', maxResults: 1 })
-
-    expect(requestedUrl?.hostname).toBe('www.bing.com')
-    expect(requestedUrl?.searchParams.get('format')).toBe('rss')
-    expect(requestedUrl?.searchParams.get('q')).toBe('crawler agent')
-    expect(output).toEqual({
-      provider: 'bing-rss',
-      query: 'crawler agent',
-      results: [
-        {
-          title: 'Example & result',
-          url: 'https://example.org/item/1',
-          snippet: 'Short <b>snippet</b> for the first result.',
-        },
-      ],
-    })
+function jsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'content-type': 'application/json' },
   })
+}
 
-  it('fails clearly when Bing returns a non-success response', async () => {
-    const client = new BingRssClient({
-      fetchImpl: async () => new Response('limited', { status: 429 }),
-    })
-
-    await expect(client.search({ query: 'query' })).rejects.toThrow(
-      'Bing RSS request failed: HTTP 429',
-    )
-  })
+afterEach(() => {
+  vi.useRealTimers()
 })
 
-describe('Runner search fallback', () => {
-  it('tries the next backend only when the previous backend returns no results', async () => {
-    const calls: string[] = []
-    const client = new FallbackWebSearchClient([
+describe('Runner search assembly', () => {
+  it('uses the shared Bocha -> Tavily policy and never adds DuckDuckGo when keys exist', async () => {
+    const urls: string[] = []
+    const client = createRunnerSearchClient(
+      { BOCHA_API_KEY: 'bocha-secret', TAVILY_API_KEY: 'tavily-secret' },
       {
-        name: 'bing-rss',
-        client: {
-          async search(input) {
-            calls.push('bing-rss')
-            return { provider: 'bing-rss', query: input.query, results: [] }
-          },
+        fetchImpl: async (input) => {
+          const url = String(input)
+          urls.push(url)
+          if (url === 'https://api.bochaai.com/v1/web-search') {
+            return jsonResponse({ data: { webPages: { value: [] } } })
+          }
+          return jsonResponse({
+            results: [{ title: 'Tavily result', url: 'https://tavily.example/', content: 'ok' }],
+          })
         },
       },
-      {
-        name: 'duckduckgo',
-        client: {
-          async search(input) {
-            calls.push('duckduckgo')
-            return {
-              provider: 'duckduckgo',
-              query: input.query,
-              results: [{ title: 'Fallback', url: 'https://example.org/fallback' }],
-            }
-          },
-        },
-      },
+    )
+
+    expect(client).toBeInstanceOf(MultiWebSearchClient)
+    const output = await client.search({ query: 'runner fallback' })
+
+    expect(urls).toEqual(['https://api.bochaai.com/v1/web-search', 'https://api.tavily.com/search'])
+    expect(output.results).toEqual([
+      expect.objectContaining({ provider: 'tavily', title: 'Tavily result' }),
     ])
+  })
 
-    const output = await client.search({ query: 'fallback query' })
+  it('uses only the single configured real backend', () => {
+    expect(createRunnerSearchClient({ BOCHA_API_KEY: 'bocha-secret' })).toBeInstanceOf(BochaClient)
+    expect(createRunnerSearchClient({ TAVILY_API_KEY: 'tavily-secret' })).toBeInstanceOf(
+      TavilyClient,
+    )
+    expect(createRunnerSearchClient({})).toBeInstanceOf(DuckDuckGoClient)
+  })
 
-    expect(calls).toEqual(['bing-rss', 'duckduckgo'])
-    expect(output.provider).toBe('duckduckgo')
-    expect(output.results).toEqual([{ title: 'Fallback', url: 'https://example.org/fallback' }])
+  it('passes a 15 second input timeout through without the old 5 second Runner cap', async () => {
+    vi.useFakeTimers()
+    let bochaSignal: AbortSignal | undefined
+    let releaseBocha!: (response: Response) => void
+    const pendingBocha = new Promise<Response>((resolve) => {
+      releaseBocha = resolve
+    })
+    const client = createRunnerSearchClient(
+      { BOCHA_API_KEY: 'bocha-secret', TAVILY_API_KEY: 'tavily-secret' },
+      {
+        fetchImpl: (input, init) => {
+          const url = String(input)
+          if (url === 'https://api.bochaai.com/v1/web-search') {
+            bochaSignal = init?.signal ?? undefined
+            return pendingBocha
+          }
+          throw new Error(`unexpected URL: ${url}`)
+        },
+      },
+    )
+
+    const pending = client.search({ query: 'runner timeout', timeoutMs: 15_000 })
+    await vi.advanceTimersByTimeAsync(5_001)
+
+    expect(bochaSignal?.aborted).toBe(false)
+
+    releaseBocha(
+      jsonResponse({
+        data: {
+          webPages: {
+            value: [{ name: 'Bocha result', url: 'https://bocha.example/', summary: 'ok' }],
+          },
+        },
+      }),
+    )
+    const output = await pending
+    expect(output.results).toEqual([
+      expect.objectContaining({ provider: 'bocha', title: 'Bocha result' }),
+    ])
+  })
+
+  it('preserves min(input, backend) timeout semantics in MultiWebSearchClient', async () => {
+    const capturedTimeouts: number[] = []
+    const client = new MultiWebSearchClient({
+      backends: [
+        {
+          name: 'primary',
+          timeoutMs: 5_000,
+          client: {
+            async search(input) {
+              capturedTimeouts.push(input.timeoutMs ?? -1)
+              return { provider: 'primary', query: input.query, results: [] }
+            },
+          },
+        },
+      ],
+      mode: 'fallback',
+    })
+
+    await client.search({ query: 'long input', timeoutMs: 15_000 })
+    await client.search({ query: 'short input', timeoutMs: 4_000 })
+
+    expect(capturedTimeouts).toEqual([5_000, 4_000])
   })
 })

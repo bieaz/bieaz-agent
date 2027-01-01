@@ -1,5 +1,11 @@
 import { describe, expect, it } from 'vitest'
-import { evaluateAnswer, isSnapshotDriftRisk, median, summarizeRunResults } from './evaluate.js'
+import {
+  classifyBenchFailure,
+  evaluateAnswer,
+  isSnapshotDriftRisk,
+  median,
+  summarizeRunResults,
+} from './evaluate.js'
 import type { RunCaseResult } from './evaluate.js'
 
 const gold = {
@@ -123,6 +129,134 @@ describe('local benchmark evaluation', () => {
       medianTotalTokens: 15,
       totalToolCalls: 1,
       totalProviderAttempts: 3,
+    })
+  })
+
+  it('classifies results into the fixed benchmark failure categories', () => {
+    const base = { caseId: 'case', exitCode: 0, wallTimeMs: 1 } as const
+    const passed = evaluateAnswer('case', 'Lithium 26.15.0', gold)
+    const missing = evaluateAnswer('case', 'Lithium', gold)
+    const violated = evaluateAnswer('case', 'Lithium 26.15.0 is the wrong LTS', gold)
+
+    expect(classifyBenchFailure({ ...base, status: 'completed', mechanical: passed })).toBe('ok')
+    expect(
+      classifyBenchFailure({
+        ...base,
+        status: 'max-steps-reached',
+        exitCode: 1,
+      }),
+    ).toBe('max-steps')
+    expect(
+      classifyBenchFailure({
+        ...base,
+        status: 'failed',
+        exitCode: 1,
+        error: 'tool timed out after 15000ms',
+      }),
+    ).toBe('tool-timeout')
+    expect(
+      classifyBenchFailure({
+        ...base,
+        status: 'failed',
+        exitCode: 1,
+        error: 'provider unavailable',
+      }),
+    ).toBe('execution-error')
+    expect(
+      classifyBenchFailure({
+        ...base,
+        status: 'completed',
+        mechanical: missing,
+      }),
+    ).toBe('answer-mismatch')
+    expect(
+      classifyBenchFailure({
+        ...base,
+        status: 'completed',
+        mechanical: violated,
+      }),
+    ).toBe('format-error')
+    expect(classifyBenchFailure({ ...base, status: 'output_error', exitCode: 1 })).toBe(
+      'output-error',
+    )
+    expect(classifyBenchFailure({ ...base, status: 'cancelled', exitCode: 1 })).toBe(
+      'execution-error',
+    )
+  })
+
+  it('aggregates every failure category and search coverage without changing result status', () => {
+    const passed = evaluateAnswer('ok', 'Lithium 26.15.0', gold)
+    const missing = evaluateAnswer('missing', 'Lithium', gold)
+    const violated = evaluateAnswer('violated', 'Lithium 26.15.0 is the wrong LTS', gold)
+    const results: RunCaseResult[] = [
+      {
+        caseId: 'ok',
+        status: 'completed',
+        exitCode: 0,
+        wallTimeMs: 1,
+        mechanical: passed,
+        searchToolCalls: 2,
+        searchNonEmpty: true,
+      },
+      {
+        caseId: 'timeout',
+        status: 'failed',
+        exitCode: 1,
+        wallTimeMs: 1,
+        error: 'search timeout',
+        searchToolCalls: 1,
+        searchNonEmpty: true,
+      },
+      {
+        caseId: 'steps',
+        status: 'max-steps-reached',
+        exitCode: 1,
+        wallTimeMs: 1,
+      },
+      {
+        caseId: 'execution',
+        status: 'failed',
+        exitCode: 1,
+        wallTimeMs: 1,
+        error: 'provider unavailable',
+      },
+      {
+        caseId: 'output',
+        status: 'output_error',
+        exitCode: 1,
+        wallTimeMs: 1,
+        errorCategory: 'output_error',
+      },
+      {
+        caseId: 'missing',
+        status: 'completed',
+        exitCode: 0,
+        wallTimeMs: 1,
+        mechanical: missing,
+      },
+      {
+        caseId: 'violated',
+        status: 'completed',
+        exitCode: 0,
+        wallTimeMs: 1,
+        mechanical: violated,
+      },
+    ]
+
+    expect(summarizeRunResults(results)).toMatchObject({
+      failureCategories: {
+        ok: 1,
+        'tool-timeout': 1,
+        'max-steps': 1,
+        'execution-error': 1,
+        'output-error': 1,
+        'answer-mismatch': 1,
+        'format-error': 1,
+      },
+      searchToolCalls: 3,
+      searchNonEmptyCases: 2,
+      completed: 3,
+      failed: 2,
     })
   })
 })

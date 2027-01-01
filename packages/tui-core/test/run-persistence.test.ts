@@ -224,4 +224,51 @@ describe('mini harness run persistence', () => {
       await harness.dispose()
     }
   })
+
+  it('passes the installed run store as the artifact store to tool execution', async () => {
+    const store = createJsonlRunStore({ rootDir: await createTemporaryDirectory() })
+    const artifactTool: ToolDefinition = {
+      name: 'artifact-test',
+      description: 'Write and read an artifact.',
+      parameters: { type: 'object' },
+      async execute(_input, context) {
+        if (context?.artifactStore === undefined) {
+          return { content: 'artifact store unavailable', isError: true }
+        }
+        const saved = await context.artifactStore.put('artifact payload')
+        const read = await context.artifactStore.get(saved.ref)
+        return { content: JSON.stringify({ ref: saved.ref, read }) }
+      },
+    }
+    const artifactPlugin: Plugin = {
+      name: 'artifact-test',
+      install(context) {
+        context.require(toolRegistryToken).register(artifactTool)
+      },
+    }
+    const harness = await createMiniHarness({
+      provider: createMockProvider({
+        toolCall: { id: 'artifact-1', name: 'artifact-test', arguments: {} },
+        finalAnswer: () => 'artifact done',
+      }),
+      plugins: [runStorePreset({ store }), artifactPlugin],
+    })
+
+    try {
+      const result = await harness.run('write an artifact')
+      const toolPayload = JSON.parse(result.toolCalls[0]?.result.content ?? '{}') as {
+        ref?: string
+        read?: string
+      }
+
+      expect(result.status).toBe('completed')
+      expect(toolPayload).toEqual({
+        ref: expect.stringMatching(/^\.artifacts\//u),
+        read: 'artifact payload',
+      })
+      expect(await store.get(toolPayload.ref ?? '')).toBe('artifact payload')
+    } finally {
+      await harness.dispose()
+    }
+  })
 })

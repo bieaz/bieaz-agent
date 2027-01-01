@@ -2,3 +2,6 @@ export type { MiniHarness, MiniHarnessOptions, MiniHarnessRunOptions } from './h
 export { createMiniHarness } from './harness.js'
 export type { PresetName } from './presets.js'
 export { getPreset, presets } from './presets.js'
+export { RETRIEVAL_SYSTEM_PROMPT } from './retrieval-prompt.js'
+export type { EnvSearchClientOptions } from './search-client.js'
+export { createEnvSearchClient } from './search-client.js'

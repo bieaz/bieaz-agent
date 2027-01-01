@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
+import { DEFAULT_SYSTEM_PROMPT } from '@crawler-agent/core/index.js'
 import { DuckDuckGoClient, webSearchPreset } from '@crawler-agent/tools-websearch/index.js'
 import { WebFetchClient, webFetchPreset } from '@crawler-agent/tools-webfetch/index.js'
 import { createMockProvider } from '@crawler-agent/llm/index.js'
@@ -81,5 +82,28 @@ describe('mini harness', () => {
     })
     await harness.dispose()
     expect(dispose).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps DEFAULT_SYSTEM_PROMPT for non-TUI mini harnesses', async () => {
+    const prompts: string[] = []
+    const harness = await createMiniHarness({
+      provider: {
+        async request(request) {
+          const systemMessage = request.messages.find((message) => message.role === 'system')
+          if (systemMessage?.role === 'system') {
+            prompts.push(systemMessage.content)
+          }
+          return { type: 'final', content: 'done' }
+        },
+      },
+    })
+
+    try {
+      await harness.run('plain harness prompt')
+    } finally {
+      await harness.dispose()
+    }
+
+    expect(prompts).toEqual([DEFAULT_SYSTEM_PROMPT])
   })
 })

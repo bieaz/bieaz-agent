@@ -2,7 +2,8 @@
 
 > 日期：2026-12-22
 > 状态：H1 产品主路径已完成；H2 进行中（Task 7–11、13–16 已完成；Task 12 外部验收待执行）；
-> H3-Task 1–9 已完成代码与离线验证。
+> H3-Task 1–9 已完成并提交（`c38626a`）；H4-Task 1–5 已完成代码与离线验证；H4 后续 P0/P1 已实现
+> 并完成 H1 trace 复跑，`h2-v2-13` 已修复，但 H4 后续优化决策门未通过（Token/p95/工具失败仍有回退）。
 > H1/H2 计划：
 > [`docs/superpowers/plans/2026-12-14-phase-h-observability-efficiency.md`](../superpowers/plans/2026-12-14-phase-h-observability-efficiency.md)
 > H3/H4 计划：
@@ -13,11 +14,12 @@
 
 ## 进度总览
 
-| 分步 | 名称               | 状态                                                    |
-| ---- | ------------------ | ------------------------------------------------------- |
-| H1   | 可观测性与运行证据 | 产品主路径完成                                          |
-| H2   | 执行效率与检索质量 | 进行中（Task 7–11、13–16 完成；Task 12 外部验收待执行） |
-| H3   | 回归暴露的 P0 收口 | 代码与离线验证完成；外部验收待执行                      |
+| 分步 | 名称                 | 状态                                                                           |
+| ---- | -------------------- | ------------------------------------------------------------------------------ |
+| H1   | 可观测性与运行证据   | 产品主路径完成                                                                 |
+| H2   | 执行效率与检索质量   | 进行中（Task 7–11、13–16 完成；Task 12 外部验收待执行）                        |
+| H3   | 回归暴露的 P0 收口   | 代码与离线验证完成；外部验收待执行                                             |
+| H4   | 检索主链路与默认路径 | H4 后续 P0/P1 已实现；30/30 completed，`h2-v2-13` 修复；决策门未通过，继续优化 |
 
 ## 开始前决策记录
 
@@ -557,23 +559,136 @@ packages/core/test/agent-loop.test.ts` 通过（1 个测试文件、23 个测试
 - 格式检查、14 个 workspace 类型检查与 14 个 workspace 构建通过；
 - main 完整 `npm run check` 仍会因独立维护的 Runner harness 用例（默认预算与 9 次检索脚本不一致）在测试
   阶段失败；本轮主线不修改 Runner，外部适配组件保留在独立分支；
-- 本轮 H3 修改尚未提交、未推送、未合并。
+- H3 修改已提交到当前主线（`c38626a`）；是否推送未在本日志记录。
 
 **当前未完成项**
 
 - H3-Task 1–9 已完成代码与离线验证；最终验收尚未执行；
-- 当前 main 工作区保留本轮 H3 未提交改动；外部适配组件保留在独立分支，未合并到本轮主线。
+- H3 已提交到主线（`c38626a`）；当前工作区保留 H4 未提交改动；外部适配组件保留在独立分支，
+  未合并到本轮主线。
 
 ### 未包含内容与下一步
 
 - H2 的 Task 7–11、13–16 已完成并记录；Task 12 的外部验收待执行；
 - H3-Task 1–9 已完成代码与离线验证；H3 的收益与最终验收单独评审，不回填 H2 Task 12；
-- H1/H2 的提交已分别存在于主线和外部适配分支；本轮 H3 修改尚未提交、未推送、未合并，是否提交由
-  用户明确决定。
+- H1/H2 的提交已分别存在于主线和外部适配分支；H3 已提交到主线（`c38626a`）；H4 修改尚未提交，
+  是否提交由用户明确决定。
 
 ## 下一步
 
-1. 先审查并提交本轮 H3 修改；是否提交、是否推送由用户明确决定，不执行合并或推送；
+1. 先审查是否提交本轮 H4 修改；是否提交、是否推送由用户明确决定，不执行合并或推送；
 2. 在独立验证环境中完成最终验收和收益复核；不要用单题结果写产品特判；
 3. 通过 H2/H3 的证据审核后再更新 `docs/current-status.md`、路线图、架构和 release checklist，并关闭
    阶段 H；后续优化必须先用同模型、同网络的前后 trace 验证，不引入特定测试特判。
+
+## H4：检索主链路与默认路径（代码与离线验证完成，Task 6 对照待执行）
+
+状态：H4-Task 1–5 已完成代码、目标测试和离线检查；Task 6 的真实默认路径前后对照受外部 DNS
+不可用与 `BOCHA_API_KEY` 未配置阻塞。本轮修改保持未提交，等待用户决定 Git 操作。
+
+### H4-Task 1：默认路径失败分类基线（已完成代码与测试）
+
+- `benchmarks/local-bench` 新增固定七类 `BenchFailureCategory` 与 `classifyBenchFailure`，区分
+  `ok`、`tool-timeout`、`max-steps`、`execution-error`、`output-error`、`answer-mismatch` 和
+  `format-error`；
+- `BenchRunSummary` 聚合 `failureCategories`、`searchToolCalls`、`searchNonEmptyCases`；搜索非空只从
+  `websearch` 工具 trace 的 `diagnostics.recall.retainedCount > 0` 提取，不混入机械评分；
+- 目标测试：`benchmarks/local-bench/evaluate.test.ts`、`run-local.test.ts` 共 10 个通过；
+- 2026-12-22 基线尝试 30/30 因外部 DNS 解析失败记为 `execution-error`，不是有效前后对照基线，
+  详见 [`benchmarks/docs/local-dataset-runs.md`](../../benchmarks/docs/local-dataset-runs.md)。
+
+### H4-Task 2：搜索客户端 HTTP 契约、博查与 Tavily 增强（已完成）
+
+- 新增 `request.ts` 共享 HTTP JSON 请求层：组合外部 `AbortSignal` 与 timeout，仅对 408/429/5xx
+  和临时网络错误做最多一次有界重试，400/401/403、无效 JSON 和已取消请求不重试；
+- 新增 `BochaClient`，请求 `POST`、Bearer Key、`summary: true`、`count`、`page: 1`，映射
+  `data.webPages.value`，优先 `summary`、回退 `snippet`；Key 不进入可序列化状态或错误文本；
+- `TavilyClient` 仅在字段存在时发送 `search_depth`/`topic`/`time_range`，不默认发送
+  `include_answer`；`DuckDuckGoClient` 保留 Instant Answer 映射并透传 signal/timeout；
+- 当轮目标测试：`bocha.test.ts`、`websearch.test.ts`、`multi.test.ts` 共 45 个通过，类型检查通过。
+
+### H4-Task 3：Fallback 编排与 TUI 默认搜索链（已完成）
+
+- `MultiWebSearchClient` 新增 `mode: 'fanout' | 'fallback'`，默认 `fanout` 兼容旧行为；`fallback`
+  按配置顺序串行，首个非空结果获胜，后续后端记录 `skipped`，主后端空结果/超时/失败继续下一个，
+  全部失败时保留结构化 `failures`/`diagnostics`；
+- 新增 `createTuiSearchClient(env)`：无真实 Key 时只返回 DuckDuckGo demo；仅配置 Tavily 时只使用
+  Tavily；同时配置博查与 Tavily 时按 `bocha → tavily` fallback，不混入 DuckDuckGo；
+- `README.md` 与 `.env.example` 已同步说明 `BOCHA_API_KEY`、`TAVILY_API_KEY` 和无 Key demo 边界；
+- 当轮目标测试：`multi.test.ts`、`apps/tui/test/search-client.test.ts` 共 27 个通过，类型检查通过。
+
+### H4-Task 4：统一超时链与默认运行预算（已完成）
+
+- `createMiniHarness` 默认 `maxSteps: 12`、`toolTimeoutMs: 30_000`，显式覆盖保持生效；直接调用
+  `createToolExecutor`/`createToolRuntime` 的 5,000ms 兼容默认值未改；
+- DEFAULT/balanced 搜索与抓取超时为 15,000ms、工具 30,000ms；high-recall 搜索与抓取 20,000ms、
+  工具 30,000ms；非超时载荷预算保持不变；
+- `websearch` 默认 `maxResults: 8`、上限 10，并向搜索客户端透传工具 AbortSignal；`WebFetchClient`
+  默认超时 15,000ms；`MultiWebSearchClient` 单后端默认 15,000ms，并在超时时真正 Abort 底层客户端；
+- 当轮目标测试：core profile、tui-core harness controls、websearch、multi、webfetch client 共 80 个
+  通过；相关旧测试断言已同步到新 profile 数值。
+
+### H4-Task 5：检索专用提示词与 TUI 默认装配（已完成）
+
+- 新增通用 `RETRIEVAL_SYSTEM_PROMPT`，覆盖仅依据工具证据、摘要只作线索、关键事实核对原文、
+  第一句给结论、遵守格式/单位/语言、禁止编造 URL/数字/引用、证据不足说明不确定性、不重复
+  query/URL、在剩余预算内收敛；
+- `createTuiHarness` 默认注入该提示词；普通 `createMiniHarness` 不传 prompt 时继续使用
+  `DEFAULT_SYSTEM_PROMPT`；未修改 TUI 页面、布局或交互；
+- 目标测试：`apps/tui/test/harness.test.ts`、`packages/tui-core/test/harness.test.ts` 共 8 个通过。
+
+### H4-Task 7：固定采样参数与可重复评测基线（代码完成，基线待跑）
+
+- `DeepSeekProvider` 新增可选 `temperature`、`topP`、`seed`，仅显式配置时写入请求体，`temperature: 0` 保持为有效值；
+- Runner 从 `CRAWLER_AGENT_TEMPERATURE`、`CRAWLER_AGENT_TOP_P`、`CRAWLER_AGENT_SEED` 解析采样参数，非法值在
+  Provider 请求前明确失败；local-bench summary 记录实际 model、显式采样参数、`gitCommit` 和 `gitDirtyFiles`；
+- 目标测试与类型检查已通过；固定采样两轮 H3/优化前基线尚未执行，因此不据此判断 H4 收益。
+
+### H4-Task 8：Runner/TUI 默认检索装配、提示词和预算透传统一（已完成）
+
+- 新增共享 `createEnvSearchClient`：同时配置真实 Key 时按 `bocha → tavily` fallback，仅一个真实 Key 时只用该后端，
+  无真实 Key 时才使用 DuckDuckGo demo；TUI 与 Runner 复用同一装配，不再维护 Runner 独立搜索链和固定 5 秒截断；
+- `MultiWebSearchClient` 保留 `min(input, backend)` 语义；`WebFetchClient` 默认值与 balanced/high-recall profile
+  的 15s/20s 链路一致；
+- Runner 读取 `CRAWLER_AGENT_BUDGET_PROFILE`（默认 balanced）及可选 `CRAWLER_AGENT_MAX_STEPS`、
+  `CRAWLER_AGENT_TOOL_TIMEOUT_MS`，非法值在 Provider 请求前失败；系统提示词复用
+  `RETRIEVAL_SYSTEM_PROMPT` 并叠加 Runner 输出边界，trace 记录实际提示词；
+- local-bench 将生效 profile 传入 Runner，记录 `budgetProfile`，并在 trace 缺失或 profile 不一致时直接失败；
+- 目标测试 7 个文件、32 个测试通过；相关包与 Runner 类型检查通过。
+
+### H4-Task 9：extract_content 调用预算、失败恢复与索引复用（已完成）
+
+- `ToolProfileBudget` 增加 `maxExtractCalls`/`maxExtractCallsPerSnapshot`：默认与 balanced 为 8/3，high-recall 为 12/4；
+  `ToolRunState.claimExtractAttempt` 在内存中维护整 Run 与单 snapshot 次数，不新增 RunStore 持久字段；
+- `extract_content` 先做 query 去重，再扣 extract attempt；超预算返回结构化 `resource-limit`、`extract-budget-exhausted`、
+  scope/limit/used 和 actionHint，不冒充成功也不把局部预算当成全局 Run 预算；
+- `keyword-no-match`、`find-no-match`、越界/非法范围返回 headings、outline、ranges 和可操作提示；大页面优先引导 outline/分段；
+- 同一 `PageSnapshot` 的 compact search index 使用 `WeakMap` 跨多次 `find` 复用，不再逐次重建整页索引；
+- 目标测试 4 个文件、83 个测试通过；`core`、`tools-webfetch`、`run-store` 类型检查通过。
+
+### H4-Task 10：收紧 fetch 重试与软预算收敛（已完成）
+
+- `fetch_page` 的瞬态自动重试仍最多一次，但仅当首次失败耗时 ≤ 2,000ms 且剩余 wall budget > 5,000ms；确定性失败、
+  `unsafe-address` 永不自动重试，claim、Run 预算和 SSRF 语义保持不变；
+- `AgentLoop` 在开始下一轮 Provider 请求前，若已有可用证据且 wall time 已使用到 80% 或 context 剩余不足 20%，
+  进入一次无工具最终综合；硬取消和硬预算仍优先，触发原因写入最终综合提示、证据不确定性和失败信息；
+- 历史工具结果投影继续在 Runner/AgentLoop 共用路径生效；旧的超阈值 `extract_content` 结果不再被 rich 投影重新注入
+  完整正文，保留确定性摘要、artifact/segment 恢复引用，同时 Session 继续保存完整结果；
+- 目标测试 3 个文件、90 个测试通过；RunStore/Runner 路径投影回归与 Runner 类型检查通过。
+
+### H4-Task 6：H4 最终对照与决策门（代码回归完成，外部对照待执行）
+
+- 2026-12-28 Runner H1 RunStore trace 输出已恢复并完成 `phase-h-v2` 本地复跑；H4 后续 P0/P1 已实现并复跑，
+  `h2-v2-13` 从 64.8s 失败恢复为 19.1s completed；完整结果和问题记录见
+  [`benchmarks/docs/local-dataset-runs.md`](../../benchmarks/docs/local-dataset-runs.md)；总 Token、p95 和工具失败数
+  仍有回退，H4 后续优化决策门未通过，不进入 H5；
+
+- 2026-12-29 H4-Task 7–10 代码回归：`npm run check` 通过，包含格式检查、全部 workspace 类型检查、
+  62 个测试文件共 621 个测试和构建；`apps/runner` 单独类型检查通过；
+- 2026-12-28 历史复跑见 `benchmarks/docs/local-dataset-runs.md`；该轮结果早于 Task 7–10，不作为固定采样后的最终对照；
+- 真实默认路径对照未完成：外部 DNS 解析失败导致基线 30/30 `execution-error`，博查 Key 也未配置；
+  fake-client、Tavily 参数映射和 fallback 装配测试通过，但不能替代真实网络验收；
+- H4 决策门尚未通过，不进入 H5，不更新 `docs/current-status.md` 宣称阶段 H 关闭；
+- 待网络恢复后，用同一题集、模型参数和网络条件重跑 H4 前/后默认路径，按计划记录搜索非空率、
+  fallback 次数、工具失败/超时、max-steps、步数、时延、Token、机械通过率和失败分类，再决定是否
+  进入 H5。

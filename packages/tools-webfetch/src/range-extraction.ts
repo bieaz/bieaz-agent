@@ -43,6 +43,22 @@ export interface StructuredRangeExtractionInput {
   readonly maxBytes?: number
 }
 
+export interface StructuredRecoveryOutlineItem {
+  readonly id: string
+  readonly kind: string
+  readonly preview?: string
+  readonly byteStart: number
+  readonly byteEnd: number
+  readonly recoveryRef: string
+}
+
+export interface StructuredRecoveryRangeHint {
+  readonly unit: StructuredRangeUnit
+  readonly start: number
+  readonly end: number
+  readonly total: number
+}
+
 export interface StructuredRangeExtractionResult {
   readonly matched: boolean
   readonly text: string
@@ -57,12 +73,21 @@ export interface StructuredRangeExtractionResult {
   readonly recoveryRef?: string
   readonly nextRecoveryRef?: string
   readonly available?: readonly string[]
+  readonly availableHeadings?: readonly string[]
+  readonly outline?: readonly StructuredRecoveryOutlineItem[]
+  readonly ranges?: readonly StructuredRecoveryRangeHint[]
   readonly actionHint?: string
 }
 
 export interface TextMatchOccurrence {
   readonly index: number
   readonly length: number
+}
+
+export interface CompactSearchIndex {
+  readonly text: string
+  readonly starts: readonly number[]
+  readonly ends: readonly number[]
 }
 
 const DEFAULT_MAX_BYTES = 4_000
@@ -503,6 +528,7 @@ export function findTextOccurrences(
   raw: string,
   query: string,
   limit = Number.POSITIVE_INFINITY,
+  compactIndex?: CompactSearchIndex,
 ): readonly TextMatchOccurrence[] {
   const compactQuery = compactSearchText(query)
   const maxMatches = Number.isFinite(limit)
@@ -511,7 +537,7 @@ export function findTextOccurrences(
   if (compactQuery.length === 0 || maxMatches === 0) {
     return []
   }
-  const compact = buildCompactSearchIndex(raw)
+  const compact = compactIndex ?? buildCompactSearchIndex(raw)
   const matches: TextMatchOccurrence[] = []
   let from = 0
   while (matches.length < maxMatches) {
@@ -537,20 +563,20 @@ function compactSearchText(value: string): string {
     .replace(/[\s\p{P}]/gu, '')
 }
 
-function buildCompactSearchIndex(raw: string): {
-  readonly text: string
-  readonly starts: readonly number[]
-  readonly ends: readonly number[]
-} {
+export function buildCompactSearchIndex(raw: string): CompactSearchIndex {
   const chars: string[] = []
   const starts: number[] = []
   const ends: number[] = []
   let offset = 0
   for (const character of raw) {
-    const normalized = character
-      .normalize('NFKC')
-      .toLocaleLowerCase()
-      .replace(/[\s\p{P}]/gu, '')
+    const codePoint = character.codePointAt(0) ?? 0
+    const normalized =
+      codePoint < 0x80
+        ? (ASCII_COMPACT_MAP[codePoint] ?? '')
+        : character
+            .normalize('NFKC')
+            .toLocaleLowerCase()
+            .replace(/[\s\p{P}]/gu, '')
     for (const output of normalized) {
       chars.push(output)
       starts.push(offset)
@@ -560,6 +586,13 @@ function buildCompactSearchIndex(raw: string): {
   }
   return { text: chars.join(''), starts, ends }
 }
+
+const ASCII_COMPACT_MAP: readonly string[] = Array.from({ length: 0x80 }, (_, codePoint) =>
+  String.fromCharCode(codePoint)
+    .normalize('NFKC')
+    .toLocaleLowerCase()
+    .replace(/[\s\p{P}]/gu, ''),
+)
 
 function extractKeywordByteWindow(
   input: StructuredRangeExtractionInput,

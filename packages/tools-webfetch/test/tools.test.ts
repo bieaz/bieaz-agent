@@ -430,7 +430,7 @@ describe('webfetch tools', () => {
       { signal: new AbortController().signal, timeoutMs: 20_000, runState },
     )
 
-    expect(timeouts).toEqual([7_500])
+    expect(timeouts).toEqual([15_000])
   })
 
   it('returns structured fetch_page timeout diagnostics before the executor timeout', async () => {
@@ -473,10 +473,90 @@ describe('webfetch tools', () => {
     expect(execution.result.content).not.toContain('response-too-large')
   }, 1000)
 
+  it('retries one transient fetch failure within the same tool call', async () => {
+    const html = '<html><body><main><p>retry ok</p></main></body></html>'
+    const fetchPage = vi
+      .fn()
+      .mockRejectedValueOnce(new WebFetchError('network-error', 'network temporarily unavailable'))
+      .mockResolvedValueOnce({
+        finalUrl: 'https://example.com/retry-once',
+        status: 200,
+        contentType: 'text/html',
+        body: html,
+        html,
+        text: 'retry ok',
+        links: [],
+        redirects: [],
+      })
+    const client = { fetchPage } as unknown as WebFetchClient
+    const cache = new PageSnapshotCache()
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    const executor = createToolExecutor(registry)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    const execution = await executor.execute(
+      {
+        id: 'fetch-auto-retry',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/retry-once' },
+      },
+      { runState },
+    )
+
+    expect(execution.result.isError).toBeUndefined()
+    expect(JSON.parse(execution.result.content)).toMatchObject({
+      snapshotId: expect.any(String),
+      text: 'retry ok',
+    })
+    expect(fetchPage).toHaveBeenCalledTimes(2)
+  })
+
+  it('does not auto-retry a transient fetch failure that already took longer than two seconds', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+    try {
+      const fetchPage = vi
+        .fn()
+        .mockImplementationOnce(async () => {
+          await new Promise<void>((resolve) => setTimeout(resolve, 2_500))
+          throw new WebFetchError('network-error', 'slow network failure')
+        })
+        .mockRejectedValue(new WebFetchError('network-error', 'retry should not happen'))
+      const client = { fetchPage } as unknown as WebFetchClient
+      const cache = new PageSnapshotCache()
+      const registry = createToolRegistry()
+      registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+      const executor = createToolExecutor(registry)
+      const runState = createToolRunState(resolveRunBudget('balanced'))
+
+      const pending = executor.execute(
+        {
+          id: 'fetch-slow-transient',
+          name: 'fetch_page',
+          arguments: { url: 'https://example.com/slow-transient' },
+        },
+        { runState },
+      )
+      await vi.advanceTimersByTimeAsync(2_500)
+      const execution = await pending
+
+      expect(execution.result).toMatchObject({ isError: true })
+      expect(execution.result.diagnostics).toMatchObject({
+        status: 'network-error',
+        failureKind: 'transient',
+        retryable: true,
+      })
+      expect(fetchPage).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('releases a transient fetch claim so the same URL can be retried within budget', async () => {
     const html = '<html><body><main><p>retry ok</p></main></body></html>'
     const fetchPage = vi
       .fn()
+      .mockRejectedValueOnce(new WebFetchError('timeout', 'request timed out'))
       .mockRejectedValueOnce(new WebFetchError('timeout', 'request timed out'))
       .mockResolvedValueOnce({
         finalUrl: 'https://example.com/retry',
@@ -518,7 +598,35 @@ describe('webfetch tools', () => {
       snapshotId: expect.any(String),
       text: 'retry ok',
     })
-    expect(fetchPage).toHaveBeenCalledTimes(2)
+    expect(fetchPage).toHaveBeenCalledTimes(3)
+  })
+
+  it('does not auto-retry a deterministic fetch failure', async () => {
+    const fetchPage = vi
+      .fn()
+      .mockRejectedValue(new WebFetchError('unsafe-address', 'blocked address'))
+    const client = { fetchPage } as unknown as WebFetchClient
+    const cache = new PageSnapshotCache()
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    const executor = createToolExecutor(registry)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    const execution = await executor.execute(
+      {
+        id: 'fetch-deterministic-failure',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/blocked' },
+      },
+      { runState },
+    )
+
+    expect(execution.result).toMatchObject({ isError: true })
+    expect(execution.result.diagnostics).toMatchObject({
+      errorCode: 'unsafe-address',
+      retryable: false,
+    })
+    expect(fetchPage).toHaveBeenCalledTimes(1)
   })
 
   it('shares one snapshot across preset fetch, link parsing, and content extraction', async () => {
@@ -809,6 +917,187 @@ describe('fetch_page run-scoped dedupe and budgets', () => {
       },
     })
     expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+
+  it('deduplicates repeated extracts before enforcing the per-snapshot attempt budget', async () => {
+    const registry = createToolRegistry()
+    registry.register(createExtractContentTool())
+    const executor = createToolExecutor(registry)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+    const html =
+      '<html><body><main><h1>Limits</h1><p>Rate limit 429 retry after 30 seconds</p></main></body></html>'
+    const extract = (id: string, find: string) =>
+      executor.execute(
+        {
+          id,
+          name: 'extract_content',
+          arguments: { html, find },
+        },
+        { runState },
+      )
+
+    const first = await extract('extract-1', 'limit')
+    const duplicate = await extract('extract-2', 'limit')
+    const second = await extract('extract-3', '429')
+    const third = await extract('extract-4', 'retry')
+    const blocked = await extract('extract-5', 'seconds')
+
+    expect(first.result.isError).toBeUndefined()
+    expect(duplicate.result).toMatchObject({ duplicate: 'exact', duplicateSimilarity: 1 })
+    expect(second.result.isError).toBeUndefined()
+    expect(third.result.isError).toBeUndefined()
+    expect(blocked.result).toMatchObject({
+      isError: true,
+      errorCode: 'resource-limit',
+      terminationReason: 'budget-exhausted',
+      diagnostics: {
+        reason: 'extract-budget-exhausted',
+        scope: 'snapshot',
+        limit: 3,
+        used: 3,
+        actionHint: expect.any(String),
+      },
+    })
+    expect(JSON.parse(blocked.result.content)).toMatchObject({
+      matched: false,
+      reason: 'extract-budget-exhausted',
+      scope: 'snapshot',
+      limit: 3,
+      used: 3,
+      actionHint: expect.any(String),
+    })
+  })
+
+  it('enforces the whole-run extract attempt budget across distinct snapshots', async () => {
+    const registry = createToolRegistry()
+    registry.register(createExtractContentTool())
+    const executor = createToolExecutor(registry)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    for (let index = 0; index < 8; index++) {
+      const allowed = await executor.execute(
+        {
+          id: `extract-run-${index}`,
+          name: 'extract_content',
+          arguments: { html: `<p>unique page ${index} marker</p>`, find: 'marker' },
+        },
+        { runState },
+      )
+      expect(allowed.result.isError).toBeUndefined()
+    }
+
+    const blocked = await executor.execute(
+      {
+        id: 'extract-run-9',
+        name: 'extract_content',
+        arguments: { html: '<p>unique page 9 marker</p>', find: 'marker' },
+      },
+      { runState },
+    )
+
+    expect(blocked.result).toMatchObject({
+      isError: true,
+      errorCode: 'resource-limit',
+      terminationReason: 'budget-exhausted',
+      diagnostics: {
+        reason: 'extract-budget-exhausted',
+        scope: 'run',
+        limit: 8,
+        used: 8,
+      },
+    })
+  })
+
+  it('returns outline, range, and heading hints for misses and invalid ranges', async () => {
+    const html =
+      '<html><body><main><h1>Overview</h1><h2>Rate limits</h2><p>Body text for limits.</p><h2>Retries</h2><p>Retry after 30 seconds.</p></main></body></html>'
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(htmlResponse(html)),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache()
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    registry.register(createExtractContentTool(cache))
+    const executor = createToolExecutor(registry)
+    const fetched = await executor.execute({
+      id: 'fetch-recovery',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/recovery' },
+    })
+    const snapshotId = String(
+      (JSON.parse(fetched.result.content) as Record<string, unknown>).snapshotId,
+    )
+    const extract = (id: string, args: Record<string, unknown>) =>
+      executor.execute({
+        id,
+        name: 'extract_content',
+        arguments: { snapshotId, ...args },
+      })
+
+    const keywordMiss = await extract('recovery-keyword', { keyword: 'definitely-missing' })
+    expect(keywordMiss.result).toMatchObject({
+      isError: true,
+      errorCode: 'not-found',
+      diagnostics: {
+        reason: 'keyword-no-match',
+        available: expect.arrayContaining(['Overview', 'Rate limits', 'Retries']),
+        availableHeadings: expect.arrayContaining(['Overview', 'Rate limits', 'Retries']),
+        outline: expect.arrayContaining([
+          expect.objectContaining({
+            kind: 'heading',
+            recoveryRef: expect.stringContaining(`snapshot:${snapshotId}#segment=`),
+          }),
+        ]),
+        ranges: expect.arrayContaining([
+          expect.objectContaining({ unit: 'bytes' }),
+          expect.objectContaining({ unit: 'lines' }),
+        ]),
+        actionHint: expect.stringMatching(/outline|heading/i),
+      },
+    })
+    expect(keywordMiss.result.content).toContain('"outline"')
+    expect(keywordMiss.result.content).toContain('"ranges"')
+
+    const findMiss = await extract('recovery-find', { find: 'definitely-missing' })
+    expect(findMiss.result).toMatchObject({
+      isError: true,
+      errorCode: 'not-found',
+      diagnostics: {
+        reason: 'find-no-match',
+        availableHeadings: expect.arrayContaining(['Overview', 'Rate limits', 'Retries']),
+        outline: expect.any(Array),
+        ranges: expect.any(Array),
+        recoveryRef: `snapshot:${snapshotId}#index`,
+        actionHint: expect.stringMatching(/outline|heading/i),
+      },
+    })
+
+    const lineRangeMiss = await extract('recovery-lines', { lineStart: 1, lineEnd: 999 })
+    expect(lineRangeMiss.result).toMatchObject({
+      isError: true,
+      errorCode: 'not-found',
+      diagnostics: {
+        reason: 'line-range-out-of-bounds',
+        outline: expect.any(Array),
+        ranges: expect.arrayContaining([expect.objectContaining({ unit: 'lines' })]),
+        actionHint: expect.stringMatching(/range|outline/i),
+      },
+    })
+
+    const invalidRange = await extract('recovery-invalid-range', {
+      byteStart: 20,
+      byteEnd: 10,
+    })
+    expect(invalidRange.result).toMatchObject({
+      isError: true,
+      errorCode: 'invalid-input',
+      diagnostics: {
+        reason: 'invalid-range',
+        ranges: expect.any(Array),
+        actionHint: expect.any(String),
+      },
+    })
   })
 })
 

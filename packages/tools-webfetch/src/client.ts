@@ -39,7 +39,7 @@ const DEFAULT_USER_AGENT = 'crawler-agent/0.1'
 const DEFAULT_MAX_REDIRECTS = 5
 const DEFAULT_MAX_BYTES = 1_000_000
 const DEFAULT_MAX_RESPONSE_BYTES = 2_000_000
-const DEFAULT_TIMEOUT_MS = 5000
+const DEFAULT_TIMEOUT_MS = 15_000
 const DEFAULT_ALLOWED_CONTENT_TYPES = [
   'text/html',
   'application/xhtml+xml',

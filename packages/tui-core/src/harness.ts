@@ -64,7 +64,7 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
   context.set(toolRegistryToken, registry)
   await installPlugins(context, options.plugins ?? [])
   const activeRegistry = createFilteredRegistry(registry, options.toolNames)
-  const runtime = createToolRuntime(activeRegistry, options.toolTimeoutMs)
+  const runtime = createToolRuntime(activeRegistry, options.toolTimeoutMs ?? 30_000)
   const loop = createAgentLoop({
     provider: options.provider,
     runtime,
@@ -84,7 +84,7 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
       const writer =
         runStore === undefined ? undefined : await runStore.beginRun({ runId, sessionId, session })
       const result = await loop.run(session, input, {
-        maxSteps: options.maxSteps ?? 4,
+        maxSteps: options.maxSteps ?? 12,
         runId,
         ...(runOptions?.signal === undefined ? {} : { signal: runOptions.signal }),
         ...(runOptions?.timeoutMs === undefined ? {} : { timeoutMs: runOptions.timeoutMs }),
@@ -101,6 +101,7 @@ export async function createMiniHarness(options: MiniHarnessOptions): Promise<Mi
         ...(runOptions?.costEstimator === undefined
           ? {}
           : { costEstimator: runOptions.costEstimator }),
+        ...(runStore === undefined ? {} : { artifactStore: runStore }),
         ...(runOptions?.budgetProfile === undefined
           ? {}
           : { budgetProfile: runOptions.budgetProfile }),

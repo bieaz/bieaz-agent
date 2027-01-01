@@ -99,6 +99,7 @@ const ARTIFACT_KEY_PATTERN = /artifact/iu
 const SEGMENT_REF_PATTERN = /snapshot:[^#\s]+#(?:index|segment=[^\s"'<>]+)/gu
 const URL_PATTERN = /https?:\/\/[^\s"'<>\\]+/gu
 const SUMMARY_BYTES = 160
+const LARGE_EXTRACT_PROJECTION_BYTES = 1_024
 
 export function projectContext(
   messages: readonly Message[],
@@ -327,10 +328,11 @@ function projectMessage(
     return message
   }
   if (message.role === 'tool') {
-    if (rich) {
+    const analysis = context.analyses[index]
+    const forceCompact = shouldForceCompactOldExtract(message, index, context)
+    if (rich && !forceCompact) {
       return message
     }
-    const analysis = context.analyses[index]
     if (analysis === undefined) {
       return message
     }
@@ -370,6 +372,40 @@ function isExactRequiredMessage(index: number, context: ProjectionContext): bool
     return true
   }
   return index === context.lastIndex && message.role !== 'tool'
+}
+
+function shouldForceCompactOldExtract(
+  message: ToolMessage,
+  index: number,
+  context: ProjectionContext,
+): boolean {
+  if (
+    message.name !== 'extract_content' ||
+    Buffer.byteLength(message.content, 'utf8') <= LARGE_EXTRACT_PROJECTION_BYTES
+  ) {
+    return false
+  }
+  return isOlderThanLatestToolGroup(index, context)
+}
+
+function isOlderThanLatestToolGroup(index: number, context: ProjectionContext): boolean {
+  let latestToolIndex = -1
+  for (let cursor = context.messages.length - 1; cursor >= 0; cursor--) {
+    if (context.messages[cursor]?.role === 'tool') {
+      latestToolIndex = cursor
+      break
+    }
+  }
+  if (latestToolIndex < 0 || index === latestToolIndex) {
+    return false
+  }
+  for (let cursor = index + 1; cursor <= latestToolIndex; cursor++) {
+    const message = context.messages[cursor]
+    if (message?.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0) {
+      return true
+    }
+  }
+  return false
 }
 
 function buildProjectedToolPayload(

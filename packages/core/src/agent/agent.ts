@@ -208,6 +208,34 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             result.terminationReason !== 'timeout',
         )
 
+      const detectSoftBudgetTrigger = (): SoftBudgetTrigger | undefined => {
+        const limits = resolvedBudget.limits
+        const elapsedMs = runState.usage.elapsedMs
+        if (
+          limits.maxWallTimeMs > 0 &&
+          elapsedMs < limits.maxWallTimeMs &&
+          elapsedMs / limits.maxWallTimeMs >= 0.8
+        ) {
+          return 'wall-time'
+        }
+        const remaining = runState.remainingContext()
+        if (
+          limits.maxContextBytes > 0 &&
+          remaining.bytes > 0 &&
+          remaining.bytes / limits.maxContextBytes < 0.2
+        ) {
+          return 'context'
+        }
+        if (
+          limits.maxContextTokens > 0 &&
+          remaining.tokens > 0 &&
+          remaining.tokens / limits.maxContextTokens < 0.2
+        ) {
+          return 'context'
+        }
+        return undefined
+      }
+
       const isParallelSafeCall = (call: ToolCall): boolean => {
         const definition = toolDefinitions.get(call.name)
         return definition?.readOnly === true && definition?.parallelSafe === true
@@ -565,6 +593,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
       let finalizationRetryPending = false
       let shorterFinalization = false
       let finalizationReason: FinalizationReason | undefined
+      let softBudgetTrigger: SoftBudgetTrigger | undefined
       let finalizationFailure: string | undefined
       let pendingBudgetExhaustion: ToolBudgetExhausted | undefined
       let lastContextProjection: ContextProjection | undefined
@@ -601,14 +630,23 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             finalizationReason = 'max-steps-reached'
             finalizingWithoutTools = true
           }
+          if (!finalizingWithoutTools && hasUsableEvidence()) {
+            const trigger = detectSoftBudgetTrigger()
+            if (trigger !== undefined) {
+              softBudgetTrigger = trigger
+              finalizationReason = 'budget-exhausted'
+              finalizingWithoutTools = true
+            }
+          }
           if (finalizingWithoutTools) {
             if (finalizationAttempted && !finalizationRetryPending) {
               outcome = {
                 status: 'failed',
-                error:
-                  pendingBudgetExhaustion === undefined
-                    ? 'tool-free finalization was already attempted'
-                    : budgetExhaustionMessage(pendingBudgetExhaustion),
+                error: finalizationTriggerMessage(
+                  pendingBudgetExhaustion,
+                  softBudgetTrigger,
+                  'tool-free finalization was already attempted',
+                ),
                 errorCode: 'resource-limit',
                 retryable: false,
                 attempts: currentProviderAttempts,
@@ -642,6 +680,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
                 projection: lastContextProjection,
                 pendingBudget: pendingBudgetExhaustion,
                 reason: finalizationReason ?? 'budget-exhausted',
+                ...(softBudgetTrigger === undefined ? {} : { softBudgetTrigger }),
                 steps,
                 shorter: shorterFinalization,
               })
@@ -782,10 +821,11 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
                 ? { status: 'max-steps-reached', partial: true }
                 : {
                     status: 'failed',
-                    error:
-                      pendingBudgetExhaustion === undefined
-                        ? finalizationFailure
-                        : `${budgetExhaustionMessage(pendingBudgetExhaustion)}; ${finalizationFailure}`,
+                    error: finalizationTriggerMessage(
+                      pendingBudgetExhaustion,
+                      softBudgetTrigger,
+                      finalizationFailure,
+                    ),
                     errorCode: 'resource-limit',
                     retryable: false,
                     attempts: currentProviderAttempts,
@@ -871,12 +911,19 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
             retryable: false,
             attempts: currentProviderAttempts,
           }
-        } else if (pendingBudgetExhaustion !== undefined && finalizationAttempted) {
+        } else if (
+          finalizationAttempted &&
+          (pendingBudgetExhaustion !== undefined || finalizationReason === 'budget-exhausted')
+        ) {
           const providerError = toProviderRequestError(error)
           finalizationFailure = `final synthesis failed: ${providerError.message}`
           outcome = {
             status: 'failed',
-            error: `${budgetExhaustionMessage(pendingBudgetExhaustion)}; final synthesis failed: ${providerError.message}`,
+            error: finalizationTriggerMessage(
+              pendingBudgetExhaustion,
+              softBudgetTrigger,
+              finalizationFailure,
+            ),
             errorCode: 'resource-limit',
             retryable: false,
             attempts: currentProviderAttempts,
@@ -914,6 +961,7 @@ export function createAgentLoop(dependencies: AgentLoopDependencies): AgentLoop 
         recordedToolCalls,
         lastContextProjection,
         pendingBudgetExhaustion,
+        softBudgetTrigger,
         finalizationReason,
         steps,
         finalizationFailure,
@@ -1065,6 +1113,7 @@ type AgentOutcome =
   | { readonly status: 'cancelled'; readonly cancelReason: RunCancelReason }
 
 type FinalizationReason = 'budget-exhausted' | 'max-steps-reached'
+type SoftBudgetTrigger = 'wall-time' | 'context'
 
 interface ToolCallExecutionOutcome {
   readonly call: ToolCall
@@ -1099,6 +1148,31 @@ function retrievalCallKey(call: ToolCall): string | undefined {
     return `snapshot:${call.arguments.snapshotId}`
   }
   return `tool:${call.name}:${JSON.stringify(call.arguments)}`
+}
+
+function finalizationTriggerMessage(
+  pendingBudget: ToolBudgetExhausted | undefined,
+  softBudgetTrigger: SoftBudgetTrigger | undefined,
+  fallback: string,
+): string {
+  if (pendingBudget !== undefined) {
+    return `${budgetExhaustionMessage(pendingBudget)}; ${fallback}`
+  }
+  if (softBudgetTrigger !== undefined) {
+    return `${softBudgetTriggerPhrase(softBudgetTrigger)}; ${fallback}`
+  }
+  return fallback
+}
+
+function softBudgetUncertainty(trigger: SoftBudgetTrigger): string {
+  const phrase = softBudgetTriggerPhrase(trigger)
+  return `${phrase.charAt(0).toUpperCase()}${phrase.slice(1)}; the answer may be incomplete.`
+}
+
+function softBudgetTriggerPhrase(trigger: SoftBudgetTrigger): string {
+  return trigger === 'wall-time'
+    ? 'retrieval stopped after using most of the run wall-time budget'
+    : 'retrieval stopped with less than 20% of the context budget remaining'
 }
 
 function budgetExhaustionMessage(budget: ToolBudgetExhausted): string {
@@ -1963,6 +2037,7 @@ function buildRunEvidence(
   recordedToolCalls: readonly RecordedToolCall[],
   projection: ContextProjection | undefined,
   pendingBudget: ToolBudgetExhausted | undefined,
+  softBudgetTrigger: SoftBudgetTrigger | undefined,
   finalizationReason: FinalizationReason | undefined,
   steps: number,
   finalizationFailure: string | undefined,
@@ -1980,9 +2055,11 @@ function buildRunEvidence(
           ),
   }
   let uncertainty =
-    pendingBudget === undefined
-      ? undefined
-      : `Retrieval stopped after ${pendingBudget.resource}; the answer may be incomplete.`
+    pendingBudget !== undefined
+      ? `Retrieval stopped after ${pendingBudget.resource}; the answer may be incomplete.`
+      : softBudgetTrigger === undefined
+        ? undefined
+        : softBudgetUncertainty(softBudgetTrigger)
   if (finalizationReason === 'max-steps-reached') {
     uncertainty = `Run reached max steps (${steps}); the answer may be incomplete.`
   }
@@ -2093,6 +2170,7 @@ interface BuildFinalizationMessagesInput {
   readonly recordedToolCalls: readonly RecordedToolCall[]
   readonly projection: ContextProjection | undefined
   readonly pendingBudget: ToolBudgetExhausted | undefined
+  readonly softBudgetTrigger?: SoftBudgetTrigger
   readonly reason: FinalizationReason
   readonly steps: number
   readonly shorter: boolean
@@ -2117,7 +2195,9 @@ function buildFinalizationMessages(input: BuildFinalizationMessagesInput): reado
       ? `Run reached max steps (${input.steps}); the answer may be incomplete.`
       : input.pendingBudget !== undefined
         ? `Retrieval stopped after ${input.pendingBudget.resource}; the answer may be incomplete.`
-        : 'Retrieval stopped before the answer was complete.'
+        : input.softBudgetTrigger !== undefined
+          ? softBudgetUncertainty(input.softBudgetTrigger)
+          : 'Retrieval stopped before the answer was complete.'
   const sections = [
     `Question: ${question.length === 0 ? '(not available)' : question}`,
     ...(progress === undefined ? [] : [`Recent progress: ${progress}`]),

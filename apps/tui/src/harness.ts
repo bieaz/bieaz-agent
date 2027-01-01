@@ -4,7 +4,7 @@ import { createJsonlRunStore, runStorePreset } from '@crawler-agent/run-store/in
 import { WebFetchClient, webFetchPreset } from '@crawler-agent/tools-webfetch/index.js'
 import { webSearchPreset } from '@crawler-agent/tools-websearch/index.js'
 import type { WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
-import { createMiniHarness } from '@crawler-agent/tui-core/index.js'
+import { RETRIEVAL_SYSTEM_PROMPT, createMiniHarness } from '@crawler-agent/tui-core/index.js'
 import type { MiniHarness, MiniHarnessOptions } from '@crawler-agent/tui-core/index.js'
 
 export interface TuiHarnessOptions {
@@ -24,6 +24,7 @@ export async function createTuiHarness(options: TuiHarnessOptions): Promise<Mini
 
   return createMiniHarness({
     provider: options.provider,
+    systemPrompt: RETRIEVAL_SYSTEM_PROMPT,
     plugins: [
       runStorePreset({ store: runStore }),
       webSearchPreset({ client: options.searchClient }),

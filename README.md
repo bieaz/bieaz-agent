@@ -46,7 +46,7 @@ WebSearch、WebFetch、Crawler Agent、Task Engine、JSONL Run Store 和基础 T
 - Runtime：Context、Plugin、EventDispatcher；
 - Core：Session、Message、Tool Registry / Runtime、Agent Loop；
 - LLM Adapter：MockProvider、DeepSeekProvider；
-- WebSearch：DuckDuckGo（默认）、Tavily（可选）；
+- WebSearch：博查 / Tavily（可选真实后端，按配置顺序 fallback）、DuckDuckGo（无 Key demo 路径）；
 - WebFetch：页面抓取、链接解析、正文提取和安全边界；
 - Crawler Agent：确定性 BFS、任务级策略、运行控制和 `crawl_site` 工具；
 - Run Store：JSONL Session / Event 日志、最终结果、完整性校验和审计回放；
@@ -212,7 +212,7 @@ flowchart TD
 用户搜索任务
   -> Provider 决定是否调用 websearch 以及 query / maxResults
   -> ToolRuntime 调用 websearch 工具
-  -> WebSearchClient 请求 DuckDuckGo 或 Tavily
+  -> WebSearchClient 请求已配置搜索后端（无 Key 时为 DuckDuckGo demo）
   -> 搜索结果 JSON 写回 Session
   -> Provider 基于结果生成最终回答
 ```
@@ -252,23 +252,26 @@ npm run dev
 npm run verify:clean
 ```
 
-默认没有 API Key 时，TUI 使用 MockProvider 和 DuckDuckGo，首次输入可演示一次搜索工具闭环。
+默认没有 API Key 时，TUI 使用 MockProvider 和 DuckDuckGo demo 搜索路径，首次输入可演示
+一次搜索工具闭环。设置 `BOCHA_API_KEY` 或 `TAVILY_API_KEY` 后，TUI 只使用真实搜索后端，
+不会把 DuckDuckGo 弱结果混入真实结果；两个 Key 都存在时按博查 → Tavily 顺序 fallback。
 TUI 已加载 WebSearch、WebFetch 和 Crawler preset；真实模型会根据任务选择已注册工具。
 
 ## 配置 API Key
 
-需要真实模型或 Tavily 搜索时，复制模板并填写：
+需要真实模型或博查 / Tavily 搜索时，复制模板并填写：
 
 ```sh
 cp .env.example .env
 ```
 
-| 变量                | 说明                                             |
-| ------------------- | ------------------------------------------------ |
-| `DEEPSEEK_API_KEY`  | 可选；设置后使用 DeepSeekProvider                |
-| `DEEPSEEK_BASE_URL` | 可选；默认 `https://api.deepseek.com`            |
-| `DEEPSEEK_MODEL`    | 可选；默认 `deepseek-chat`                       |
-| `TAVILY_API_KEY`    | 可选；设置后优先使用 Tavily，否则使用 DuckDuckGo |
+| 变量                | 说明                                                          |
+| ------------------- | ------------------------------------------------------------- |
+| `DEEPSEEK_API_KEY`  | 可选；设置后使用 DeepSeekProvider                             |
+| `DEEPSEEK_BASE_URL` | 可选；默认 `https://api.deepseek.com`                         |
+| `DEEPSEEK_MODEL`    | 可选；默认 `deepseek-chat`                                    |
+| `BOCHA_API_KEY`     | 可选；博查网页搜索 Key，设置后作为真实后端                    |
+| `TAVILY_API_KEY`    | 可选；Tavily Key；与博查同时存在时位于博查之后，作为 fallback |
 
 Node.js 不会自动读取 `.env`。启动前在当前 shell 中加载：
 
@@ -410,10 +413,15 @@ const crawler = crawlerPreset({ client: new WebFetchClient() })
 
 ### 搜索后端选择
 
-- 设置了 `TAVILY_API_KEY`：TUI 使用 Tavily + DuckDuckGo 多后端融合；
-- 否则使用 DuckDuckGo 单后端；
-- 多后端默认使用 `interleave` 策略和 `partial` 失败策略；
+- 同时设置 `BOCHA_API_KEY` 与 `TAVILY_API_KEY`：按 `bocha → tavily` 顺序 fallback，
+  前一个后端失败或空结果时才继续；
+- 只设置任一真实 Key：只使用该真实后端，不接入 DuckDuckGo；
+- 两个真实 Key 都未设置：只使用 DuckDuckGo demo 路径，结果不会被描述为真实 SERP；
+- `MultiWebSearchClient` 默认保持 `fanout` 兼容；TUI 默认使用 `fallback`；
 - 搜索后端由应用层根据环境变量选择，不是模型决定的。
+
+TUI 默认使用通用检索提示词、最多 12 步和 30 秒工具超时；`balanced` 默认搜索/抓取超时为
+15 秒，`high-recall` 为 20 秒；`websearch` 默认返回 8 条结果，最多 10 条。
 
 ### 接入新的搜索后端
 

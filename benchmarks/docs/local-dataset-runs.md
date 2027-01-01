@@ -13,15 +13,18 @@
 
 ## 运行汇总
 
-| 日期       | 数据集                          | profile     | 结果目录                                                                                   | completed | max-steps | output_error | mechanical          | 中位 Token |   中位墙钟 | 工具调用 | Provider attempts | unknown usage |
-| ---------- | ------------------------------- | ----------- | ------------------------------------------------------------------------------------------ | --------- | --------- | ------------ | ------------------- | ---------: | ---------: | -------: | ----------------: | ------------: |
-| 2026-12-18 | `phase-h-v1`                    | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-18-optimized-balanced-r2`                  | 20/20     | 0         | 0            | 12/20               |   15,360.5 |    9,812ms |       65 |                70 |             0 |
-| 2026-12-19 | `phase-h-v1`                    | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-19-optimized-balanced-task15-16`           | 19/20     | 1         | 0            | 13/20               |   10,164.5 | 13,911.5ms |       79 |                84 |             0 |
-| 2026-12-22 | `phase-h-v1`                    | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-h3-optimized-balanced`                  | 20/20     | 0         | 0            | 14/20               |    9,906.5 |  9,303.5ms |       67 |                70 |             0 |
-| 2026-12-22 | `phase-h-v2`（23 题子集）       | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-ready-23`                    | 23/23     | 0         | 0            | 15/23               |     13,013 |   10,221ms |      111 |               108 |             0 |
-| 2026-12-22 | `phase-h-v2`（30 题）           | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-balanced`                    | 30/30     | 0         | 0            | 24/30（复评 25/30） |     11,716 |  8,972.5ms |      117 |               123 |             0 |
-| 2026-12-22 | `phase-h-v2`（30 题）           | high-recall | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-high-recall`                 | 28/30     | 1         | 0            | 23/30（复评 24/30） |   12,498.5 |    7,636ms |      126 |               119 |             0 |
-| 2026-12-22 | `phase-h-v2`（30 题，检索恢复） | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-balanced-retrieval-recovery` | 30/30     | 0         | 0            | 19/30               |   11,320.5 |  9,349.5ms |      117 |               119 |             0 |
+| 日期       | 数据集                                         | profile     | 结果目录                                                                                   | completed | max-steps | output_error | mechanical          | 中位 Token |   中位墙钟 | 工具调用 | Provider attempts | unknown usage |
+| ---------- | ---------------------------------------------- | ----------- | ------------------------------------------------------------------------------------------ | --------- | --------- | ------------ | ------------------- | ---------: | ---------: | -------: | ----------------: | ------------: |
+| 2026-12-18 | `phase-h-v1`                                   | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-18-optimized-balanced-r2`                  | 20/20     | 0         | 0            | 12/20               |   15,360.5 |    9,812ms |       65 |                70 |             0 |
+| 2026-12-19 | `phase-h-v1`                                   | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-19-optimized-balanced-task15-16`           | 19/20     | 1         | 0            | 13/20               |   10,164.5 | 13,911.5ms |       79 |                84 |             0 |
+| 2026-12-22 | `phase-h-v1`                                   | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-h3-optimized-balanced`                  | 20/20     | 0         | 0            | 14/20               |    9,906.5 |  9,303.5ms |       67 |                70 |             0 |
+| 2026-12-22 | `phase-h-v2`（23 题子集）                      | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-ready-23`                    | 23/23     | 0         | 0            | 15/23               |     13,013 |   10,221ms |      111 |               108 |             0 |
+| 2026-12-22 | `phase-h-v2`（30 题）                          | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-balanced`                    | 30/30     | 0         | 0            | 24/30（复评 25/30） |     11,716 |  8,972.5ms |      117 |               123 |             0 |
+| 2026-12-22 | `phase-h-v2`（30 题）                          | high-recall | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-high-recall`                 | 28/30     | 1         | 0            | 23/30（复评 24/30） |   12,498.5 |    7,636ms |      126 |               119 |             0 |
+| 2026-12-22 | `phase-h-v2`（30 题，检索恢复）                | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-phase-h-v2-balanced-retrieval-recovery` | 30/30     | 0         | 0            | 19/30               |   11,320.5 |  9,349.5ms |      117 |               119 |             0 |
+| 2026-12-28 | `phase-h-v2`（30 题，H4 当前实现、无博查 Key） | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-28-h4-v2-tavily-only-balanced`             | 30/30     | 0         | 0            | 20/30               |       未知 | 11,008.5ms |   见下节 |            见下节 |            30 |
+| 2026-12-28 | `phase-h-v2`（30 题，H4 当前实现 + H1 trace）  | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-28-h4-v2-h1trace-balanced`                 | 29/30     | 0         | 0            | 19/30               |   12,327.5 |   11,474ms |      136 |               135 |             0 |
+| 2026-12-28 | `phase-h-v2`（30 题，H4 后续优化实现）         | balanced    | `/home/bieaz/crawler-agent-phase-h-runs/2026-12-28-h4.1-v2-h1trace-balanced`               | 30/30     | 0         | 0            | 19/30               |   12,112.5 |    8,884ms |      131 |               135 |             0 |
 
 ## 2026-12-22：H3 后 `phase-h-v1` optimized/balanced
 
@@ -218,3 +221,117 @@
   本次三次完整 30 题运行均标记 6 个 `snapshotDriftRiskCases`；
 - 机械结果仍只作 hint：`h2-v2-04` 拒绝被旧规则误判为通过，`h2-v2-24` 错误算术被正确判失败，
   说明必须结合 rubric 复核。
+
+## 2026-12-22：H4 检索主链路前后对照（Task 6，待补）
+
+- 实现范围：默认路径七类失败分类与搜索覆盖统计、博查/Tavily 共享 HTTP 契约与参数、
+  `bocha → tavily` fallback、TUI 默认搜索装配、统一超时链、检索专用提示词；
+- H4 前基线尝试：结果目录
+  `/home/bieaz/crawler-agent-phase-h-runs/2026-12-22-h4-baseline-balanced`，数据集
+  `phase-h-v2`（30 题），profile `balanced`，label `h4-baseline`，代码基线为 commit `c38626a`
+  加 Task 1 基准统计改动（产品源码未变）；
+- 基线结果：30/30 `failed`，失败分类全部为 `execution-error`；`searchToolCalls=0`、
+  `searchNonEmptyCases=0`、`unknownTokenUsage=30`、中位墙钟 36,861.5ms；rollup 无工具调用和
+  Provider attempts；
+- 根因：执行环境 DNS 解析失败，Runner 返回 `fetch failed`（DeepSeek 与搜索域名均不可解析）。
+  因此该轮不是有效 H4 基线，不用于计算前后收益，也不据此进入 H5；
+- H4 后离线验证：H4 相关回归 7 个测试文件、73 个测试通过；全量产品测试排除独立 Runner
+  harness 既有用例后为 58 个测试文件、583 个测试通过；`format:check`、`typecheck`、`build`
+  通过；完整 `npm run check` 仍只在独立维护的 Runner harness 预算用例处失败；
+- 博查真实网络路径和 Tavily 真实网络路径均因 DNS 不可用未执行；博查还需要 `BOCHA_API_KEY`。
+  无 Key 的 DuckDuckGo 路径同样受 DNS 阻塞；fake-client 契约与 fallback 装配测试已覆盖；
+- 待补对照：恢复 DNS 与网络后，在相同模型参数、题集和网络条件下重跑 H4 前基线与 H4 后默认
+  路径，记录搜索非空率、真实后端使用比例、fallback 次数、工具失败/超时、max-steps、平均步数、
+  p95 时延、Token、机械通过率、格式错误、引用不可追溯和失败分类；完成前不宣告 H4 最终通过。
+
+## 2026-12-28：H4 当前实现 `phase-h-v2` 本地试跑（尚未配置 `BOCHA_API_KEY`）
+
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2026-12-28-h4-v2-tavily-only-balanced`；
+- 代码状态：commit `c38626a` 加当前 H4 未提交改动；数据集 `phase-h-v2`（30 题）；
+  profile `balanced`；运行日 `2026-12-28`；
+- 搜索 Key：`.env` 已配置 `TAVILY_API_KEY`，未配置 `BOCHA_API_KEY`；
+- 结果：30/30 `completed`，0 `failed`/`cancelled`/`max-steps`/`output_error`；
+  机械通过 20/30，`must_not_include` 违规 0；失败分类为 `ok=20`、`answer-mismatch=10`，
+  其余五类均为 0；
+- 机械未通过题：`h2-v2-02`、`h2-v2-04`、`h2-v2-07`、`h2-v2-14`、`h2-v2-15`、
+  `h2-v2-16`、`h2-v2-17`、`h2-v2-24`、`h2-v2-25`、`h2-v2-26`；机械结果仍只作 hint，
+  需按 rubric 复核；
+- 墙钟：中位 11,008.5ms，p95 约 21,814.75ms，总墙钟 387,718ms，最大 41,821ms；
+  `snapshotDriftRiskCases=6`；
+- Token usage：30/30 未知（当前 Runner trace 没有 H1 runTrace，不能写成真实 0）；
+- 工具 trace：当前 `apps/runner` 只写消息 JSONL，未写 H1 runTrace/context trace，因此
+  local-bench 正式 summary 中 `toolCalls=0`、`providerAttempts=0`、`searchToolCalls=0`、
+  `searchNonEmptyCases=0`；对 30 个 Runner JSONL 补充解析得到 120 次工具调用：
+  `websearch` 28 次、`fetch_page` 39 次、`extract_content` 53 次；18/30 题至少调用一次
+  `websearch`，28/28 次 `websearch` 返回了非空结果（这是 Runner trace 观察值，不是 H1 审计口径）；
+- 重要边界：当前 `apps/runner/src/search.ts` 构造的是 Tavily + Bing RSS + DuckDuckGo 搜索链，
+  不读取 `BOCHA_API_KEY`；因此后续仅在 `.env` 写入博查 Key 不会改变这条本地 Runner 基准路径。
+  要让博查进入基准，需要独立更新 Runner 复用 `createTuiSearchClient` 或接入博查后端；这不在
+  当前 H4 产品主线的自动改动范围内；
+- 该轮是“写入博查 Key 前”的当前状态试跑，不是 H4 前/后隔离对照。H4-Task 6 仍需在相同模型、
+  网络和题集条件下分别重跑干净的 H4 前基线与 H4 后默认路径，博查实网验证继续标记为 pending。
+
+## 2026-12-28：H4 当前实现 `phase-h-v2` H1 trace 复跑
+
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2026-12-28-h4-v2-h1trace-balanced`；
+- 代码状态：commit `c38626a` 加当前 H4 未提交改动，以及本次恢复的 Runner H1 RunStore trace 输出；
+- 数据集：`phase-h-v2`（30 题）；profile `balanced`；运行日 `2026-12-28`；未配置 `BOCHA_API_KEY`；
+- 结果：29/30 `completed`，1/30 `failed`（`h2-v2-13`），0 `cancelled`/`max-steps`/
+  `output_error`；机械通过 19/30，`must_not_include` 违规 0；
+- 失败分类：`ok=19`、`execution-error=1`、`answer-mismatch=10`、`format-error=0`、
+  `tool-timeout=0`、`max-steps=0`、`output-error=0`；
+- Token：`unknownTokenUsage=0`；中位 total 12,327.5（input 11,839.5、output 671.5），
+  总 Token 591,272，p95 total 约 47,141.35；
+- 墙钟：中位 11,474ms、p95 约 23,563.85ms、总墙钟 418,063ms、最大 64,799ms；
+  `snapshotDriftRiskCases=6`；
+- 工具：136 次（`websearch` 38、`fetch_page` 46、`extract_content` 52）；
+  Provider attempts 135；`searchToolCalls=38`、`searchNonEmptyCases=22`，38/38 次
+  `websearch` 返回非空结果；
+- 对照 2026-12-22 H3 检索恢复（同数据集、同 profile）：机械通过 19/30 持平；
+  `completed` 从 30/30 变为 29/30；中位 Token +约 8.9%，总 Token +约 15.7%，中位墙钟
+  +约 22.7%，p95 墙钟 +约 31.8%，总墙钟 +约 30.9%，工具调用 +16.2%（`extract_content`
+  37→52，`fetch_page` 38→46，`websearch` 42→38）；由于 Runner 搜索链和 TUI 搜索链仍未统一，
+  这不是受控的 H4 前后对照；
+- 主要问题：
+  - `h2-v2-13` 在 64.8s 因 `maxWallTimeMs=60,000` 失败；其中两次 `extract_content` 的
+    `find` 分别耗时约 24.1s 和 24.0s（1.18MB HTML）。初步定位到 `findTextOccurrences`
+    每次重建整页 compact search index，且 `buildHeadingSpans` 对每个 heading 重复重建；
+    每次字符都做 NFKC/小写/正则处理，且同步阻塞事件循环，工具超时无法在扫描中触发；
+  - 20 次工具失败/超时中包含网络错误、3 次 `unsafe-address`、2 次 12s fetch 超时、
+    多次 `extract_content` 未命中或无效选择器；`h2-v2-26` 出现
+    `retainRawHtml requires a configured artifact store`；
+  - Runner harness 仍显式设置 `toolTimeoutMs=12,000`，与 H4 profile 的 30,000ms 工具预算不一致，
+    导致 H4 的 15s/20s/30s 超时链在这条路径上被提前截断；
+  - 当前 Runner 的 `FallbackWebSearchClient` 不输出 backend diagnostics，H1 trace 中
+    `websearch.diagnostics.backends` 为空，无法从本轮准确统计后端健康与 fallback 次数；
+  - Token 增长主要伴随 Provider attempts 增加：119→135；单次工具结果平均估算 Token 略降，
+    但额外步骤和更大的工具 schema 抵消了节省。
+
+## 2026-12-28：H4 后续优化后 `phase-h-v2` H1 trace 复跑
+
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2026-12-28-h4.1-v2-h1trace-balanced`；
+- 实现范围：snapshot compact search index 复用、MiniHarness artifactStore 注入、Runner 超时对齐、
+  Runner 搜索链 backend diagnostics、瞬态 fetch 一次自动重试；
+- 结果：30/30 `completed`，0 `failed`/`cancelled`/`max-steps`/`output_error`；机械通过 19/30，
+  `must_not_include` 违规 0；失败分类为 `ok=19`、`answer-mismatch=11`，其余五类均为 0；
+- `h2-v2-13` 从 H4 基线的 64.8s 失败变为 19.1s completed，且机械通过；此前“两次 find
+  约 24s”未再出现；
+- Token：`unknownTokenUsage=0`；中位 total 12,112.5（input 11,478.5、output 721.5），总 Token
+  624,901，p95 total 约 64,181.3；
+- 墙钟：中位 8,884ms、p95 约 26,650.85ms、总墙钟 344,713ms、最大 31,654ms；
+  `snapshotDriftRiskCases=6`；
+- 工具：131 次（`websearch` 37、`fetch_page` 34、`extract_content` 60）；Provider attempts 135；
+  `searchToolCalls=37`、`searchNonEmptyCases=22`，37/37 次搜索非空；search diagnostics 现在可见：
+  Tavily 36 次 succeeded / 1 次 failed，Bing RSS 1 次 succeeded / 36 次 skipped，DuckDuckGo 37 次
+  skipped；
+- 相对 H4 基线（同题集、H1 trace）：completed 29→30、failed 1→0、机械通过 19→19；中位
+  Token 12,327.5→12,112.5（约 -1.7%），总 Token 591,272→624,901（约 +5.7%），中位墙钟
+  11,474→8,884ms（约 -22.6%），p95 墙钟 23,563.85→26,650.85ms（约 +13.1%），总墙钟
+  418,063→344,713ms（约 -17.5%），最大墙钟 64,799→31,654ms（约 -51.2%），工具调用
+  136→131，工具失败数 20→24；
+- 相对 2026-12-22 H3 基线：中位墙钟 9,349.5→8,884ms（约 -5.0%），但中位 Token
+  11,320.5→12,112.5（约 +7.0%）、总 Token 511,195→624,901（约 +22.2%）、p95 墙钟
+  17,878.1→26,650.85ms（约 +49.1%）、工具调用 117→131（约 +12.0%）；
+- 本轮解决了 `h2-v2-13` 大页面 find 失败，但总 Token、p95 和工具失败数仍有回退；H4 后续优化决策门
+  未通过，不进入 H5。下一轮应限制长 fetch 的自动重试、减少重复 extract/高 Token 题，并继续
+  降低 p95 长尾；博查实网验证仍为 pending。

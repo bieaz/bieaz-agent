@@ -1,5 +1,9 @@
+export type { BochaClientOptions } from './bocha.js'
+export { BochaClient } from './bocha.js'
 export type { DuckDuckGoClientOptions } from './duckduckgo.js'
 export { DuckDuckGoClient } from './duckduckgo.js'
+export type { SearchJsonRequestOptions } from './request.js'
+export { requestSearchJson } from './request.js'
 export type { TavilyClientOptions } from './tavily.js'
 export { TavilyClient } from './tavily.js'
 export type {
@@ -22,6 +26,7 @@ export {
   DEFAULT_WEBSEARCH_MAX_SNIPPET_BYTES,
 } from './tool.js'
 export type {
+  MultiWebSearchMode,
   MultiWebSearchClientOptions,
   WebSearchBackend,
   WebSearchFailurePolicy,

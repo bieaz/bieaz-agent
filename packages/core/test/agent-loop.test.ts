@@ -600,6 +600,65 @@ describe('agent loop', () => {
     expect(result.evidence?.uncertainty).toContain('max steps')
   })
 
+  it('starts tool-free finalization before the next request when wall time is at least 80 percent used', async () => {
+    let fakeNow = 0
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
+    try {
+      const registry = createToolRegistry()
+      registry.register({
+        name: 'advance-clock',
+        description: 'Advance the wall clock and return evidence.',
+        parameters: { type: 'object' },
+        execute() {
+          fakeNow += 850
+          return {
+            content: 'evidence from the clock tool',
+            sources: [
+              {
+                sourceId: 'source:clock',
+                title: 'Clock evidence',
+                url: 'https://evidence.example/clock',
+              },
+            ],
+          }
+        },
+      })
+      const requests: LlmRequest[] = []
+      const provider: Provider = {
+        async request(request) {
+          requests.push({ ...request, messages: structuredClone(request.messages) })
+          if (request.tools.length === 0) {
+            return { type: 'final', content: 'wall threshold final answer' }
+          }
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'clock-1', name: 'advance-clock', arguments: {} }],
+          }
+        },
+      }
+      const loop = createAgentLoop({
+        provider,
+        runtime: createToolRuntime(registry),
+        events: createEventDispatcher<AgentEventMap>(),
+      })
+
+      const result = await loop.run(createSession('soft-wall-finalization'), 'research', {
+        runId: 'soft-wall-finalization-run',
+        maxSteps: 5,
+        budgetOverride: { maxWallTimeMs: 1_000 },
+      })
+
+      expect(requests.map((request) => request.tools.length)).toEqual([1, 0])
+      expect(result.status).toBe('completed')
+      expect(result.answer).toBe('wall threshold final answer')
+      expect(result.partial).toBe(true)
+      expect(result.completionReason).toBe('budget-exhausted')
+      expect(result.toolCalls).toHaveLength(1)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
   it('returns cancelled without requesting the provider when the run is already aborted', async () => {
     const request = vi.fn(async () => ({ type: 'final' as const, content: 'must not run' }))
     const loop = createAgentLoop({

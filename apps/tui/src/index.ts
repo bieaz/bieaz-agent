@@ -1,12 +1,7 @@
 import { createInterface } from 'node:readline/promises'
-import {
-  DuckDuckGoClient,
-  MultiWebSearchClient,
-  TavilyClient,
-} from '@crawler-agent/tools-websearch/index.js'
 import { DeepSeekProvider, createMockProvider } from '@crawler-agent/llm/index.js'
-import type { WebSearchBackend, WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
 import { createTuiHarness } from './harness.js'
+import { createTuiSearchClient } from './search-client.js'
 
 async function createProvider() {
   const apiKey = process.env.DEEPSEEK_API_KEY
@@ -28,29 +23,11 @@ async function createProvider() {
   })
 }
 
-function createSearchClient(): WebSearchClient {
-  const tavilyKey = process.env.TAVILY_API_KEY
-  const backends: WebSearchBackend[] = []
-  if (tavilyKey) {
-    backends.push({ name: 'tavily', client: new TavilyClient({ apiKey: tavilyKey }) })
-  }
-  backends.push({ name: 'duckduckgo', client: new DuckDuckGoClient() })
-
-  if (backends.length === 1) {
-    return backends[0]?.client ?? new DuckDuckGoClient()
-  }
-  return new MultiWebSearchClient({
-    backends,
-    strategy: 'interleave',
-    failurePolicy: 'partial',
-  })
-}
-
 async function main(): Promise<void> {
   const provider = await createProvider()
   const harness = await createTuiHarness({
     provider,
-    searchClient: createSearchClient(),
+    searchClient: createTuiSearchClient(),
   })
   harness.events.on('tool.called', (event) => {
     console.log(`tool called: ${(event as { name?: string }).name ?? 'unknown'}`)

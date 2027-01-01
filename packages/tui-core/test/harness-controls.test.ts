@@ -151,4 +151,83 @@ describe('mini harness run controls', () => {
       await harness.dispose()
     }
   })
+
+  it('defaults tool calls to a 30 second timeout and runs up to 12 steps', async () => {
+    const timeouts: number[] = []
+    let toolSteps = 0
+    const captureTool: ToolDefinition = {
+      name: 'capture',
+      description: 'Capture the execution context timeout.',
+      parameters: { type: 'object' },
+      execute(_input, context) {
+        timeouts.push(context?.timeoutMs ?? -1)
+        return { content: 'captured' }
+      },
+    }
+    const capturePlugin: Plugin = {
+      name: 'capture-test',
+      install(context) {
+        context.require(toolRegistryToken).register(captureTool)
+      },
+    }
+    const harness = await createMiniHarness({
+      provider: {
+        async request(request) {
+          if (request.tools.length === 0) {
+            return { type: 'final', content: 'finished after default step budget' }
+          }
+          toolSteps++
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: `capture-${toolSteps}`, name: 'capture', arguments: {} }],
+          }
+        },
+      },
+      plugins: [capturePlugin],
+    })
+
+    try {
+      const result = await harness.run('use the default budget')
+
+      expect(toolSteps).toBe(12)
+      expect(timeouts).toEqual(Array.from({ length: 12 }, () => 30_000))
+      expect(result.status).toBe('completed')
+    } finally {
+      await harness.dispose()
+    }
+  })
+
+  it('honors an explicit 30 second timeout override', async () => {
+    const observed: number[] = []
+    const captureTool: ToolDefinition = {
+      name: 'capture',
+      description: 'Capture the execution context timeout.',
+      parameters: { type: 'object' },
+      execute(_input, context) {
+        observed.push(context?.timeoutMs ?? -1)
+        return { content: 'captured' }
+      },
+    }
+    const capturePlugin: Plugin = {
+      name: 'capture-override-test',
+      install(context) {
+        context.require(toolRegistryToken).register(captureTool)
+      },
+    }
+    const harness = await createMiniHarness({
+      provider: createMockProvider({
+        toolCall: { id: 'capture-1', name: 'capture', arguments: {} },
+        finalAnswer: () => 'done',
+      }),
+      plugins: [capturePlugin],
+      toolTimeoutMs: 1_234,
+    })
+
+    try {
+      await harness.run('use the explicit timeout')
+      expect(observed).toEqual([1_234])
+    } finally {
+      await harness.dispose()
+    }
+  })
 })

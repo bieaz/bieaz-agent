@@ -39,6 +39,43 @@ describe('web search clients', () => {
     expect(result.results[0]?.snippet).toBe('snippet')
   })
 
+  it('sends optional Tavily parameters only when provided', async () => {
+    const fetchImpl = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ results: [] }), {
+          headers: { 'content-type': 'application/json' },
+        }),
+    )
+    const client = new TavilyClient({ apiKey: 'test-key', fetchImpl })
+
+    await client.search({ query: 'default query', maxResults: 2 })
+    await client.search({
+      query: 'news query',
+      maxResults: 3,
+      searchDepth: 'advanced',
+      topic: 'news',
+      timeRange: 'week',
+    })
+
+    const defaultBody = JSON.parse(String(fetchImpl.mock.calls[0]?.[1]?.body)) as Record<
+      string,
+      unknown
+    >
+    const enrichedBody = JSON.parse(String(fetchImpl.mock.calls[1]?.[1]?.body)) as Record<
+      string,
+      unknown
+    >
+    expect(defaultBody).toEqual({ query: 'default query', max_results: 2 })
+    expect(defaultBody).not.toHaveProperty('include_answer')
+    expect(enrichedBody).toEqual({
+      query: 'news query',
+      max_results: 3,
+      search_depth: 'advanced',
+      topic: 'news',
+      time_range: 'week',
+    })
+  })
+
   it('aborts DuckDuckGo requests when the configured timeout expires', async () => {
     let observedSignal: AbortSignal | undefined
     const fetchImpl = vi.fn((_input: URL | RequestInfo, init?: RequestInit) => {
@@ -61,6 +98,29 @@ describe('web search clients', () => {
     const client = new DuckDuckGoClient({ fetchImpl, timeoutMs: 5 })
 
     await expect(client.search({ query: 'slow' })).rejects.toThrow(/timed out|abort/i)
+    expect(observedSignal?.aborted).toBe(true)
+  })
+
+  it('passes an external abort signal through DuckDuckGo requests', async () => {
+    const controller = new AbortController()
+    let observedSignal: AbortSignal | undefined
+    const fetchImpl = vi.fn((_input: URL | RequestInfo, init?: RequestInit) => {
+      observedSignal = init?.signal ?? undefined
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener(
+          'abort',
+          () => reject(new DOMException('aborted', 'AbortError')),
+          { once: true },
+        )
+      })
+    })
+    const client = new DuckDuckGoClient({ fetchImpl })
+
+    const pending = client.search({ query: 'cancel', signal: controller.signal })
+    controller.abort()
+
+    await expect(pending).rejects.toThrow(/abort|cancel/i)
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
     expect(observedSignal?.aborted).toBe(true)
   })
 
@@ -324,7 +384,7 @@ describe('websearch payload budgets and source identity', () => {
     const highRecallState = createToolRunState(resolveRunBudget('high-recall'))
     const context = (runState: typeof balancedState) => ({
       signal: new AbortController().signal,
-      timeoutMs: 10_000,
+      timeoutMs: 30_000,
       runState,
     })
 
@@ -338,8 +398,28 @@ describe('websearch payload budgets and source identity', () => {
     expect(highRecall.providerContextBytes).toBeLessThanOrEqual(8_192)
     expect(highRecall.providerContextBytes).toBeGreaterThan(balanced.providerContextBytes)
     expect(calls).toEqual([
-      expect.objectContaining({ query: 'profile', timeoutMs: 3_500 }),
-      expect.objectContaining({ query: 'profile', timeoutMs: 5_000 }),
+      expect.objectContaining({ query: 'profile', timeoutMs: 15_000 }),
+      expect.objectContaining({ query: 'profile', timeoutMs: 20_000 }),
+    ])
+  })
+
+  it('defaults maxResults to 8, caps it at 10, and forwards the tool abort signal', async () => {
+    const calls: Array<{ maxResults: number | undefined; signal: AbortSignal | undefined }> = []
+    const tool = createWebSearchTool({
+      search: async (input) => {
+        calls.push({ maxResults: input.maxResults, signal: input.signal })
+        return { provider: 'fake', query: input.query, results: [] }
+      },
+    })
+    const controller = new AbortController()
+    const context = { signal: controller.signal, timeoutMs: 30_000 }
+
+    await tool.execute({ query: 'default count' }, context)
+    await tool.execute({ query: 'capped count', maxResults: 99 }, context)
+
+    expect(calls).toEqual([
+      { maxResults: 8, signal: controller.signal },
+      { maxResults: 10, signal: controller.signal },
     ])
   })
 
