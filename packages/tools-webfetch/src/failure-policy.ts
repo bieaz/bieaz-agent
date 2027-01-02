@@ -19,6 +19,55 @@ export interface RememberedFetchFailure extends WebFetchFailureClassification {
 }
 
 const deterministicFailures = new WeakMap<ToolRunState, Map<string, RememberedFetchFailure>>()
+const transientHostFailures = new WeakMap<ToolRunState, Map<string, number>>()
+
+const HOST_COOLDOWN_THRESHOLD = 2
+
+export interface HostFetchCooldown {
+  readonly host: string
+  readonly failures: number
+  readonly actionHint: string
+}
+
+function urlHost(rawUrl: string): string | undefined {
+  try {
+    return new URL(rawUrl.trim()).hostname.toLowerCase()
+  } catch {
+    return undefined
+  }
+}
+
+export function rememberTransientFetchFailure(
+  runState: ToolRunState | undefined,
+  url: string,
+  failure: RememberedFetchFailure,
+): void {
+  if (runState === undefined || failure.failureKind !== 'transient') return
+  const host = urlHost(url)
+  if (host === undefined) return
+  let memory = transientHostFailures.get(runState)
+  if (memory === undefined) {
+    memory = new Map<string, number>()
+    transientHostFailures.set(runState, memory)
+  }
+  memory.set(host, (memory.get(host) ?? 0) + 1)
+}
+
+export function getHostFetchCooldown(
+  runState: ToolRunState | undefined,
+  url: string,
+): HostFetchCooldown | undefined {
+  if (runState === undefined) return undefined
+  const host = urlHost(url)
+  if (host === undefined) return undefined
+  const failures = transientHostFailures.get(runState)?.get(host) ?? 0
+  if (failures < HOST_COOLDOWN_THRESHOLD) return undefined
+  return {
+    host,
+    failures,
+    actionHint: `Host ${host} failed ${String(failures)} times in this run and is cooled down. Use a different source or domain instead of retrying this host.`,
+  }
+}
 
 export function classifyWebFetchFailure(
   code: WebFetchErrorCode,

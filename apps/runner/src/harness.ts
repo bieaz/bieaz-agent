@@ -2,7 +2,12 @@ import { crawlerPreset } from '@crawler-agent/crawler-agent/index.js'
 import type { RunBudgetProfileInput } from '@crawler-agent/core/index.js'
 import { runStorePreset } from '@crawler-agent/run-store/index.js'
 import type { RunStore } from '@crawler-agent/run-store/index.js'
-import { WebFetchClient, webFetchPreset } from '@crawler-agent/tools-webfetch/index.js'
+import {
+  WebFetchClient,
+  createFirecrawlFallback,
+  webFetchPreset,
+  type FirecrawlFallback,
+} from '@crawler-agent/tools-webfetch/index.js'
 import { webSearchPreset } from '@crawler-agent/tools-websearch/index.js'
 import type { WebSearchClient } from '@crawler-agent/tools-websearch/index.js'
 import { RETRIEVAL_SYSTEM_PROMPT, createMiniHarness } from '@crawler-agent/tui-core/index.js'
@@ -23,8 +28,10 @@ export interface RunnerHarnessOptions {
   readonly fetchClient?: WebFetchClient
   readonly maxSteps?: number
   readonly toolTimeoutMs?: number
+  readonly toolNames?: readonly string[]
   readonly budgetProfile?: RunBudgetProfileInput
   readonly runStore?: RunStore
+  readonly renderFallback?: FirecrawlFallback
 }
 
 export async function createRunnerHarness(options: RunnerHarnessOptions): Promise<MiniHarness> {
@@ -34,10 +41,14 @@ export async function createRunnerHarness(options: RunnerHarnessOptions): Promis
     systemPrompt: RUNNER_SYSTEM_PROMPT,
     maxSteps: options.maxSteps ?? 12,
     ...(options.toolTimeoutMs === undefined ? {} : { toolTimeoutMs: options.toolTimeoutMs }),
+    ...(options.toolNames === undefined ? {} : { toolNames: options.toolNames }),
     plugins: [
       ...(options.runStore === undefined ? [] : [runStorePreset({ store: options.runStore })]),
       webSearchPreset({ client: options.searchClient }),
-      webFetchPreset({ client: fetchClient }),
+      webFetchPreset({
+        client: fetchClient,
+        ...(options.renderFallback === undefined ? {} : { renderFallback: options.renderFallback }),
+      }),
       crawlerPreset({ client: fetchClient }),
     ],
   })

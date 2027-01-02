@@ -41,6 +41,8 @@ export type BenchFailureCategory =
   | 'ok'
   | 'tool-timeout'
   | 'max-steps'
+  | 'budget-exhausted'
+  | 'tool-failure-limit'
   | 'execution-error'
   | 'output-error'
   | 'answer-mismatch'
@@ -56,6 +58,10 @@ export interface RunCaseResult {
   readonly searchToolCalls?: number
   readonly searchNonEmpty?: boolean
   readonly providerAttempts?: number
+  readonly completionReason?: string
+  readonly partial?: boolean
+  readonly budgetResource?: string
+  readonly finalizationTrigger?: string
   readonly tokenUsageStatus?: 'reported' | 'not-reported'
   readonly usage?: TokenUsage
   readonly mechanical?: AnswerEvaluation
@@ -83,6 +89,10 @@ export interface BenchRunSummary {
   readonly mechanicalPassed: number
   readonly mustNotIncludeViolations: number
   readonly unknownTokenUsage: number
+  readonly partialCases: number
+  readonly budgetExhaustedCases: number
+  readonly budgetResources: Readonly<Record<string, number>>
+  readonly finalizationTriggers: Readonly<Record<string, number>>
   readonly snapshotDriftRiskCases: number
   readonly medianWallTimeMs: number | undefined
   readonly medianTotalTokens: number | undefined
@@ -187,6 +197,8 @@ export function summarizeRunResults(results: readonly RunCaseResult[]): BenchRun
     ok: 0,
     'tool-timeout': 0,
     'max-steps': 0,
+    'budget-exhausted': 0,
+    'tool-failure-limit': 0,
     'execution-error': 0,
     'output-error': 0,
     'answer-mismatch': 0,
@@ -209,6 +221,12 @@ export function summarizeRunResults(results: readonly RunCaseResult[]): BenchRun
       0,
     ),
     unknownTokenUsage: results.filter((result) => result.tokenUsageStatus !== 'reported').length,
+    partialCases: results.filter((result) => result.partial === true).length,
+    budgetExhaustedCases: results.filter(
+      (result) => classifyBenchFailure(result) === 'budget-exhausted',
+    ).length,
+    budgetResources: countValues(results.map((result) => result.budgetResource)),
+    finalizationTriggers: countValues(results.map((result) => result.finalizationTrigger)),
     snapshotDriftRiskCases: results.filter((result) => result.snapshotDriftRisk === true).length,
     medianWallTimeMs: median(results.map((result) => result.wallTimeMs)),
     medianTotalTokens: median(reportedTotals),
@@ -236,11 +254,24 @@ export function classifyBenchFailure(result: RunCaseResult): BenchFailureCategor
     case 'failed':
       return /timeout|timed out/iu.test(result.error ?? '') ? 'tool-timeout' : 'execution-error'
     case 'completed':
+      if (result.completionReason === 'tool-failure-limit') return 'tool-failure-limit'
+      if (result.completionReason === 'budget-exhausted') {
+        return 'budget-exhausted'
+      }
       if (result.mechanical?.mechanicalPass === true) {
         return 'ok'
       }
       return (result.mechanical?.violations.length ?? 0) > 0 ? 'format-error' : 'answer-mismatch'
   }
+}
+
+function countValues(values: readonly (string | undefined)[]): Readonly<Record<string, number>> {
+  const counts: Record<string, number> = {}
+  for (const value of values) {
+    if (value === undefined) continue
+    counts[value] = (counts[value] ?? 0) + 1
+  }
+  return counts
 }
 
 function numericField(

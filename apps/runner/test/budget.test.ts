@@ -32,3 +32,16 @@ describe('Runner budget environment', () => {
     )
   })
 })
+
+describe('H5 Runner tool name environment', () => {
+  it('parses and deduplicates CRAWLER_AGENT_TOOL_NAMES', () => {
+    expect(
+      parseRunnerBudgetEnv({
+        CRAWLER_AGENT_TOOL_NAMES: 'websearch, fetch_page,websearch,extract_content',
+      }),
+    ).toEqual({
+      budgetProfile: 'balanced',
+      toolNames: ['websearch', 'fetch_page', 'extract_content'],
+    })
+  })
+})

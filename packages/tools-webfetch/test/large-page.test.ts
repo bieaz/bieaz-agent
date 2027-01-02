@@ -226,17 +226,18 @@ describe('large web pages and partial snapshots', () => {
       },
     })
     const keywordMissBody = JSON.parse(keywordMiss.result.content) as Record<string, any>
-    expect(keywordMiss.result.isError).toBe(true)
+    expect(keywordMiss.result.isError).not.toBe(true)
     expect(keywordMissBody).toMatchObject({
-      matched: false,
-      reason: 'keyword-no-match',
+      matched: true,
+      fallback: true,
+      fallbackReason: 'keyword-no-match',
       available: expect.arrayContaining(['15.5.22 Too Many Requests']),
       actionHint: expect.stringContaining('heading'),
     })
     expect(keywordMiss.result.diagnostics).toMatchObject({
-      reason: 'keyword-no-match',
-      available: expect.arrayContaining(['15.5.22 Too Many Requests']),
-      actionHint: expect.stringContaining('heading'),
+      matched: true,
+      fallback: true,
+      fallbackReason: 'keyword-no-match',
     })
     expect(fetchImpl).toHaveBeenCalledTimes(1)
   })

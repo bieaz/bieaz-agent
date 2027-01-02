@@ -67,3 +67,9 @@ export { classifyWebFetchFailure } from './failure-policy.js'
 export type { FetchPageToolOptions } from './tools.js'
 export type { WebFetchPresetOptions } from './preset.js'
 export { createWebFetchPresetDescriptor, webFetchPreset } from './preset.js'
+
+export {
+  createFirecrawlFallback,
+  type FirecrawlFallback,
+  type FirecrawlFallbackOptions,
+} from './firecrawl-fallback.js'

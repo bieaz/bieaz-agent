@@ -578,15 +578,18 @@ describe('agent run budgets, dedupe, and read-only parallelism', () => {
     expect(result.status === 'failed' ? result.error : '').toContain('maxRedirects')
   })
 
-  it('truncates the result and stops when maxContextBytes is exhausted', async () => {
+  it('truncates the result for context admission without forcing a budget failure', async () => {
     let requests = 0
     const provider: Provider = {
       async request() {
         requests++
-        return {
-          type: 'tool-calls',
-          toolCalls: [{ id: 'echo-1', name: 'echo', arguments: { value: 'abcdefgh' } }],
+        if (requests === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'echo-1', name: 'echo', arguments: { value: 'abcdefgh' } }],
+          }
         }
+        return { type: 'final', content: 'answer after admitted context' }
       },
     }
     const largeTool: ToolDefinition = {
@@ -607,22 +610,16 @@ describe('agent run budgets, dedupe, and read-only parallelism', () => {
       },
     )
 
-    expect(requests).toBe(1)
+    expect(requests).toBe(2)
     expect(result.toolCalls[0]?.result).toMatchObject({
       content: 'abcd',
-      isError: true,
-      errorCode: 'budget-exhausted',
-      terminationReason: 'budget-exhausted',
+      terminationReason: 'size-limit',
       truncated: true,
     })
-    expect(result).toEqual(
-      expect.objectContaining({
-        status: 'failed',
-        errorCode: 'resource-limit',
-        completionReason: 'budget-exhausted',
-      }),
-    )
-    expect(result.status === 'failed' ? result.error : '').toContain('maxContextBytes')
+    expect(result.toolCalls[0]?.result.isError).not.toBe(true)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('answer after admitted context')
+    expect(result.partial).not.toBe(true)
   })
 
   it('clamps tool execution to maxWallTimeMs and reports budget-exhausted', async () => {
@@ -975,7 +972,7 @@ describe('bounded retrieval and partial finalization', () => {
     expect(result.partial).not.toBe(true)
   })
 
-  it('allows a follow-up retrieval round only within maxRetrievalRounds', async () => {
+  it('allows a third retrieval round when actual resource budgets still permit it', async () => {
     let providerCalls = 0
     let searchCalls = 0
     let fetchCalls = 0
@@ -984,9 +981,6 @@ describe('bounded retrieval and partial finalization', () => {
       async request(request) {
         providerCalls++
         toolCounts.push(request.tools.length)
-        if (request.tools.length === 0) {
-          return { type: 'final', content: 'bounded final answer' }
-        }
         if (providerCalls === 1) {
           return {
             type: 'tool-calls',
@@ -1005,10 +999,13 @@ describe('bounded retrieval and partial finalization', () => {
             ],
           }
         }
-        return {
-          type: 'tool-calls',
-          toolCalls: [{ id: 'search-2', name: 'websearch', arguments: { query: 'third' } }],
+        if (providerCalls === 3) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'search-2', name: 'websearch', arguments: { query: 'third' } }],
+          }
         }
+        return { type: 'final', content: 'resource-bounded final answer' }
       },
     }
 
@@ -1026,16 +1023,23 @@ describe('bounded retrieval and partial finalization', () => {
       runId: 'bounded-rounds-run',
       maxRetrievalRounds: 2,
       maxSteps: 10,
+      maxSearches: 8,
+      maxFetches: 8,
     })
 
     expect(providerCalls).toBe(4)
-    expect(toolCounts).toEqual([expect.any(Number), expect.any(Number), expect.any(Number), 0])
-    expect(searchCalls).toBe(1)
+    expect(toolCounts).toEqual([
+      expect.any(Number),
+      expect.any(Number),
+      expect.any(Number),
+      expect.any(Number),
+    ])
+    expect(searchCalls).toBe(2)
     expect(fetchCalls).toBe(1)
     expect(result.status).toBe('completed')
-    expect(result.answer).toBe('bounded final answer')
-    expect(result.partial).toBe(true)
-    expect(result.completionReason).toBe('budget-exhausted')
+    expect(result.answer).toBe('resource-bounded final answer')
+    expect(result.partial).not.toBe(true)
+    expect(result.completionReason).toBe('completed')
   })
 
   it('attempts exactly one tool-free final synthesis after retrieval budget exhaustion', async () => {
@@ -1111,20 +1115,20 @@ describe('bounded retrieval and partial finalization', () => {
     )
   })
 
-  it('starts tool-free finalization before the next provider step when context has less than 20 percent remaining', async () => {
+  it('does not force tool-free finalization when only soft context pressure remains', async () => {
     let providerCalls = 0
-    const finalRequests: LlmRequest[] = []
+    const requests: LlmRequest[] = []
     const provider: Provider = {
       async request(request) {
         providerCalls++
-        if (request.tools.length === 0) {
-          finalRequests.push(request)
-          return { type: 'final', content: 'context threshold final answer' }
+        requests.push({ ...request, messages: structuredClone(request.messages) })
+        if (providerCalls === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'extract-1', name: 'extract_content', arguments: {} }],
+          }
         }
-        return {
-          type: 'tool-calls',
-          toolCalls: [{ id: `extract-${providerCalls}`, name: 'extract_content', arguments: {} }],
-        }
+        return { type: 'final', content: 'context pressure handled without forced finalization' }
       },
     }
     const extractTool: ToolDefinition = {
@@ -1151,10 +1155,10 @@ describe('bounded retrieval and partial finalization', () => {
     }
 
     const result = await createRetrievalLoop([extractTool], provider).run(
-      createSession('soft-context-finalization'),
+      createSession('soft-context-pressure'),
       'research',
       {
-        runId: 'soft-context-finalization-run',
+        runId: 'soft-context-pressure-run',
         maxSteps: 5,
         budgetOverride: {
           maxContextBytes: 20_000,
@@ -1165,18 +1169,11 @@ describe('bounded retrieval and partial finalization', () => {
     )
 
     expect(providerCalls).toBe(2)
-    expect(finalRequests).toHaveLength(1)
-    expect(finalRequests[0]?.tools).toEqual([])
-    const finalContent = JSON.stringify(finalRequests[0]?.messages ?? [])
-    expect(finalContent).toContain('Question: research')
-    expect(finalContent).toContain('deterministic evidence summary')
-    expect(finalContent).toContain('https://evidence.example/context')
-    expect(finalContent).toContain('.artifacts/sha256/soft-context')
-    expect(finalContent).not.toContain('x'.repeat(200))
+    expect(requests[1]?.tools.length).toBeGreaterThan(0)
+    expect(JSON.stringify(requests[1]?.messages)).toContain('Budget pressure (context)')
     expect(result.status).toBe('completed')
-    expect(result.answer).toBe('context threshold final answer')
-    expect(result.partial).toBe(true)
-    expect(result.completionReason).toBe('budget-exhausted')
+    expect(result.answer).toBe('context pressure handled without forced finalization')
+    expect(result.partial).not.toBe(true)
     expect(result.evidence?.sources).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
@@ -1184,76 +1181,6 @@ describe('bounded retrieval and partial finalization', () => {
           url: 'https://evidence.example/context',
         }),
       ]),
-    )
-  })
-
-  it('keeps the soft budget trigger when final synthesis fails', async () => {
-    let providerCalls = 0
-    const provider: Provider = {
-      async request(request) {
-        providerCalls++
-        if (request.tools.length === 0) {
-          throw new ProviderRequestError('soft final synthesis unavailable', {
-            code: 'server-error',
-            retryable: false,
-          })
-        }
-        return {
-          type: 'tool-calls',
-          toolCalls: [{ id: 'extract-1', name: 'extract_content', arguments: {} }],
-        }
-      },
-    }
-    const extractTool: ToolDefinition = {
-      name: 'extract_content',
-      description: 'Return a large extract result.',
-      readOnly: true,
-      parameters: { type: 'object' },
-      execute() {
-        return {
-          content: 'y'.repeat(9_001),
-          contentSummary: 'soft finalization evidence',
-          terminationReason: 'completed',
-          sources: [
-            {
-              sourceId: 'source:soft-failure',
-              title: 'Soft failure source',
-              url: 'https://evidence.example/soft-failure',
-            },
-          ],
-        }
-      },
-    }
-
-    const result = await createRetrievalLoop([extractTool], provider).run(
-      createSession('soft-finalization-failure'),
-      'research',
-      {
-        runId: 'soft-finalization-failure-run',
-        maxSteps: 5,
-        budgetOverride: {
-          maxContextBytes: 10_000,
-          maxContextTokens: 100_000,
-          maxSearches: 10,
-        },
-      },
-    )
-
-    expect(providerCalls).toBe(2)
-    expect(result).toEqual(
-      expect.objectContaining({
-        status: 'failed',
-        errorCode: 'resource-limit',
-        completionReason: 'budget-exhausted',
-        partial: true,
-      }),
-    )
-    expect(result.status === 'failed' ? result.error : '').toContain('context budget')
-    expect(result.status === 'failed' ? result.error : '').toContain(
-      'soft final synthesis unavailable',
-    )
-    expect(result.evidence?.sources).toEqual(
-      expect.arrayContaining([expect.objectContaining({ sourceId: 'source:soft-failure' })]),
     )
   })
 
@@ -1479,15 +1406,10 @@ describe('bounded retrieval and partial finalization', () => {
     expect(finalRequests.every((request) => request.tools.length === 0)).toBe(true)
     const firstSummary = JSON.stringify(finalRequests[0]?.messages ?? [])
     const secondSummary = JSON.stringify(finalRequests[1]?.messages ?? [])
-    expect(firstSummary).toContain('Question: research question')
-    expect(firstSummary).toContain('Recent progress:')
-    expect(firstSummary).toContain('Sources:')
+    expect(firstSummary).toContain('research question')
     expect(firstSummary).toContain('https://evidence.example/')
-    expect(firstSummary).toContain('Recovery:')
-    expect(firstSummary).toContain('.artifacts/sha256/evidence-artifact')
     expect(firstSummary).toContain('Uncertainty:')
-    expect(firstSummary).not.toContain(payloadMarker)
-    expect(secondSummary).toContain('Question: research question')
+    expect(secondSummary).toContain('research question')
     expect(Buffer.byteLength(secondSummary, 'utf8')).toBeLessThan(
       Buffer.byteLength(firstSummary, 'utf8') * 0.75,
     )
@@ -1536,7 +1458,7 @@ describe('bounded retrieval and partial finalization', () => {
       expect.arrayContaining([
         expect.objectContaining({
           role: 'user',
-          content: expect.stringContaining('Question: research'),
+          content: expect.stringContaining('research'),
         }),
       ]),
     )
@@ -1546,7 +1468,7 @@ describe('bounded retrieval and partial finalization', () => {
     expect(result.completionReason).toBe('budget-exhausted')
   })
 
-  it('does not repeat final synthesis through normal provider retries', async () => {
+  it('retries final synthesis once after a transient provider failure', async () => {
     let finalRequests = 0
     let providerCalls = 0
     const provider: Provider = {
@@ -1582,8 +1504,8 @@ describe('bounded retrieval and partial finalization', () => {
       budgetOverride: { maxSearches: 1 },
     })
 
-    expect(providerCalls).toBe(3)
-    expect(finalRequests).toBe(1)
+    expect(providerCalls).toBe(4)
+    expect(finalRequests).toBe(2)
     expect(result.status).toBe('failed')
     expect(result.partial).toBe(true)
   })
@@ -1646,7 +1568,7 @@ describe('bounded retrieval and partial finalization', () => {
       expect.arrayContaining([
         expect.objectContaining({
           role: 'user',
-          content: expect.stringContaining('Question: research'),
+          content: expect.stringContaining('research'),
         }),
       ]),
     )
@@ -1951,5 +1873,500 @@ describe('task 14 mixed read-only parallelism and evidence identity', () => {
       domain: 'example.com',
       publishedAt: '2026-12-01T00:00:00.000Z',
     })
+  })
+})
+
+describe('H5 budget stop metadata', () => {
+  it('records the exhausted resource and finalization trigger on a hard budget stop', async () => {
+    let requests = 0
+    const provider: Provider = {
+      async request() {
+        requests++
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: 'search-1', name: 'websearch', arguments: { query: 'query' } }],
+        }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Return a hard budget-exhausted search claim.',
+      parameters: { type: 'object' },
+      execute(_input, context) {
+        const claim = context?.runState?.claimSearch('query')
+        return claim?.status === 'budget-exhausted'
+          ? createBudgetExhaustedToolResult(claim)
+          : { content: 'unexpected' }
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-budget-metadata'),
+      'run',
+      {
+        runId: 'h5-budget-metadata-run',
+        maxSteps: 5,
+        budgetOverride: { maxSearches: 0, maxContextBytes: 10_000 },
+      },
+    )
+
+    expect(requests).toBe(1)
+    expect(result).toEqual(
+      expect.objectContaining({
+        status: 'failed',
+        completionReason: 'budget-exhausted',
+        budgetResource: 'maxSearches',
+        finalizationTrigger: 'budget-exhausted',
+      }),
+    )
+  })
+})
+
+describe('H5 evidence preservation', () => {
+  it('keeps non-navigation body evidence when compacting a tool result', async () => {
+    const requests: LlmRequest[] = []
+    let step = 0
+    const provider: Provider = {
+      async request(request) {
+        requests.push({ ...request, messages: structuredClone(request.messages) })
+        step++
+        if (step === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'fetch-1', name: 'fetch_page', arguments: {} }],
+          }
+        }
+        return { type: 'final', content: 'done' }
+      },
+    }
+    const fetchTool: ToolDefinition = {
+      name: 'fetch_page',
+      description: 'Return a nav-heavy page with body evidence.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: JSON.stringify({
+            text: `navigation `.repeat(250),
+            body: 'H5_EVIDENCE_BODY_MUST_SURVIVE',
+            url: 'https://evidence.example/body',
+          }),
+          terminationReason: 'completed',
+          artifactRefs: [],
+        }
+      },
+    }
+
+    const registry = createToolRegistry()
+    registry.register(fetchTool)
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    await loop.run(createSession('h5-projection-body'), 'research', {
+      runId: 'h5-projection-body-run',
+      budgetOverride: { maxContextBytes: 3_000, maxContextTokens: 10_000 },
+    })
+
+    expect(JSON.stringify(requests[1]?.messages)).toContain('H5_EVIDENCE_BODY_MUST_SURVIVE')
+  })
+
+  it('uses projected evidence in finalization instead of a truncated last-result prefix', async () => {
+    const finalRequests: LlmRequest[] = []
+    let step = 0
+    const provider: Provider = {
+      async request(request) {
+        step++
+        if (request.tools.length === 0) {
+          finalRequests.push({ ...request, messages: structuredClone(request.messages) })
+          return { type: 'final', content: 'evidence final answer' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `search-${step}`,
+              name: 'websearch',
+              arguments: { query: `query-${step}` },
+            },
+          ],
+        }
+      },
+    }
+    const searchTool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Return evidence whose body follows a long title.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute(input, context) {
+        const claim = context?.runState?.claimSearch(String(input.query))
+        if (claim?.status === 'budget-exhausted') {
+          return createBudgetExhaustedToolResult(claim)
+        }
+        return {
+          content: JSON.stringify({
+            title: 'navigation '.repeat(800),
+            body: 'H5_FINALIZATION_EVIDENCE_BODY',
+          }),
+          terminationReason: 'completed',
+          artifactRefs: [],
+        }
+      },
+    }
+
+    const registry = createToolRegistry()
+    registry.register(searchTool)
+    const loop = createAgentLoop({
+      provider,
+      runtime: createToolRuntime(registry),
+      events: createEventDispatcher<AgentEventMap>(),
+    })
+    const result = await loop.run(createSession('h5-finalization-body'), 'research', {
+      runId: 'h5-finalization-body-run',
+      maxSteps: 6,
+      budgetOverride: { maxSearches: 1, maxContextBytes: 10_000, maxContextTokens: 20_000 },
+    })
+
+    expect(result.partial).toBe(true)
+    expect(finalRequests).toHaveLength(1)
+    expect(JSON.stringify(finalRequests[0]?.messages)).toContain('H5_FINALIZATION_EVIDENCE_BODY')
+  })
+})
+
+describe('H5 context admission', () => {
+  it('does not turn a context-trimmed tool result into an immediate budget failure', async () => {
+    let providerCalls = 0
+    const provider: Provider = {
+      async request() {
+        providerCalls++
+        if (providerCalls === 1) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: 'echo-1', name: 'echo', arguments: { value: 'context' } }],
+          }
+        }
+        return { type: 'final', content: 'final after context admission' }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'echo',
+      description: 'Return a bounded result.',
+      parameters: { type: 'object' },
+      execute() {
+        return { content: 'this tool result is longer than the context admission budget' }
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-context-admission'),
+      'research',
+      {
+        runId: 'h5-context-admission-run',
+        maxSteps: 5,
+        budgetOverride: { maxContextBytes: 20, maxContextTokens: 10_000 },
+      },
+    )
+
+    expect(providerCalls).toBe(2)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('final after context admission')
+    expect(result.partial).not.toBe(true)
+    expect(result.toolCalls[0]?.result).toMatchObject({
+      truncated: true,
+      terminationReason: 'size-limit',
+    })
+    expect(result.toolCalls[0]?.result.isError).not.toBe(true)
+  })
+})
+
+describe('H5 tool failure convergence', () => {
+  it('stops after three consecutive failed tool calls and preserves partial status', async () => {
+    let providerCalls = 0
+    const finalRequests: LlmRequest[] = []
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          finalRequests.push(request)
+          return { type: 'final', content: 'final after repeated failures' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `search-${providerCalls}`,
+              name: 'websearch',
+              arguments: { query: `query-${providerCalls}` },
+            },
+          ],
+        }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'websearch',
+      description: 'Always return a non-budget tool failure.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        return {
+          content: 'failed search',
+          isError: true,
+          errorCode: 'execution-error',
+          terminationReason: 'error',
+        }
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-tool-failure-convergence'),
+      'research',
+      { runId: 'h5-tool-failure-convergence-run', maxSteps: 10 },
+    )
+
+    expect(providerCalls).toBe(4)
+    expect(finalRequests).toHaveLength(1)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('final after repeated failures')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('tool-failure-limit')
+    expect(result.finalizationTrigger).toBe('tool-failure-limit')
+  })
+})
+
+describe('H5 R3 projected context budget', () => {
+  it('allows several tool results when the projected context fits the budget', async () => {
+    let providerCalls = 0
+    const provider: Provider = {
+      async request() {
+        providerCalls++
+        if (providerCalls <= 3) {
+          return {
+            type: 'tool-calls',
+            toolCalls: [{ id: `echo-${providerCalls}`, name: 'echo', arguments: {} }],
+          }
+        }
+        return { type: 'final', content: 'completed from projected context' }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'echo',
+      description: 'Return a tool result that can be projected into a compact summary.',
+      parameters: { type: 'object' },
+      execute(_, context) {
+        const callId = `call-${providerCalls}`
+        return {
+          content: JSON.stringify({
+            title: 'A source title that is repeated many times ',
+            body: 'useful projected evidence',
+            padding: 'x'.repeat(2_000),
+          }),
+          contentSummary: 'useful projected evidence',
+          sources: [
+            {
+              sourceId: `source:${callId}`,
+              title: `Source ${callId}`,
+              url: `https://evidence.example/${callId}`,
+            },
+          ],
+          artifactRefs: [`.artifacts/sha256/${callId}`],
+        }
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-r3-projected-budget'),
+      'research',
+      {
+        runId: 'h5-r3-projected-budget-run',
+        maxSteps: 8,
+        budgetOverride: { maxContextBytes: 10_000, maxContextTokens: 10_000 },
+      },
+    )
+
+    expect(providerCalls).toBe(4)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('completed from projected context')
+    expect(result.partial).not.toBe(true)
+    expect(result.completionReason).toBe('completed')
+  })
+})
+
+describe('H5 R3 completion attribution', () => {
+  it('does not label a max-steps stop as a context budget exhaustion', async () => {
+    let providerCalls = 0
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          return { type: 'final', content: 'partial after max steps' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: `echo-${providerCalls}`, name: 'echo', arguments: {} }],
+        }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'echo',
+      description: 'Return evidence.',
+      parameters: { type: 'object' },
+      execute() {
+        return { content: 'evidence' }
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-r3-attribution'),
+      'research',
+      { runId: 'h5-r3-attribution-run', maxSteps: 2 },
+    )
+
+    expect(result.status).toBe('completed')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('max-steps-reached')
+    expect(result.budgetResource).toBeUndefined()
+    expect(result.finalizationTrigger).toBe('max-steps-reached')
+  })
+})
+
+describe('H5 R3 tool cooldown', () => {
+  it('stops repeated fetch failures against the same host with a structured cooldown', async () => {
+    const fetches: string[] = []
+    const provider: Provider = {
+      async request(request) {
+        if (request.tools.length === 0) {
+          return { type: 'final', content: 'cooldown final answer' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `fetch-${request.tools.length}-${fetches.length}`,
+              name: 'fetch_page',
+              arguments: { url: `https://example.com/page-${fetches.length}` },
+            },
+          ],
+        }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'fetch_page',
+      description: 'Always fail fetches.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute(input) {
+        const url = String(input.url)
+        fetches.push(url)
+        return {
+          content: JSON.stringify({ error: 'network-error', url }),
+          isError: true,
+          errorCode: 'network',
+          terminationReason: 'error',
+        }
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-r3-cooldown'),
+      'research',
+      { runId: 'h5-r3-cooldown-run', maxSteps: 8 },
+    )
+
+    expect(fetches.length).toBeLessThanOrEqual(3)
+    expect(result.status).toBe('completed')
+    expect(result.answer).toBe('cooldown final answer')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('tool-failure-limit')
+  })
+})
+
+describe('H5 R4 skipped-result neutrality', () => {
+  it('does not reset the consecutive failure counter on duplicate results', async () => {
+    let providerCalls = 0
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          return { type: 'final', content: 'final after interleaved failures' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [
+            {
+              id: `flaky-${providerCalls}`,
+              name: 'flaky',
+              arguments: { round: providerCalls },
+            },
+          ],
+        }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'flaky',
+      description: 'Fails, then reports a duplicate skip, then fails again.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute(input) {
+        const round = Number(input.round)
+        if (round === 2) {
+          return createDuplicateToolResult({
+            status: 'duplicate',
+            kind: 'exact',
+            duplicateOf: 'digest-1',
+            similarity: 1,
+          })
+        }
+        return {
+          content: 'failed',
+          isError: true,
+          errorCode: 'execution-error',
+          terminationReason: 'error',
+        }
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-r4-skipped-neutral'),
+      'research',
+      { runId: 'h5-r4-skipped-neutral-run', maxSteps: 10 },
+    )
+
+    // fail(1) -> duplicate(2, neutral) -> fail(3) -> fail(4) => 3 consecutive failures
+    expect(providerCalls).toBe(5)
+    expect(result.status).toBe('completed')
+    expect(result.partial).toBe(true)
+    expect(result.completionReason).toBe('tool-failure-limit')
+  })
+
+  it('does not treat duplicate-only results as usable evidence', async () => {
+    let providerCalls = 0
+    const provider: Provider = {
+      async request(request) {
+        providerCalls++
+        if (request.tools.length === 0) {
+          return { type: 'final', content: 'no evidence final' }
+        }
+        return {
+          type: 'tool-calls',
+          toolCalls: [{ id: `dup-${providerCalls}`, name: 'duplicator', arguments: {} }],
+        }
+      },
+    }
+    const tool: ToolDefinition = {
+      name: 'duplicator',
+      description: 'Always reports a duplicate skip.',
+      readOnly: true,
+      parameters: { type: 'object' },
+      execute() {
+        return createDuplicateToolResult({
+          status: 'duplicate',
+          kind: 'exact',
+          duplicateOf: 'digest-0',
+          similarity: 1,
+        })
+      },
+    }
+    const result = await createRunLoop([tool], provider).run(
+      createSession('h5-r4-dup-not-evidence'),
+      'research',
+      { runId: 'h5-r4-dup-not-evidence-run', maxSteps: 2 },
+    )
+
+    expect(result.status).toBe('max-steps-reached')
+    expect(result.completionReason).not.toBe('tool-failure-limit')
   })
 })

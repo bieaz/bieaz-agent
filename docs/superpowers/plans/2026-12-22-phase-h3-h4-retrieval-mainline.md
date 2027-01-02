@@ -22,6 +22,7 @@
   Task 7–10 的评测校准、Runner/TUI 装配统一和成本收敛，再重新执行 Task 6 最终对照；不把正文抽取、
   查询规划、PDF/JS/OCR 或自动抓取塞入。
 - H4 完成后，再评估 H5：正文抽取与 `focus` 片段、查询规划/gap query、Top 2–3 自动抓取、正常完成时的独立作答/verify、工具输出文本化和评测协议。
+- 2027-01-01 用户决定不再先执行 H4 最终决策门，直接启动独立的 H5「检索闭环与预算模型纠偏」；H4 代码快照 `fe872cb` 保留但不关闭，未执行的 H4 决策门不得记为通过。H5 设计见 `docs/superpowers/specs/2027-01-01-phase-h5-retrieval-correction-design.md`。
 - 本轮只写计划和边界审计，不自动提交、推送或合并。
 
 ## Global Constraints
@@ -982,7 +983,9 @@ Expected: PASS。
 Run: `npm run typecheck -w @crawler-agent/tools-webfetch -w @crawler-agent/core`
 Expected: PASS。
 
-### H4-Task 6：H4 最终对照与决策门（在 Task 7–10 之后执行）
+### H4-Task 6：H4 最终对照与决策门（已暂停，等待 H5 稳定后复验）
+
+> 2027-01-01 用户决定：H4 代码快照 `fe872cb` 先保留，H4 决策门暂不执行；H5「检索闭环与预算模型纠偏」先行。H4 不关闭，后续可在 H5 稳定后使用固定采样重新复验，届时不得把本次暂停写成通过。
 
 **Files:**
 
@@ -1014,7 +1017,7 @@ Expected: 产品测试通过；若因独立维护的 Runner harness 既有预算
 > 2026-12-29 状态：H4-Task 7–10 的代码实现与全仓 `npm run check`（62 个测试文件、621 个测试）已通过；
 > 已复跑一次 `phase-h-v2`（结果目录 `2026-12-29-h4-v2-fixed-sampling-balanced`），但该轮未显式设置
 > `CRAWLER_AGENT_TEMPERATURE=0`，不是严格固定采样基线；固定采样两轮基线、Task 6 Step 3/4 与 H4
-> 决策门尚未执行，仍不进入 H5。复跑后修复 RunStore trace 对 `maxExtractBytes`、
+> 决策门尚未执行；2027-01-01 用户决定暂停 H4 决策门，H5 纠偏先行，详见下方决策更新。复跑后修复 RunStore trace 对 `maxExtractBytes`、
 > `maxExtractCalls` 和 `maxExtractCallsPerSnapshot` 的解析漏项。
 
 - [ ] **Step 3: 运行默认路径对照**
@@ -1038,9 +1041,9 @@ pending，不能宣称 H4 全部完成。测试运行记录写入 `benchmarks/do
 机械通过不低于固定采样 H3 基线；总 Token 不高于约 511,195、p95 Token 不高于约 47,141、p95 墙钟
 不高于约 17,878ms、最大墙钟不高于约 45s；`extract_content` 不超过 40 次、工具失败/超时不超过 10 次；
 搜索非空覆盖率达到约 28/30；同一代码连续两轮机械通过差异不超过 2/30、总 Token 差异不超过约 5%。
-这些数值先作为目标，固定采样基线建立后按同口径校准；未达到就继续在 H4 下补充任务和复跑，不进入 H5。
+这些数值先作为目标，固定采样基线建立后按同口径校准。按原计划未达到应继续在 H4 补任务；2027-01-01 用户决定改为暂停 H4 决策门、启动 H5 纠偏，H4 不关闭，后续可在 H5 稳定后单独复验。
 
-只有默认路径的搜索非空率、工具失败/超时和 max-steps 指标改善，且安全/预算/恢复回归通过，才进入 H5。
+只有默认路径的搜索非空率、工具失败/超时和 max-steps 指标改善，且安全/预算/恢复回归通过，才可将 H4 记为通过。
 H5 另行计划：正文抽取与 `focus` 片段、查询规划/gap query、Top 2–3 自动抓取、正常完成时的独立
 作答/verify、搜索输出文本化/工具名兼容和完整评测协议。不得把 DeepSeek Search 写进 H4 的必需依赖，
 先确认官方接口、Key 和计费边界后再作为可选适配器评估。

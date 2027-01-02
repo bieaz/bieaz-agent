@@ -10,6 +10,7 @@ export type {
   RecordedToolCall,
   RunCancelReason,
   RunCompletionReason,
+  RunFinalizationTrigger,
   RunEvidenceSummary,
   RunEventRecord,
   RunMetrics,

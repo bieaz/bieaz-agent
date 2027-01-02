@@ -706,6 +706,10 @@ function isRunRecord(value: unknown): value is RunRecord {
     Number.isInteger(value.steps) &&
     value.steps >= 0 &&
     (value.completionReason === undefined || isRunCompletionReason(value.completionReason)) &&
+    (value.partial === undefined || typeof value.partial === 'boolean') &&
+    (value.budgetResource === undefined || isRunBudgetResource(value.budgetResource)) &&
+    (value.finalizationTrigger === undefined ||
+      isRunFinalizationTrigger(value.finalizationTrigger)) &&
     (value.toolCalls === undefined ||
       (Array.isArray(value.toolCalls) && value.toolCalls.every(isRecordedToolCall))) &&
     (value.events === undefined ||
@@ -754,8 +758,30 @@ function isRunCompletionReason(value: unknown): boolean {
     value === 'completed' ||
     value === 'budget-exhausted' ||
     value === 'max-steps-reached' ||
+    value === 'tool-failure-limit' ||
     value === 'cancelled' ||
     value === 'failed'
+  )
+}
+
+function isRunBudgetResource(value: unknown): boolean {
+  return (
+    value === 'maxSearches' ||
+    value === 'maxFetches' ||
+    value === 'maxRedirects' ||
+    value === 'maxContextBytes' ||
+    value === 'maxContextTokens' ||
+    value === 'maxRetrievalRounds' ||
+    value === 'maxWallTimeMs'
+  )
+}
+
+function isRunFinalizationTrigger(value: unknown): boolean {
+  return (
+    value === 'soft-budget' ||
+    value === 'budget-exhausted' ||
+    value === 'max-steps-reached' ||
+    value === 'tool-failure-limit'
   )
 }
 

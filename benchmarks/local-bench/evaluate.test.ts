@@ -260,3 +260,81 @@ describe('local benchmark evaluation', () => {
     })
   })
 })
+
+describe('H5 partial and budget classification', () => {
+  it('classifies partial budget exhaustion separately from answer mismatch', () => {
+    const result = {
+      caseId: 'partial-budget',
+      status: 'completed',
+      exitCode: 0,
+      wallTimeMs: 10,
+      completionReason: 'budget-exhausted',
+      partial: true,
+      budgetResource: 'maxContextTokens',
+      finalizationTrigger: 'budget-exhausted',
+      mechanical: evaluateAnswer('partial-budget', 'Lithium', gold),
+    } as unknown as RunCaseResult
+
+    expect(classifyBenchFailure(result)).toBe('budget-exhausted')
+    expect(summarizeRunResults([result])).toMatchObject({
+      partialCases: 1,
+      budgetExhaustedCases: 1,
+      failureCategories: {
+        'budget-exhausted': 1,
+        'answer-mismatch': 0,
+      },
+      budgetResources: {
+        maxContextTokens: 1,
+      },
+      finalizationTriggers: {
+        'budget-exhausted': 1,
+      },
+    })
+  })
+})
+
+describe('H5 tool failure classification', () => {
+  it('classifies tool-failure-limit separately from answer mismatch', () => {
+    const result = {
+      caseId: 'tool-failure',
+      status: 'completed',
+      exitCode: 0,
+      wallTimeMs: 10,
+      completionReason: 'tool-failure-limit',
+      partial: true,
+      finalizationTrigger: 'tool-failure-limit',
+      mechanical: evaluateAnswer('tool-failure', 'Lithium', gold),
+    } as unknown as RunCaseResult
+
+    expect(classifyBenchFailure(result)).toBe('tool-failure-limit')
+    expect(summarizeRunResults([result])).toMatchObject({
+      failureCategories: {
+        'tool-failure-limit': 1,
+      },
+    })
+  })
+})
+
+describe('H5 R3 max steps attribution', () => {
+  it('keeps max-steps partial separate from budget exhaustion', () => {
+    const result = {
+      caseId: 'max-steps-partial',
+      status: 'completed',
+      exitCode: 0,
+      wallTimeMs: 10,
+      completionReason: 'max-steps-reached',
+      partial: true,
+      finalizationTrigger: 'max-steps-reached',
+      mechanical: evaluateAnswer('max-steps-partial', 'Lithium', gold),
+    } as unknown as RunCaseResult
+
+    expect(classifyBenchFailure(result)).toBe('answer-mismatch')
+    expect(summarizeRunResults([result])).toMatchObject({
+      partialCases: 1,
+      budgetExhaustedCases: 0,
+      finalizationTriggers: {
+        'max-steps-reached': 1,
+      },
+    })
+  })
+})

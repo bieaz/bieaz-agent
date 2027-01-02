@@ -335,3 +335,280 @@
 - 本轮解决了 `h2-v2-13` 大页面 find 失败，但总 Token、p95 和工具失败数仍有回退；H4 后续优化决策门
   未通过，不进入 H5。下一轮应限制长 fetch 的自动重试、减少重复 extract/高 Token 题，并继续
   降低 p95 长尾；博查实网验证仍为 pending。
+
+## 2027-01-01：H5 第一轮代码后 `phase-h-v1` balanced
+
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-01-h5-v1-balanced`；
+- 代码状态：H4 快照 `fe872cb` 加 H5 第一轮未提交改动；配置 `balanced`、`CRAWLER_AGENT_TEMPERATURE=0`、默认五工具、只有 Tavily Key（Bocha 实网 pending）；
+- 结果：20/20 `completed`，0 failed/cancelled/max-steps/output_error；机械通过 16/20；`partial=6`，其中
+  `maxContextBytes` 4、`maxContextTokens` 2；failureCategories 为 `ok=11`、`budget-exhausted=6`、
+  `answer-mismatch=3`；
+- 成本：总 Token 735,890，中位 Token 31,041.5，p95 Token 87,558；总墙钟 486,177ms，中位墙钟 18,313ms，
+  p95 墙钟 59,748ms，最大墙钟 61,282ms；
+- 工具：153 次（`websearch` 46、`fetch_page` 67、`extract_content` 40）；搜索非空 19/20；
+- 对比 2026-12-22 H3 后 v1（机械 14/20、中位 Token 9,906.5、中位墙钟 9,303.5ms）：
+  H5 机械通过 16/20，但 Token/墙钟显著上升；本轮不是 H4/H5 成对门禁，只作为 H5 第一轮问题记录。
+
+## 2027-01-01：H5 第一轮代码后 `phase-h-v2` balanced（重跑）
+
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-01-h5-v2-balanced-rerun`；
+- 代码状态和配置同上；博查 Key 缺失，Tavily-only/真实网络验证仍为 pending；
+- 结果：30/30 `completed`，0 failed/cancelled/max-steps/output_error；机械通过 23/30；`partial=11`，
+  资源分布 `maxContextBytes=7`、`maxContextTokens=3`、`maxWallTimeMs=1`；failureCategories 为
+  `ok=13`、`budget-exhausted=11`、`answer-mismatch=6`；
+- 成本：总 Token 875,423，中位 Token 25,291，p95 Token 77,255；总墙钟 567,706ms，中位墙钟 13,829ms，
+  p95 墙钟 53,338ms，最大墙钟 70,088ms；
+- 工具：187 次（`websearch` 47、`fetch_page` 73、`extract_content` 67）；搜索非空 25/30；
+  工具失败 37 次，主要为 `fetch_page network-error` 21、`extract_content keyword-no-match` 6、
+  `byte-range-out-of-bounds` 2、`selector-no-match` 1、`invalid-path` 2；
+- 对比 2026-12-28 H4.1 v2（机械 19/30、总 Token 624,901、中位 Token 12,112.5、总墙钟 344,713ms、
+  工具调用 131、extract 60、工具失败 24）：H5 机械通过提升到 23/30，但总 Token +约 40%、
+  中位墙钟 +约 56%、工具调用 +约 43%、工具失败 24→37；H5 的 partial 归因已可见，但成本和长尾
+  尚未收敛，H5 决策门不能通过。
+
+## 2027-01-01：H5 第一轮的结论
+
+- 已确认有效的修复：检索轮次硬停移除；最终综合保留投影证据（partial 案例的最终上下文保留率约
+  75%–97%，不再是旧版约 5%–13%）；页面首屏优先正文、快照容量提升、artifact 恢复和工具白名单可用；
+- 新暴露的问题：取消软强制收束后，没有足够的上下文/步骤预算协调，导致更多 `maxContextBytes`/
+  `maxContextTokens` 终止、工具失败和长尾；H5 需要第二轮针对上下文预算、步骤/工具策略和失败恢复
+  迭代，不能用当前结果宣称 H5 完成；
+- 本轮记录不包含 Bocha 实网对照，也没有证明 16 题或 v2 的语义正确率；机械通过只作为诊断 hint。
+
+## 历史存档中的可比性异常（2027-01-01 审计）
+
+- `2026-12-22-h4-baseline-balanced`：30/30 为 `execution-error`，unknown usage 30，工具/Provider
+  attempts 均为 0；这是外部 DNS/网络链路失败，不能作为产品性能或准确率基线；
+- `2026-12-28-h4-v2-tavily-only-balanced`：虽然 30/30 completed、机械通过 20/30，但 unknown usage 30，
+  且没有可用工具/Provider attempts；成本、工具和 trace 指标不可比；
+- `2026-12-29-h4-v2-fixed-sampling-balanced`：summary 的 `sampling` 只有 model，没有 `temperature`/`seed`，
+  因此不能把它当作严格固定采样基线；
+- H5 同代码、同为 `temperature=0` 的两次 `phase-h-v2`：`2027-01-01-h5-v2-balanced` 为机械 26/30、
+  partial 9、总 Token 1,176,026、工具 229；`2027-01-01-h5-v2-balanced-rerun` 为机械 23/30、
+  partial 11、总 Token 875,423、工具 187。说明网络检索结果和非模型执行路径仍有显著运行间波动，
+  后续比较至少需要固定 seed/top-p、两轮重复和逐 case 对照，不能只看单轮分数。
+
+## 2027-01-01：H5 第二轮上下文准入与失败收敛验证
+
+- 代码状态：H4 快照 `fe872cb` 加 H5 第二轮未提交改动；`balanced`、`temperature=0`、默认五工具、
+  只有 Tavily Key（Bocha 实网 pending）；
+- `phase-h-v1`：结果目录
+  `/home/bieaz/crawler-agent-phase-h-runs/2027-01-01-h5-round2-v1-balanced`；20/20 completed，
+  机械 15/20，partial=6（5 budget、1 tool-failure-limit），总 Token 761,440，中位 Token 23,226，
+  中位墙钟 17,412.5ms，工具 160；
+- `phase-h-v2`：结果目录
+  `/home/bieaz/crawler-agent-phase-h-runs/2027-01-01-h5-round2-v2-balanced`；30/30 completed，
+  机械 23/30，partial=11（8 maxContextBytes、3 tool-failure-limit），总 Token 1,258,101，
+  中位 Token 24,944.5，工具 243；
+- 用户 16 题：结果目录
+  `/home/bieaz/crawler-agent-phase-h-runs/2027-01-01-h5-round2-custom16-balanced`；16/16 completed，
+  机械 9/16，partial=9（5 maxContextBytes、1 maxWallTimeMs、3 tool-failure-limit），总 Token
+  1,142,874，中位 Token 76,293.5，工具 214；
+- 评估：上下文准入/失败收敛提高了部分答案质量，但工具调用和 Token 成本进一步膨胀；H5 决策门仍未
+  通过，下一轮应减少工具循环成本而不能简单扩大预算。
+
+## 2027-01-02：H5 第三轮跑分（首次完整固定采样）
+
+- 代码状态：H4 快照 `fe872cb` 加 H5 R1–R3 未提交改动（33 个 dirty 条目）；R3 包含 max-steps
+  归因修正、`fetch_page` 载荷收敛、`extract_content` keyword 未命中自动 fallback；
+- 采样：`temperature=0`、`topP=1`、`seed=42`（首次三项齐全并写入 summary.sampling）；`balanced`、
+  默认五工具、仅 Tavily Key（Bocha 实网 pending）；单题超时 180,000ms；
+- 16 题数据集：原 `/tmp/crawler-agent-custom-16-20270101` 已被系统清理；本轮从 R2 trace 的 user
+  消息恢复题目原文、从本机 16 题日志恢复标准答案，重建于 `/tmp/crawler-agent-custom16-h5r3`。
+  `must_include_groups` 为按标准答案分隔符拆分的诊断近似，与 R1/R2 的分组构造不完全一致，
+  16 题机械分跨轮比较只能作参考；
+- 结果目录：
+  - `phase-h-v1`：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-02-h5-round3-v1-balanced`
+  - `phase-h-v2`：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-02-h5-round3-v2-balanced`
+  - 用户 16 题：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-02-h5-round3-custom16-balanced`
+
+### 汇总（对照 R2，注意 R2 无 seed/topP，非严格同采样）
+
+| 数据集 | completed | 机械通过（R2）          | partial（R2） | 总 Token（R2）         | 中位 Token |   中位墙钟 | 工具（R2） | attempts | unknown usage |
+| ------ | --------- | ----------------------- | ------------- | ---------------------- | ---------: | ---------: | ---------- | -------: | ------------- |
+| v1     | 20/20     | 16/20（15）             | 5（6）        | 647,326（761,440）     |   20,532.5 | 13,687.5ms | 143（160） |      114 | 0             |
+| v2     | 30/30     | 26/30（23）             | 9（11）       | 1,190,360（1,258,101） |   25,931.5 | 11,834.5ms | 239（243） |      200 | 0             |
+| 16 题  | 16/16     | 2/16（9，分组口径不同） | 10（9）       | 1,030,511（1,142,874） |   61,555.5 | 19,974.5ms | 191（214） |      149 | 0             |
+
+- 终止归因（R3 修正后）：v1 partial=2 max-steps、2 budget（1 maxContextTokens、1 maxWallTimeMs）、
+  1 tool-failure-limit；v2 partial=5 max-steps、2 maxWallTimeMs、2 tool-failure-limit；
+  16 题 partial=7 max-steps、2 maxContextTokens、1 tool-failure-limit；
+- **v1/v2 的 `maxContextBytes` partial 全部归零**，证实 R2 的 8 个 v2 "maxContextBytes" 实为
+  max-steps；当前主要瓶颈是 12 步内的工具循环，而不是上下文硬预算。
+
+### 逐题复核要点
+
+- v1 机械未通过 4 题中 3 题（`h2-v1-01/02/06`）为**快照漂移**：模型正确抓取并报告了当前真实值
+  （Node.js v26.15.1、TypeScript 7.1.2、IANA File-Date 2026-12-29），与 2026-12-17 冻结 gold 不符；
+  v2 的 `h2-v2-01/02/07` 同类。剔除漂移后 v2 真实语义失败约 2–3 题（`h2-v2-08` 缺 RFC 2046 引用等）；
+  两数据集各有 6 题被标记 snapshotDriftRisk；
+- v2 的 5 个 max-steps 案例呈同一模式：对巨型文档（rfc9110.txt 抓取 5 次、WHATWG parsing.html 多次）
+  反复 fetch 同一 URL + 反复 extract 同一 snapshot，达到 `maxExtractCallsPerSnapshot=3` 上限后
+  （`extract-budget-exhausted` v2 共 22 次，R2 为 18）不换策略而换 URL 重抓，耗尽 12 步；
+- `fetch_page network-error` v2 共 22 次（R2 18），集中在 wikipedia/knowyourmeme/wikiwand；
+  `h2-v2-16/23` 因此耗尽 60s 墙钟。host 级失败冷却（H5 工作包 C）尚未实现；
+- `extract_content` keyword 自动 fallback 生效：v2 触发 5 次、16 题 8 次，`keyword-no-match`
+  失败 v2 从 8 → 0；
+- 16 题语义复核约 5/16 实质正确（`custom-02/04/07/10/11`；其中 11 数值全对但无括号格式被机械误判，
+  07/10 为部分正确/领域近似）。其余 11 题失败原因集中在能力边界：微博榜单在图片中（08/13）、
+  抖音/知乎登录态或 JS 渲染（01/09/12/14）、YouTube 排序页被拦（15）、图表数值在图片中（16）、
+  Dove 更新日志截断（05/06）、403（03 部分）。模型均诚实声明不确定性，未编造答案；
+- R2 的 16 题 9/16 中多题依赖搜索摘要推断；R3 首次固定 seed/topP 后模型更坚持打开原始来源验证，
+  在 403/登录墙前停止。**R2 与 R3 的 16 题非严格同采样对照，不能据单轮断言质量回退**，需同采样复跑。
+
+### 结论
+
+- v1/v2：机械通过↑、Token↓、工具↓、partial↓、归因真实化，R3 三项修复方向正确；
+- 16 题：机械口径不可比 + 采样首次固定 + 多数题在能力边界外，单轮 2/16 不能直接判为回退；
+- H5 决策门仍未通过：Bocha 实网对照缺失、16 题需同采样复跑、max-steps 工具循环未解决；
+- 下一轮（R4）应做工具循环策略（extract 预算耗尽后的换源/换段、同 URL 重抓去重、host 失败冷却、
+  证据充分提前作答），而不是扩大上下文或步数预算。
+
+## 2027-01-02：H5 R4 + Bocha 首跑（16 题）
+
+- 代码状态：`fe872cb` 加 R1–R4 未提交改动；R4 为工具循环策略（duplicate 恢复引用、extract
+  耗尽有界回退、host 冷却、skipped 中性），零预算数字改动；`npm run check` 62 文件 644 测试通过；
+- 配置：`balanced`、`temperature=0, topP=1, seed=42`、默认五工具；**BOCHA_API_KEY 首次可用**，
+  装配为 Bocha 主 + Tavily 备（fallback/order/degrade）；单题超时 180,000ms；
+- 数据集：`/tmp/crawler-agent-custom16-h5r3`（与 2027-01-02 R3 跑分同一份，机械分组同口径）；
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-02-h5-round4-custom16-bocha`；
+- Bocha 冒烟：中文查询正常返回（scut.edu.cn 等），Key 有效。
+
+### 汇总（对照同日 R3 = Tavily-only、同采样、同数据集）
+
+| 指标          |                                              R4+Bocha |                                     R3（Tavily-only） |
+| ------------- | ----------------------------------------------------: | ----------------------------------------------------: |
+| completed     |                                                 16/16 |                                                 16/16 |
+| 机械通过      |                                                  1/16 |                                                  2/16 |
+| partial       |                                                    11 |                                                    10 |
+| 终止触发      | 8 max-steps、1 maxContextTokens、2 tool-failure-limit | 7 max-steps、2 maxContextTokens、1 tool-failure-limit |
+| 总 Token      |                                             1,154,378 |                                             1,030,511 |
+| 工具调用      |                                  246（websearch 109） |                                   191（websearch 73） |
+| 中位墙钟      |                                              22,747ms |                                            19,974.5ms |
+| unknown usage |                                                     0 |                                                     0 |
+
+### 逐题与归因
+
+- **本轮不是 R4 的纯净对照**：同时改了两个变量（R4 代码 + Bocha 主搜索）。结果变差的主因是
+  **Bocha 对英文/国际内容召回差**：
+  - `custom-04`（R3 通过）：同样的英文查询，Bocha 返回的全是 163/腾讯/36kr 中文转载，
+    没有 alignment.anthropic.com 原文，模型 9 次搜索后 max-steps，答"无法确认"；
+    R3 Tavily 第一条即命中原文镜像并答对 3%；
+  - `custom-11`（R3 语义全对）：本轮正文抓到但示意图数值未从镜像站获得，max-steps；
+  - `custom-07/10/12`：Bocha 对知乎用户名/YouTube 频道等查询返回大量无关中文内容，
+    R3 中 Tavily 能命中的镜像/统计站在本轮未出现；
+  - `custom-02` 部分正确（王振 ✓，丁健刚未确认），仍机械通过（分组口径）。
+- **R4 机制本身按设计生效**：duplicate 带 snapshotId 复用 5 次、host-cooldown 拦截 1 次
+  （r.jina.ai 连续失败后）、extract 耗尽 fallback 4 次；`extract-budget-exhausted` 错误 0 次
+  （R3 为 7）；未观察到同 URL 反复重抓模式；
+- 新暴露：`unsafe-address` 13 次（youtube.com 解析到 2001::1 等被 SSRF 防护拦截，属 DNS 污染
+  环境问题）；`network-error` 11 次；搜索次数 109（R3 73）说明模型在 Bocha 低质量结果上
+  反复换 query，工具循环成本转嫁到了搜索侧；
+- 结论：**Bocha 不适合作为无差别主搜索**。中文题（custom-01/03/05/06/08/13/14）表现与 R3 相当，
+  但英文/国际题明显回退。R4 代码需要通过 Tavily-only 同采样复跑来单独验收；Bocha 的正确位置
+  待对照后决定（候选：仅中文 query 启用、或 fanout 融合、或保持 Tavily 主 Bocha 备）。
+
+## 2027-01-02：H5 R4 纯净验收（Tavily-only，16 题）
+
+- 目的：把 Bocha 变量移除（运行时 unset BOCHA_API_KEY，产品代码与装配未改），单独验收 R4；
+- 配置：与同日 R3 完全同采样（temperature=0, topP=1, seed=42）、同数据集
+  `/tmp/crawler-agent-custom16-h5r3`、同机械分组口径、balanced、默认五工具；
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-02-h5-round4-custom16-tavily`。
+
+### 汇总（R4 vs R3，同采样同口径）
+
+| 指标                            |                  R4 |                      R3 |
+| ------------------------------- | ------------------: | ----------------------: |
+| completed                       |               16/16 |                   16/16 |
+| 机械通过                        |                4/16 |                    2/16 |
+| 语义复核实质正确                | 4/16（02/04/10/11） | ~5/16（02/04/07/10/11） |
+| partial                         |                  11 |                      10 |
+| max-steps partial               |                   6 |                       7 |
+| 总 Token                        |             959,593 |               1,030,511 |
+| 工具调用                        |                 194 |                     191 |
+| websearch                       |                  77 |                      73 |
+| 中位墙钟                        |          17,370.5ms |              19,974.5ms |
+| `extract-budget-exhausted` 错误 |                   0 |                       7 |
+
+- R4 机制生效：extract 耗尽 fallback 7 次（错误 0）、host 冷却 2 次；16 题多数失败在登录态/JS
+  渲染/图片边界，重复抓取循环本来就少，dup 恢复引用 0 次触发（v2 类长文档题才是其主要适用场景）；
+- 逐题变化：`custom-11` 数值全对但输出无括号被机械误判（R3 同为语义对）；`custom-14` 机械通过
+  但答案明确说"无法确认"，属机械假阳性（第三方 URL 含"23岁+长沙"字样），不得计入质量提升；
+  `custom-07` 本轮 partial（R3 completed 且语义近似对），`custom-09` 由 completed 变 partial；
+- 结论：R4 在 16 题上成本略降、机制按设计工作、质量持平（4–5/16 区间内的轮间波动）；
+  16 题多数题在能力边界外，对工具循环修复不敏感。**R4 的主要验收对象是 v2 的 5 个 max-steps
+  长文档案例，尚需 v2 同采样复跑**；
+- Bocha 定位实验（中文 query 启用 / fanout / 保持备用）与 v2 复跑均待用户指令。
+
+## 2027-01-02：EXP-1 Firecrawl 渲染后备首跑（16 题）
+
+- 代码：R4 + Firecrawl 渲染后备（`fetch_page` 空壳/反爬/登录提示时调用 Firecrawl v2 scrape，
+  每 Run 上限 3 次，显式 `renderFallback: 'firecrawl'` 标记）；`npm run check` 63 文件 650 测试通过；
+- 配置：Tavily-only（unset BOCHA）、同采样 seed=42、同数据集；FIRECRAWL_API_KEY 免费档；
+- 冒烟：华工 JS 列表页可完整渲染（拿到通知标题+日期）；抖音/知乎登录墙不可过；v1 API 已 410 废弃；
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-02-exp1-custom16-firecrawl`；
+- 汇总：16/16 completed，机械 2/16，partial=11，总 Token 1,017,872（R4 基线 959,593），
+  工具 194（持平），中位墙钟 16,875ms；
+- Firecrawl 实际触发仅 3 次（custom-09/13），且均为抖音/微博登录墙——渲染后仍是登录提示，
+  无题目因此通过；华工列表页（custom-01）本轮模型未走到触发后备的抓取路径（max-steps 于
+  搜索/其他页面），冒烟中验证的渲染收益未在跑分中兑现；
+- 结论：渲染后备机制按设计工作、无伪装成功；16 题失败主因是登录态而非 JS 渲染，
+  Firecrawl 免费档对本数据集无通过率收益；custom-09 Token 由 51,097 降至 13,083（更早识别登录墙
+  收敛）是唯一正面信号。登录态能力属于后续 Safety/浏览器阶段，不在 H5 范围内；
+- EXP-1 不改变 H5 决策门状态；R4 的 v2 验收仍待执行。
+
+## 2027-01-02：H5 R4 v2 验收（Tavily-only，30 题）
+
+- 配置：与 R3 v2 完全同采样（temperature=0, topP=1, seed=42）、balanced、默认五工具；
+  运行时 unset BOCHA/FIRECRAWL Key，隔离 R4 单变量；代码含 R1–R4（EXP-1 代码在但无 Key 不激活）；
+- 结果目录：`/home/bieaz/crawler-agent-phase-h-runs/2027-01-02-h5-round4-v2-tavily`。
+
+### 汇总（R4 vs R3，同采样）
+
+| 指标                            |        R4 |         R3 |
+| ------------------------------- | --------: | ---------: |
+| completed                       |     30/30 |      30/30 |
+| 机械通过                        |     26/30 |      26/30 |
+| partial                         |         9 |          9 |
+| max-steps partial               |         6 |          5 |
+| 总 Token                        | 1,277,709 |  1,190,360 |
+| 工具调用                        |       255 |        239 |
+| 中位墙钟                        |  14,802ms | 11,834.5ms |
+| `extract-budget-exhausted` 错误 |         1 |         22 |
+| extract 耗尽 fallback           |        20 |          0 |
+| duplicate 带恢复引用            |       5/6 |        0/7 |
+| host 冷却拦截                   |         5 |          0 |
+| fetch network-error             |        17 |         22 |
+
+### 逐题归因
+
+- R3 的 5 个 max-steps 案例中 `h2-v2-11/18` 本轮 completed 且机械通过（fallback 让模型在
+  extract 耗尽后仍能推进；18 的 wikipedia 失败被冷却拦截后换 handwiki/meme.com 成功）；
+- 但 `h2-v2-08/09/17` 仍 max-steps 且机械未通过（09/17 在 R3 机械通过，本轮翻负）：
+  - 09：模型改为先抓 .html 再抓 .txt（两个不同 URL、内容同源），各自耗尽 3 次 extract 后
+    仍换源继续；duplicate 恢复引用生效但模型没有采纳"用已有 snapshot"提示；
+  - 08：IANA/RFC 多源交叉验证本身需要多步，12 步内未收敛（R3 也是 completed 但机械未通过，
+    缺 RFC 2046 引用，两轮同为语义失败）；
+  - 17：knowyourmeme/wikipedia 网络失败 + eyerys 超时消耗步数，属网络长尾；
+- 新增 max-steps：`h2-v2-12/13/14`（R3 中 12/13 为 max-steps、14 completed；本轮 12/13 仍
+  max-steps 但机械通过，14 由 completed 变 max-steps 仍机械通过）——max-steps 案例集合在
+  轮间漂移，说明模型在"证据足够即作答"上仍不稳定；
+- `h2-v2-15` 由 tool-failure-limit 变 maxContextTokens budget（机械通过不变）；
+  `h2-v2-16/23` 由 maxWallTimeMs 耗尽变 tool-failure-limit 收敛（机械通过不变，墙钟长尾
+  被冷却+失败收敛截断，总墙钟 610s→591s）；
+- 6 题 snapshotDriftRisk 与 R3 相同（01/02/03/04/06/07），02 的 TypeScript 版本漂移持续。
+
+### 结论（对照 R4 计划验收标准）
+
+1. 机械通过 26/30 ≥ 26/30：达标；
+2. max-steps partial 5→6：**未达标**（目标 ≤2）；但其中 3 例机械通过（12/13/14），
+   真实"答不出的 max-steps"为 3（08/09/17），与 R3 的 3（08/12/17）持平；
+3. Token +7.3%、工具 +6.7%：**未达标**（要求不高于 R3）；主因是 fallback 返回的 outline
+   让模型继续多轮提取而非收敛，以及 09 的 .html/.txt 双源重复消耗；
+4. 机制全部生效：extract 错误 22→1、冷却 5 次、恢复引用 5 次、网络失败 22→17。
+
+**判定：R4 机制修复有效但决策门未通过**——成本与 max-steps 未收敛，暴露的下一层问题是
+证据充分性判断缺失（缺少"证据足够即收敛"的停止判断），与 H5 设计工作包中未实现的
+`decideRetrievalAction()` 接入一致。H5 不关闭；下一轮（R5）方向是证据充分性/提前作答，
+而不是继续加机制或调预算。R3→R4 的逐 case 漂移也再次证明单轮对照不足以断言小幅回退，
+后续验收需至少两轮重复。

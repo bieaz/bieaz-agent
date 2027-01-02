@@ -98,7 +98,7 @@ const URL_KEY_PATTERN = /^(?:url|finalUrl|canonicalUrl|href|sourceUrl)$/u
 const ARTIFACT_KEY_PATTERN = /artifact/iu
 const SEGMENT_REF_PATTERN = /snapshot:[^#\s]+#(?:index|segment=[^\s"'<>]+)/gu
 const URL_PATTERN = /https?:\/\/[^\s"'<>\\]+/gu
-const SUMMARY_BYTES = 160
+const SUMMARY_BYTES = 480
 const LARGE_EXTRACT_PROJECTION_BYTES = 1_024
 
 export function projectContext(
@@ -270,14 +270,17 @@ function groupPriority(group: MessageGroup, context: ProjectionContext): number 
     (message) => message.role === 'assistant' && (message.toolCalls?.length ?? 0) > 0,
   )
   const hasToolResults = groupMessages.some((message) => message.role === 'tool')
-  if (hasError || (hasAssistantCalls && !hasToolResults)) {
-    return 1
-  }
 
   const analyses = group.indexes
     .map((index) => context.analyses[index])
     .filter((analysis): analysis is ToolAnalysis => analysis !== undefined)
-  if (analyses.some((analysis) => analysis.sources.length > 0 || analysis.artifacts.length > 0)) {
+  if (
+    !hasError &&
+    analyses.some((analysis) => analysis.sources.length > 0 || analysis.artifacts.length > 0)
+  ) {
+    return 1
+  }
+  if (hasError || (hasAssistantCalls && !hasToolResults)) {
     return 2
   }
   if (analyses.some((analysis) => analysis.segments.length > 0 || analysis.navigation.length > 0)) {
@@ -502,9 +505,7 @@ function analyzeToolMessage(message: ToolMessage): ToolAnalysis {
   }
 
   return {
-    summary:
-      message.contentSummary?.trim() ||
-      summarizeText(message.content.length === 0 ? '' : message.content, SUMMARY_BYTES),
+    summary: message.contentSummary?.trim() || summarizeToolContent(message.content, SUMMARY_BYTES),
     sources: sources.slice(0, 12),
     artifacts: artifacts.slice(0, 12),
     segments,
@@ -692,6 +693,68 @@ function inferSegmentKind(ref: string): string {
     }
   }
   return 'unknown'
+}
+
+function summarizeToolContent(content: string, maxBytes: number): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(content)
+  } catch {
+    return summarizeText(content, maxBytes)
+  }
+
+  const preferred = preferredToolText(parsed)
+  return preferred === undefined
+    ? summarizeText(content, maxBytes)
+    : summarizeText(preferred, maxBytes)
+}
+
+function preferredToolText(value: unknown): string | undefined {
+  if (Array.isArray(value)) {
+    const parts = value
+      .map((item) => preferredToolText(item))
+      .filter((item): item is string => !!item)
+    return parts.length === 0 ? undefined : parts.join(' ')
+  }
+  if (!isRecord(value)) return undefined
+
+  for (const key of ['body', 'answer', 'excerpt']) {
+    const candidate = value[key]
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate
+  }
+
+  const segmentIndex = value.segmentIndex
+  if (isRecord(segmentIndex) && Array.isArray(segmentIndex.segments)) {
+    const priority = new Set(['body', 'table', 'list', 'heading'])
+    const previews = segmentIndex.segments
+      .filter(
+        (segment): segment is Record<string, unknown> =>
+          isRecord(segment) &&
+          typeof segment.kind === 'string' &&
+          priority.has(segment.kind) &&
+          typeof segment.preview === 'string' &&
+          segment.preview.trim().length > 0,
+      )
+      .map((segment) => String(segment.preview))
+    if (previews.length > 0) return previews.join(' ')
+  }
+
+  for (const key of ['text', 'content', 'snippet', 'summary', 'title']) {
+    const candidate = value[key]
+    if (typeof candidate === 'string' && candidate.trim().length > 0) return candidate
+  }
+  if (Array.isArray(value.results)) {
+    const parts = value.results
+      .map((item) => {
+        if (!isRecord(item)) return undefined
+        const title = typeof item.title === 'string' ? item.title : ''
+        const snippet = typeof item.snippet === 'string' ? item.snippet : ''
+        return `${title} ${snippet}`.trim()
+      })
+      .filter((item): item is string => item !== undefined && item.length > 0)
+    if (parts.length > 0) return parts.join(' ')
+  }
+  return undefined
 }
 
 function summarizeText(input: string, maxBytes: number): string {

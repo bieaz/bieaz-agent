@@ -582,16 +582,16 @@ describe('agent loop', () => {
       expect.arrayContaining([
         expect.objectContaining({
           role: 'user',
-          content: expect.stringContaining('Question: loop forever'),
+          content: 'loop forever',
         }),
         expect.objectContaining({
           role: 'system',
           content: expect.stringContaining('Do not call any tools'),
         }),
+        expect.objectContaining({
+          role: 'tool',
+        }),
       ]),
-    )
-    expect(finalRequests[0]?.messages).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ role: 'tool' })]),
     )
     expect(result.status).toBe('completed')
     expect(result.answer).toBe('partial answer from gathered evidence')
@@ -600,7 +600,7 @@ describe('agent loop', () => {
     expect(result.evidence?.uncertainty).toContain('max steps')
   })
 
-  it('starts tool-free finalization before the next request when wall time is at least 80 percent used', async () => {
+  it('does not force tool-free finalization when wall time is only at soft pressure', async () => {
     let fakeNow = 0
     const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => fakeNow)
     try {
@@ -627,13 +627,13 @@ describe('agent loop', () => {
       const provider: Provider = {
         async request(request) {
           requests.push({ ...request, messages: structuredClone(request.messages) })
-          if (request.tools.length === 0) {
-            return { type: 'final', content: 'wall threshold final answer' }
+          if (requests.length === 1) {
+            return {
+              type: 'tool-calls',
+              toolCalls: [{ id: 'clock-1', name: 'advance-clock', arguments: {} }],
+            }
           }
-          return {
-            type: 'tool-calls',
-            toolCalls: [{ id: 'clock-1', name: 'advance-clock', arguments: {} }],
-          }
+          return { type: 'final', content: 'wall pressure handled without forced finalization' }
         },
       }
       const loop = createAgentLoop({
@@ -648,11 +648,12 @@ describe('agent loop', () => {
         budgetOverride: { maxWallTimeMs: 1_000 },
       })
 
-      expect(requests.map((request) => request.tools.length)).toEqual([1, 0])
+      expect(requests.map((request) => request.tools.length)).toEqual([1, 1])
+      expect(JSON.stringify(requests[1]?.messages)).toContain('Budget pressure (wall-time)')
       expect(result.status).toBe('completed')
-      expect(result.answer).toBe('wall threshold final answer')
-      expect(result.partial).toBe(true)
-      expect(result.completionReason).toBe('budget-exhausted')
+      expect(result.answer).toBe('wall pressure handled without forced finalization')
+      expect(result.partial).not.toBe(true)
+      expect(result.completionReason).toBe('completed')
       expect(result.toolCalls).toHaveLength(1)
     } finally {
       nowSpy.mockRestore()

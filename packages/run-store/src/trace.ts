@@ -261,6 +261,13 @@ function createRunTraceWithMode(
     ...(input.result.completionReason === undefined
       ? {}
       : { completionReason: input.result.completionReason }),
+    ...(input.result.partial === true ? { partial: true } : {}),
+    ...(input.result.budgetResource === undefined
+      ? {}
+      : { budgetResource: input.result.budgetResource }),
+    ...(input.result.finalizationTrigger === undefined
+      ? {}
+      : { finalizationTrigger: input.result.finalizationTrigger }),
     ...(budget === undefined ? {} : { budget }),
     startedAt: input.result.startedAt,
     completedAt: input.result.completedAt,
@@ -328,6 +335,9 @@ export function isRunTrace(value: unknown, runId: string, sessionId: string): va
     Array.isArray(value.events) &&
     isRecord(value.usage) &&
     (value.completionReason === undefined || typeof value.completionReason === 'string') &&
+    (value.partial === undefined || typeof value.partial === 'boolean') &&
+    (value.budgetResource === undefined || typeof value.budgetResource === 'string') &&
+    (value.finalizationTrigger === undefined || typeof value.finalizationTrigger === 'string') &&
     (value.budget === undefined || isRecord(value.budget)) &&
     Array.isArray(value.steps) &&
     Array.isArray(value.providerAttempts) &&

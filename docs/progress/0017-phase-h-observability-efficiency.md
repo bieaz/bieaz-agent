@@ -14,12 +14,13 @@
 
 ## 进度总览
 
-| 分步 | 名称                 | 状态                                                                           |
-| ---- | -------------------- | ------------------------------------------------------------------------------ |
-| H1   | 可观测性与运行证据   | 产品主路径完成                                                                 |
-| H2   | 执行效率与检索质量   | 进行中（Task 7–11、13–16 完成；Task 12 外部验收待执行）                        |
-| H3   | 回归暴露的 P0 收口   | 代码与离线验证完成；外部验收待执行                                             |
-| H4   | 检索主链路与默认路径 | H4 后续 P0/P1 已实现；30/30 completed，`h2-v2-13` 修复；决策门未通过，继续优化 |
+| 分步 | 名称                   | 状态                                                           |
+| ---- | ---------------------- | -------------------------------------------------------------- |
+| H1   | 可观测性与运行证据     | 产品主路径完成                                                 |
+| H2   | 执行效率与检索质量     | 进行中（Task 7–11、13–16 完成；Task 12 外部验收待执行）        |
+| H3   | 回归暴露的 P0 收口     | 代码与离线验证完成；外部验收待执行                             |
+| H4   | 检索主链路与默认路径   | 代码快照 `fe872cb` 已提交；决策门未执行/此前未通过，H4 不关闭  |
+| H5   | 检索闭环与预算模型纠偏 | 进行中：阶段定义和设计完成，实施计划待确认；H5 是 I/J 的硬前置 |
 
 ## 开始前决策记录
 
@@ -34,7 +35,7 @@
 4. Runner 是外部调用方，只负责 Agent 可执行协议、标准输出、工作目录产物和 trace 格式转换；产品
    代码不得包含特定题目 ID、评分脚本或测试数据特判；
 5. H1/H2 的目标是提升真实产品执行质量，并通过独立验证检查效果，不是为单次测试修改业务逻辑；
-6. 阶段 H 不修改 `apps/tui` 的页面和交互；阶段 I 再消费 H1/H2 的公开契约实现展示；
+6. 阶段 H 不修改 `apps/tui` 的页面和交互；TUI 阶段再消费 H1/H2 的公开契约实现展示（原阶段 I；2027-01-02 起 TUI 改编号为阶段 J）；
 7. 不保存、请求或暴露模型隐藏思维链；只定义可公开的步骤、进度摘要、工具状态和来源；
 8. Provider 未报告 usage 时必须保持“未知”，不能伪装成真实零用量；
 9. Runner 的 `output_error`、产品执行失败和答案语义错误必须分别分类：
@@ -61,6 +62,13 @@
 20. 2026-12-22 追加并完成 H3-Task 5–9：瞬时 fetch 失败 claim 回收与有界重试、Provider 可见安全响应
     元数据、HTML 内嵌 JSON 定向提取、snapshot find/outline 与 extract 查询去重、预算/步数耗尽前的
     压缩最终综合；仍只记录通用产品能力与离线验证。
+
+21. 2027-01-01 用户确认不继续执行 H4 最终决策门，改为先进入 H5「检索闭环与预算模型纠偏」。H4 代码
+    快照已提交为 `fe872cb`；H4 保持未关闭状态，不能把未执行的决策门记为通过，H5 不得通过后续结果
+    回填 H4 验收。
+22. 2027-01-01 阶段定义和状态文档已对齐：H2 实现落地但 Task 12 未完成，H3 实现/离线验证完成但外部
+    验证待执行，H4 决策门未关闭，H5 开始；H5 完成前不进入阶段 I/J。H5 设计见
+    `docs/superpowers/specs/2027-01-01-phase-h5-retrieval-correction-design.md`。
 
 ## H1：可观测性与运行证据
 
@@ -692,3 +700,220 @@ packages/core/test/agent-loop.test.ts` 通过（1 个测试文件、23 个测试
 - 待网络恢复后，用同一题集、模型参数和网络条件重跑 H4 前/后默认路径，按计划记录搜索非空率、
   fallback 次数、工具失败/超时、max-steps、步数、时延、Token、机械通过率和失败分类，再决定是否
   进入 H5。
+
+> 2027-01-01 决策更新：用户决定暂停 H4 最终决策门并直接启动 H5；此前 H4-Task 6 中“未达到就继续在 H4 下补充任务、不进入 H5”的表述是当轮暂停点，现已被本次纠偏阶段决策取代。H4 仍不关闭，后续可在 H5 稳定后单独复验。
+
+## H5：检索闭环与预算模型纠偏
+
+状态：进行中。阶段定义、状态对齐、设计和实施计划已完成；H5 第一轮代码实现与三组本地跑分已完成，
+但 H5 决策门未通过，上下文预算和长尾成本仍需第二轮迭代；H5 不关闭，不进入 I/J。
+
+### 启动前边界
+
+- H4 代码快照 `fe872cb` 保留，不关闭 H4；H4 决策门未执行不能伪装为通过；
+- H5 的目标不是继续压低 Token/耗时，而是在明确资源预算内完成可验证的检索任务；
+- 保留快照缓存、compact index 复用、artifact 去重、精确去重、真实 Abort、SSRF 安全和只读并行上限；
+- 不进入阶段 I/J，不实现浏览器自动化、登录态、图片识别或 Research Agent 能力。
+
+### 计划覆盖
+
+- 预算与检索循环：处理 `maxRetrievalRounds` 的硬终止语义、上下文累计记账和最终综合预算；
+- 证据保留：修正 160 字节前缀摘要、最终综合丢证据、证据优先级和恢复引用；
+- 抓取与缓存：修正 `fetch_page` 首屏、PageSnapshotCache、URL 去重和 artifact 恢复断裂；
+- 工具与配置：实际接通工具白名单、Runner/TUI 默认装配、搜索 fallback/fanout 和固定阈值审查；
+- 评测与观测：记录 `completionReason`、`partial`、预算资源、最终综合触发器、证据保留和工具 schema 成本；
+- 前后对照：以 `fe872cb` 为 H5 pre-correction baseline，同题集、同模型参数、同网络条件验证。
+
+### H5 第一轮实现记录（2027-01-01）
+
+- `AgentLoop` 不再因 `maxRetrievalRounds` 硬停；`recordRetrievalRound()` 保留为遥测，真实搜索、抓取、
+  上下文、墙钟和步骤预算仍生效；
+- 软墙钟/上下文压力不再强制进入无工具综合，改为在请求中附加有界 `Budget pressure` 系统提示；
+- `RunRecord`、RunStore trace 和本地评测记录增加 `budgetResource`、`finalizationTrigger`、`partial`、
+  `completionReason` 及预算资源/最终综合统计；
+- 最终综合使用当前投影证据窗口，不再只依赖 160 字节前缀摘要；最终综合重试上限调整为最多两次；
+- 上下文投影优先保留来源、正文、表格、列表和恢复引用；上下文消耗改为同步投影后的工具结果用量；
+- 缓存默认容量提升到 16 条/32MB；有 artifact store 时默认保留原始 HTML；`fetch_page` 首屏优先正文、
+  表格、列表和标题内容；缓存淘汰后可通过 artifact 恢复；
+- Runner 支持 `CRAWLER_AGENT_TOOL_NAMES` 白名单并透传到 MiniHarness/TUI；
+- 目标测试与全仓 `npm run check` 曾通过（62 个测试文件、629 个测试），随后进行的本地跑分见下节。
+
+### H5 第一轮跑分记录（2027-01-01）
+
+- `phase-h-v1`：20/20 completed，机械通过 16/20，partial=6（`maxContextBytes=4`、`maxContextTokens=2`），
+  总 Token 735,890，中位 Token 31,041.5，中位墙钟 18,313ms；
+- `phase-h-v2` 重跑：30/30 completed，机械通过 23/30，partial=11（`maxContextBytes=7`、
+  `maxContextTokens=3`、`maxWallTimeMs=1`），总 Token 875,423，中位 Token 25,291，中位墙钟
+  13,829ms；failureCategories 为 `ok=13`、`budget-exhausted=11`、`answer-mismatch=6`；
+- 用户 16 题：16/16 completed，机械通过 5/16，partial=15（`maxContextBytes=5`、
+  `maxContextTokens=9`、`maxWallTimeMs=1`），总 Token 516,411，中位墙钟 8,674.5ms；
+- 同代码 `temperature=0` 的两次 `phase-h-v2` 也存在明显波动：机械 26/30 与 23/30、总 Token
+  1,176,026 与 875,423、partial 9 与 11；说明仅固定 temperature 不能替代 seed/top-p、重复运行和
+  逐 case 对照。历史 H4 `2026-12-29-...fixed-sampling` 的 summary 未记录 temperature/seed，不能作为
+  严格固定采样基线；
+- 主要发现：最终综合证据保留率已从旧版约 5%–13% 提高到约 75%–97%，机械通过率明显提升；但去掉软
+  终止后，上下文硬预算、工具调用次数、失败/长尾和 Token 成本出现回退。H5 未通过决策门，不进入 I/J。
+- 运行明细见 `benchmarks/docs/local-dataset-runs.md` 和本机忽略记录
+  `benchmarks/docs/2027-01-01-user-supplied-16-questions.md`；Bocha Key 仍缺失，相关实网验证为 pending。
+
+### H5 下一轮需要解决的问题
+
+1. 上下文窗口与单次工具结果/多轮工具累积不匹配，导致 11/30、15/16 仍触发 context budget；
+2. 移除软强制后工具调用和长尾上升，需增加有界证据窗口/压缩和工具策略，而不是恢复硬轮次；
+3. `fetch_page` 网络失败/长尾和 `extract_content` 未命中仍有较高数量，需要改进入口选择、重试策略和页面摘要；
+4. Bocha 实网验证仍缺失，H5/H4 对照不能宣称完成；
+5. 本地跑分需补齐工具 schema 成本、证据保留率和失败阶段汇总，随后重新做配对验证。
+
+### H5 第二轮实现记录（2027-01-01）
+
+- 新增上下文准入语义：单个工具结果超过当前剩余上下文时，保留有界内容和 `contextAdmission`
+  诊断，标记 `size-limit` 而不立即把 Run 判成 budget failure；真实工具 claim/硬预算仍可终止；
+- 新增连续 3 次工具失败收敛：进入一次无工具最终综合，结果显式记录 `completionReason`/
+  `finalizationTrigger: 'tool-failure-limit'`，本地评测同步增加该分类；
+- 最终综合、上下文投影、快照/artifact 恢复、工具白名单和固定采样配置保持第一轮实现；
+- 全仓 `npm run check` 通过：62 个测试文件、632 个测试和构建通过。
+
+### H5 第二轮跑分记录（2027-01-01）
+
+- `phase-h-v1`：20/20 completed，机械通过 15/20（第一轮 16/20），partial=6（5 budget、1
+  tool-failure-limit），总 Token 761,440，中位 Token 23,226，中位墙钟 17,412.5ms；
+- `phase-h-v2`：30/30 completed，机械通过 23/30（第一轮重跑 23/30），partial=11（8
+  maxContextBytes、3 tool-failure-limit），总 Token 1,258,101，中位 Token 24,944.5，工具 243；
+- 用户 16 题：16/16 completed，机械通过 9/16（第一轮 5/16），partial=9（5 maxContextBytes、
+  1 maxWallTimeMs、3 tool-failure-limit），总 Token 1,142,874，中位 Token 76,293.5，工具 214；
+- 结论：上下文准入和失败收敛让更多证据能进入最终综合，16 题机械通过明显提高；但没有解决工具循环
+  和 Token 成本问题，v2 Token 和工具调用继续上升，H5 决策门未通过，不能关闭 H5 或进入 I/J。
+
+### H5 第三轮实现记录（2026-01-02）
+
+- 修正终止归因：R2 中 8 个标为 `maxContextBytes` 的 v2 case 实际为 `max-steps-reached`；
+  现已避免把 max-steps partial 误标为 budget exhaustion，local-bench 分类同步修正；
+- `fetch_page` 载荷在保留 responseMeta/contentDigest/contentFingerprint/artifactRef 等契约的前提下，
+  自动裁剪 segment/navigation/summary/description/title，使单次结果不超过 profile envelope；
+- `extract_content` keyword 未命中时自动返回有界 outline/heading/ranges fallback，不再只返回 not-found；
+- 实现当时按用户指令未运行 v1/v2/16 题测试；`npm test` 62 个文件、638 个测试通过，
+  `npm run check` 全部通过；跑分已于 2027-01-02 按用户指令补跑，见下节「H5 第三轮跑分记录」。
+
+### H5 第三轮跑分记录（2027-01-02）
+
+- 配置：`balanced`、首次完整固定采样 `temperature=0, topP=1, seed=42`、默认五工具、仅 Tavily Key
+  （Bocha 实网 pending）；代码为 `fe872cb` 加 R1–R3 未提交改动；
+- `phase-h-v1`：20/20 completed，机械 16/20（R2 15），partial=5（2 max-steps、2 budget、
+  1 tool-failure-limit），总 Token 647,326（R2 761,440，约 -15%），工具 143（R2 160）；
+- `phase-h-v2`：30/30 completed，机械 26/30（R2 23），partial=9（5 max-steps、2 maxWallTimeMs、
+  2 tool-failure-limit），总 Token 1,190,360（R2 1,258,101），工具 239（R2 243）；
+- 用户 16 题：16/16 completed，机械 2/16，语义复核约 5/16 实质正确；partial=10（7 max-steps、
+  2 maxContextTokens、1 tool-failure-limit），总 Token 1,030,511（R2 1,142,874），工具 191；
+  数据集从 R2 trace 与本机日志重建，机械分组口径与 R1/R2 不同，跨轮机械分只能作参考；
+- 关键证实：v1/v2 的 `maxContextBytes` partial 归零，R2 的 8 个 v2 "context partial" 确为
+  max-steps；当前主要瓶颈是 12 步内的工具循环浪费（同 URL 重抓、同 snapshot 反复 extract 触发
+  `extract-budget-exhausted` 22 次、网络失败无 host 冷却），不是上下文硬预算；
+- v1/v2 机械未通过题中约半数为快照漂移（Node.js/TypeScript/IANA 官方数据在冻结快照后更新，
+  模型抓取和报告本身正确），应与真实语义失败分开统计；
+- 16 题失败集中于能力边界（图片内榜单/图表、登录态、JS 渲染、403），模型未编造答案；R2 与 R3
+  采样配置不同（R2 无 seed/topP），16 题单轮下降不能断言质量回退，需同采样复跑；
+- 运行明细见 `benchmarks/docs/local-dataset-runs.md` 2027-01-02 节；
+- H5 决策门仍未通过：Bocha pending、16 题需同采样复跑、max-steps 工具循环未解决；H5 不关闭，
+  I/J 继续阻塞。下一轮（R4）方向：工具循环策略（extract 耗尽后换源/换段、同 URL 重抓去重、
+  host 失败冷却、证据充分提前作答），不扩大上下文/步数预算，不恢复轮次硬停。
+
+### H5 第四轮实现记录（2027-01-02）
+
+- 计划：[`docs/superpowers/plans/2027-01-01-phase-h5-retrieval-correction.md`](../superpowers/plans/2027-01-01-phase-h5-retrieval-correction.md)
+  的「H5 第四轮（R4）」节（原独立 R4 计划文件已按用户指令合并进 H5 总计划）；
+  目标是消除 R3 跑分暴露的 12 步内工具循环浪费，不改任何预算数字；
+- duplicate fetch 现在返回可恢复引用：同 URL（含 fragment 变体）二次抓取返回原 snapshotId 与
+  extract_content 续用提示，模型不再需要盲目重抓（对应 R3 v2 中 rfc9110.txt 抓 5 次的模式）；
+- `extract-budget-exhausted`（snapshot 级与 run 级）改为有界 outline/headings/ranges fallback，
+  显式标记 `fallbackReason`/`budgetScope`，无恢复线索时保持原错误；不消耗次数、不发网络请求；
+- 新增 host 级 transient 失败冷却：同 host ≥2 次网络/超时/429/5xx 失败后，本 Run 内拦截该 host
+  的后续 fetch 并提示换源（`host-cooldown` 结构化错误）；记忆随 runState 生命周期释放；
+- AgentLoop：duplicate/skipped 结果对连续失败计数中性（不重置），且不计入可用证据；
+- 全部改动失败测试先行（6 个新测试均先 RED 后 GREEN）；2 个既有 extract 耗尽测试按新行为更新；
+- `npm run check` 通过：62 个测试文件、644 个测试、类型检查与构建；
+- 本轮未运行跑分；H5 决策门仍未验证，H5 不关闭，I/J 继续阻塞。跑分待用户指令，
+  同采样（temperature=0, topP=1, seed=42）对照 R3。
+
+### H5 R4 + Bocha 首跑记录（2027-01-02）
+
+- 用户提供 BOCHA_API_KEY，冒烟通过；按现有装配 Bocha 为主、Tavily 为备（fallback/order）；
+- 16 题（与 R3 同数据集、同采样 seed=42）：16/16 completed，机械 1/16（R3 Tavily-only 2/16），
+  partial=11，总 Token 1,154,378（R3 1,030,511），工具 246（R3 191），websearch 109（R3 73）；
+- 本轮同时引入 R4 代码与 Bocha 两个变量，不是 R4 纯净对照；回退主因是 Bocha 英文/国际内容
+  召回差（custom-04 由通过变为无法确认：同查询 Tavily 命中原文、Bocha 只有中文转载），
+  中文题表现与 R3 相当；
+- R4 机制按设计生效：duplicate 恢复引用 5 次、host 冷却 1 次、extract 耗尽 fallback 4 次、
+  `extract-budget-exhausted` 错误 0（R3 7）；未见同 URL 重抓循环；
+- 待办：Tavily-only 同采样复跑以单独验收 R4；Bocha 定位（中文专用/fanout/降为备）需对照后决策；
+  运行明细见 `benchmarks/docs/local-dataset-runs.md` 2027-01-02 R4+Bocha 节；
+- H5 决策门未通过，H5 不关闭，I/J 继续阻塞。
+
+### H5 R4 纯净验收记录（2027-01-02，Tavily-only 16 题）
+
+- 运行时 unset BOCHA_API_KEY（产品代码未改），与 R3 同采样/同数据集/同分组口径对照；
+- 16/16 completed，机械 4/16（R3 2/16，其中 custom-14 为机械假阳性须剔除），语义复核 4/16
+  实质正确（R3 约 5/16，轮间波动区间内持平）；总 Token 959,593（R3 1,030,511，约 -7%），
+  工具 194（R3 191），中位墙钟 17,370.5ms（R3 19,974.5ms）；
+- R4 机制验证：extract 耗尽 fallback 7 次、错误 0（R3 7 次错误）；host 冷却 2 次；
+  16 题能力边界题居多，对循环修复不敏感，dup 恢复引用未触发；
+- R4 的主要验收对象是 v2 的 5 个 max-steps 长文档案例，v2 同采样复跑待用户指令；
+  Bocha 协同策略（fanout/中文启用/备用）同样待对照决策；
+- 明细见 `benchmarks/docs/local-dataset-runs.md` 2027-01-02 R4 纯净验收节；
+- H5 决策门未通过，H5 不关闭，I/J 继续阻塞。
+
+### EXP-1 Firecrawl 渲染后备记录（2027-01-02）
+
+- 用户提供 Firecrawl 免费档 Key；实现 `fetch_page` 渲染后备（空壳/反爬/登录提示触发，
+  每 Run ≤3 次，`renderFallback` 显式标记，Key 不进日志）；失败测试先行 6 个新测试；
+  `npm run check` 63 文件 650 测试通过；
+- 冒烟证实：JS 渲染公开页（华工列表）可完整获取，登录态页面（抖音/知乎）仍不可获取；
+- 16 题对照（Tavily-only 同采样）：机械 2/16、Token 1,017,872（基线 959,593）；后备仅触发
+  3 次且均为登录态页面，无题目因此通过；唯一正面变化是 custom-09 更早收敛（Token 51k→13k）；
+- 结论：16 题的主要能力边界是登录态而非 JS 渲染；登录态能力留给后续 Safety/浏览器阶段；
+  EXP-1 不影响 H5 决策门，R4 v2 验收待执行；明细见 local-dataset-runs.md EXP-1 节。
+
+### 阶段顺序调整记录（2027-01-02）
+
+- 用户确认：I/J 顺序对调——**阶段 I = 图像理解**（先做），**阶段 J = 端到端 Demo 与 TUI**（后做）；
+- 视觉模型首选：智谱 GLM-4V-Flash（免费档）；Provider 中立契约不变，厂商格式只在 adapter 内转换；
+- 理由：16 题中图片内证据（微博榜单、Transformer 示意图、fast.ai 折线图）是当前最大能力缺口，
+  先补齐识别能力再实现界面；TUI 可一次性纳入识别结果展示，避免重复设计；
+- 已同步：`development-guide.md`（阶段表、两大节对调、已确认决策）、`current-roadmap.md`、
+  `current-status.md`、`architecture.md`、`development-constraints.md`、`release-checklist.md`；
+- 门禁不变：H5 决策门通过前不进入 I/J；本日志中历史章节的 I/J 字样保留当时含义
+  （I=TUI、J=图像理解），不回改历史记录；
+- 阶段 I 的首条端到端路径优先"爬取页面图片"；登录态 Cookie 注入作为独立小阶段另行排期。
+
+### H5 R4 v2 验收记录（2027-01-02）
+
+- Tavily-only、同采样 seed=42、与 R3 v2 配对；结果目录
+  `2027-01-02-h5-round4-v2-tavily`；
+- 30/30 completed，机械 26/30（持平），partial 9（持平）；max-steps 5→6（未达 ≤2 目标），
+  总 Token 1,277,709（R3 1,190,360，+7.3%，未达"不高于"目标），工具 255（R3 239）；
+- R4 机制全部验证生效：extract-budget-exhausted 错误 22→1（fallback 20 次）、host 冷却 5 次、
+  duplicate 恢复引用 5 次、network-error 22→17、墙钟长尾被截断（16/23 由 60s 耗尽变快速收敛）；
+- R3 的 max-steps 案例 11/18 本轮 completed；但 09 改为 .html/.txt 双源重复消耗仍 max-steps，
+  12/13/14 等案例轮间漂移；机械未通过的 max-steps 案例两轮均为 3 例；
+- **决策门未通过**：成本与 max-steps 未收敛。下一层根因是证据充分性判断缺失（缺少
+  "证据足够即收敛"的停止判断），对应 H5 设计中未接入的 decideRetrievalAction()；R5 方向为证据充分性/提前作答，
+  不再加机制或调预算；后续验收需至少两轮重复以对冲逐 case 漂移；
+- H5 不关闭，I/J 继续阻塞；明细见 local-dataset-runs.md R4 v2 验收节。
+
+### H5 收口记录（2027-01-02，用户豁免决策门）
+
+- 用户明确选择方案 B：豁免 H5 决策门，H5 以"机制修复完成、成本收敛未达标"状态收口；
+- 收口依据：R4 v2 机械 26/30 持平、全部机制验证生效、真实语义失败两轮均 3 例未恶化；
+  未达标项为 max-steps（5→6）与 Token（+7.3%）；
+- 遗留债务显式转移：R5「证据充分性/提前作答」（decideRetrievalAction 接入）改为阶段 I
+  期间独立小轮次，不再阻塞阶段推进；登录态 Cookie 注入独立排期；H4/Bocha 完整外部对照
+  仍 pending，不追认通过；
+- 阶段 H 状态：H1 完成；H2/H3 实现+离线验证完成、外部验收 pending；H4 代码收口、决策门
+  pending；H5 用户豁免收口（非验收通过）；
+- 下一步：commit 存档后进入阶段 I（图像理解，智谱 GLM-4V-Flash），阶段 J（TUI）随后。
+
+### H5 收口提交（2027-01-02）
+
+- 用户批准提交，H5 全部改动作为单次提交收口（main）；
+- 提交前验证：`npm run check` 63 个测试文件、650 个测试通过；无敏感文件或硬编码 Key；
+- H5 以用户豁免决策门收口，不是验收通过；未达标项与根因见「H5 收口决策」；
+- 下一步进入阶段 I（图像理解），视觉模型 Key 由用户配置后开工。

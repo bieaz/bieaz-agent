@@ -138,8 +138,14 @@ export type ToolRunClaim =
       readonly kind: ToolDuplicateKind
       readonly duplicateOf: string
       readonly similarity: number
+      readonly recovery?: FetchRecoveryReference
     }
   | ToolBudgetExhausted
+
+export interface FetchRecoveryReference {
+  readonly snapshotId?: string
+  readonly finalUrl?: string
+}
 
 export interface ToolRunUsage {
   readonly searches: number
@@ -157,13 +163,23 @@ export interface ToolRunState {
   claimSearch(query: string): ToolRunClaim
   claimFetch(url: string): ToolRunClaim
   releaseFetchClaim(url: string): boolean
+  recordFetchSnapshot(url: string, recovery: FetchRecoveryReference): void
   claimExtract(queryKey: string): ToolRunClaim
   claimExtractAttempt(snapshotId: string, limits: ExtractAttemptLimits): ExtractAttemptClaim
   recordRedirects(count: number): ToolRunClaim
   checkBudget(resource: RunBudgetResource): ToolRunClaim
   consumeContext(bytes: number, tokens: number): ToolRunClaim
+  replaceContextUsage(bytes: number, tokens: number): ToolRunClaim
   remainingRedirects(): number
   remainingContext(): { readonly bytes: number; readonly tokens: number }
+  remainingFetches(): number
+  remainingSummary(): {
+    readonly searches: number
+    readonly fetches: number
+    readonly wallTimeMs: number
+    readonly contextBytes: number
+    readonly contextTokens: number
+  }
   remainingWallTimeMs(): number
   recordRetrievalRound(): ToolRunClaim
   snapshot(): ToolRunUsage

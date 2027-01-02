@@ -136,3 +136,18 @@ describe('PageSnapshotCache', () => {
     })
   })
 })
+
+describe('H5 snapshot cache capacity', () => {
+  it('retains at least a full high-recall fetch set by default', async () => {
+    const cache = new PageSnapshotCache()
+    const snapshots = []
+    for (let index = 0; index < 5; index++) {
+      snapshots.push(
+        await cache.getOrFetch({ url: `https://example.com/${index}` }, (request) =>
+          Promise.resolve(fetchedPage(request.url, `<p>page ${index}</p>`)),
+        ),
+      )
+    }
+    expect(snapshots.every((snapshot) => cache.get(snapshot.snapshotId) !== undefined)).toBe(true)
+  })
+})

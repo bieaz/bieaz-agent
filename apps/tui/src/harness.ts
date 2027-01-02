@@ -12,6 +12,7 @@ export interface TuiHarnessOptions {
   readonly searchClient: WebSearchClient
   readonly fetchClient?: WebFetchClient
   readonly crawlerPolicy?: Partial<Omit<CrawlerPolicy, 'scope'>>
+  readonly toolNames?: readonly string[]
   readonly runsDir?: string
 }
 
@@ -25,6 +26,7 @@ export async function createTuiHarness(options: TuiHarnessOptions): Promise<Mini
   return createMiniHarness({
     provider: options.provider,
     systemPrompt: RETRIEVAL_SYSTEM_PROMPT,
+    ...(options.toolNames === undefined ? {} : { toolNames: options.toolNames }),
     plugins: [
       runStorePreset({ store: runStore }),
       webSearchPreset({ client: options.searchClient }),

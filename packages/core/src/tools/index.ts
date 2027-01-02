@@ -3,6 +3,7 @@ export type {
   CreateToolResultOptions,
   ExtractAttemptClaim,
   ExtractAttemptLimits,
+  FetchRecoveryReference,
   ProcessToolResultOptions,
   ResolvedRunBudget,
   RunBudgetLimits,

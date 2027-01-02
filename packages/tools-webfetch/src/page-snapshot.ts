@@ -24,8 +24,8 @@ import type {
   WebFetchResponseMetadata,
 } from './types.js'
 
-const DEFAULT_MAX_ENTRIES = 4
-const DEFAULT_MAX_BYTES = 4_000_000
+const DEFAULT_MAX_ENTRIES = 16
+const DEFAULT_MAX_BYTES = 32_000_000
 
 export interface PageSnapshotFetchRequest {
   readonly url: string

@@ -262,6 +262,10 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
     const answer = sanitizeText(parsed.answer, options.apiKey)
     const mechanical = evaluateAnswer(item.id, answer, goldById.get(item.id)!)
     const driftRisk = isSnapshotDriftRisk(item.as_of, snapshotDate, runDate)
+    const completionReason = optionalStringField(runTrace, 'completionReason')
+    const partial = runTrace?.partial === true
+    const budgetResource = optionalStringField(runTrace, 'budgetResource')
+    const finalizationTrigger = optionalStringField(runTrace, 'finalizationTrigger')
 
     results.push({
       caseId: item.id,
@@ -269,6 +273,10 @@ export async function runLocalBenchmark(options: LocalBenchOptions): Promise<Loc
       exitCode: invocation.exitCode,
       wallTimeMs: invocation.wallTimeMs,
       answer,
+      ...(completionReason === undefined ? {} : { completionReason }),
+      ...(partial ? { partial: true } : {}),
+      ...(budgetResource === undefined ? {} : { budgetResource }),
+      ...(finalizationTrigger === undefined ? {} : { finalizationTrigger }),
       toolCalls: arrayLength(runTrace?.toolCalls),
       searchToolCalls: searchStats.searchToolCalls,
       searchNonEmpty: searchStats.searchNonEmpty,
@@ -421,6 +429,14 @@ async function readGitMetadata(cwd: string): Promise<{
   } catch {
     return { dirtyFiles: [] }
   }
+}
+
+function optionalStringField(
+  runTrace: Readonly<Record<string, unknown>> | undefined,
+  field: string,
+): string | undefined {
+  const value = runTrace?.[field]
+  return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
 function readBudgetProfile(

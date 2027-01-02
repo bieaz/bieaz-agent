@@ -21,7 +21,10 @@ import {
   fetchFailureTerminationReason,
   fetchFailureToolErrorCode,
   getRememberedDeterministicFailure,
+  getHostFetchCooldown,
+  type HostFetchCooldown,
   rememberDeterministicFailure,
+  rememberTransientFetchFailure,
   type RememberedFetchFailure,
 } from './failure-policy.js'
 import { parseLinks } from './parse.js'
@@ -39,9 +42,10 @@ import type {
   StructuredRecoveryOutlineItem,
   StructuredRecoveryRangeHint,
 } from './range-extraction.js'
+import type { FirecrawlFallback } from './firecrawl-fallback.js'
 import { PageSnapshotCache } from './page-snapshot.js'
 import type { PageSnapshot } from './page-snapshot.js'
-import { SEGMENT_KINDS } from './segment-index.js'
+import { recoverSegmentHtml, SEGMENT_KINDS } from './segment-index.js'
 import type { Segment, SegmentKind } from './segment-index.js'
 import type {
   FetchedLink,
@@ -67,6 +71,7 @@ export interface FetchPageToolOptions {
   readonly snapshotCache?: PageSnapshotCache
   readonly maxTextBytes?: number
   readonly softMaxBytes?: number
+  readonly renderFallback?: FirecrawlFallback
 }
 
 export function createFetchPageTool(
@@ -123,6 +128,10 @@ export function createFetchPageTool(
         const remembered = getRememberedDeterministicFailure(runState, url)
         if (remembered !== undefined) {
           return webFetchFailureToolResult(remembered, remembered.actionHint)
+        }
+        const cooldown = getHostFetchCooldown(runState, url)
+        if (cooldown !== undefined) {
+          return hostCooldownToolResult(cooldown)
         }
         const claim = runState.claimFetch(url)
         if (claim.status === 'duplicate') {
@@ -201,6 +210,7 @@ export function createFetchPageTool(
               runState?.releaseFetchClaim(url)
             }
             rememberDeterministicFailure(runState, url, failure)
+            rememberTransientFetchFailure(runState, url, failure)
             return webFetchFailureToolResult(failure, error.message, error.diagnostics)
           }
           throw error
@@ -210,10 +220,53 @@ export function createFetchPageTool(
         throw new Error('fetch_page did not produce a snapshot')
       }
 
+      runState?.recordFetchSnapshot(url, {
+        snapshotId: snapshot.snapshotId,
+        finalUrl: snapshot.finalUrl,
+      })
+
       if (runState !== undefined) {
         const recorded = runState.recordRedirects(snapshot.redirects.length)
         if (recorded.status === 'budget-exhausted') {
           return createBudgetExhaustedToolResult(recorded)
+        }
+      }
+
+      const renderFallback = options.renderFallback
+      let usedRenderFallback = false
+      if (
+        renderFallback !== undefined &&
+        renderFallback.shouldAttempt({
+          runState,
+          url,
+          pageQualityStatus: snapshot.pageQuality.status,
+        })
+      ) {
+        try {
+          const renderedPage = await renderFallback.scrape({
+            runState,
+            url,
+            ...(context?.signal === undefined ? {} : { signal: context.signal }),
+          })
+          // Use a synthetic query marker: snapshot keys strip URL fragments, so a
+          // fragment suffix would collide with the original shell snapshot.
+          const renderedUrl = new URL(url)
+          renderedUrl.searchParams.set('__render', 'firecrawl')
+          const renderedSnapshot = await snapshotCache.getOrFetch(
+            {
+              url: renderedUrl.toString(),
+              maxBytes: softMaxBytes,
+              allowPartial: true,
+              timeoutMs: fetchTimeoutMs,
+            },
+            async () => renderedPage,
+          )
+          if (renderedSnapshot.pageQuality.status === 'ok') {
+            snapshot = renderedSnapshot
+            usedRenderFallback = true
+          }
+        } catch {
+          // Keep the original snapshot; the fallback must never fabricate success.
         }
       }
 
@@ -233,14 +286,17 @@ export function createFetchPageTool(
       }
 
       let rawHtmlArtifactRef: string | undefined
-      if (input.retainRawHtml === true) {
+      const shouldRetainRawHtml =
+        input.retainRawHtml === true ||
+        (input.retainRawHtml !== false && context?.artifactStore !== undefined)
+      if (shouldRetainRawHtml) {
         const retention = await retainRawHtml(snapshot, snapshotCache, context)
         if (typeof retention !== 'string') {
           return retention
         }
         rawHtmlArtifactRef = retention
       }
-      let partialArtifactRef: string | undefined
+      let partialArtifactRef: string | undefined = hardFailure ? rawHtmlArtifactRef : undefined
       if (hardFailure && rawHtmlArtifactRef === undefined && context?.artifactStore !== undefined) {
         const partialContent = snapshotCache.getRawHtml(snapshot.snapshotId)
         if (partialContent !== undefined) {
@@ -254,7 +310,7 @@ export function createFetchPageTool(
       }
 
       const fullText = snapshot.text
-      const boundedText = truncateUtf8(fullText, maxTextBytes)
+      const boundedText = preferredBoundedText(snapshot, snapshotCache, maxTextBytes, fullText)
       const fetchRecall = createFetchRecall(snapshot)
       const extractRecall = createExtractRecall(snapshot)
       const projected = projectSegments(snapshot.segmentIndex.segments, profileBudget)
@@ -277,6 +333,7 @@ export function createFetchPageTool(
         maxPayloadBytes: profileBudget.maxFetchPayloadBytes,
         ...(rawHtmlArtifactRef === undefined ? {} : { rawHtmlArtifactRef }),
         ...(partialArtifactRef === undefined ? {} : { partialArtifactRef }),
+        ...(usedRenderFallback ? { renderFallback: 'firecrawl' as const } : {}),
       })
       const contentBytes = Buffer.byteLength(built.content, 'utf8')
       const segmentRefs = uniqueStrings([
@@ -297,6 +354,7 @@ export function createFetchPageTool(
         segmentRefs,
         diagnostics: {
           ...(snapshot.diagnostics ?? {}),
+          ...(usedRenderFallback ? { renderFallback: 'firecrawl' as const } : {}),
           snapshotId: snapshot.snapshotId,
           ...(snapshot.contentDigest === undefined
             ? {}
@@ -327,6 +385,31 @@ export function createFetchPageTool(
   }
 }
 
+function preferredBoundedText(
+  snapshot: PageSnapshot,
+  snapshotCache: PageSnapshotCache,
+  maxTextBytes: number,
+  fallbackText: string,
+): { readonly text: string; readonly truncated: boolean } {
+  const rawHtml = snapshotCache.getRawHtml(snapshot.snapshotId)
+  if (rawHtml !== undefined) {
+    const preferredKinds = new Set<SegmentKind>(['body', 'table', 'list', 'heading'])
+    const parts = snapshot.segmentIndex.segments
+      .filter((segment) => preferredKinds.has(segment.kind))
+      .map((segment) => recoverSegmentHtml(rawHtml, segment))
+      .map((html) => extractContentResult({ html }).text)
+      .filter((text) => text.length > 0)
+    if (parts.length > 0) {
+      const preferred = parts.join(' ')
+      const fitted = truncateUtf8(preferred, maxTextBytes)
+      if (fitted.text.length > 0) {
+        return { text: fitted.text, truncated: fitted.text.length < preferred.length }
+      }
+    }
+  }
+  return truncateUtf8(fallbackText, maxTextBytes)
+}
+
 interface ProjectedNavigation {
   readonly links: readonly FetchedLink[]
   readonly totalLinks: number
@@ -344,6 +427,7 @@ interface BuildBoundedFetchPayloadInput {
   readonly maxPayloadBytes: number
   readonly rawHtmlArtifactRef?: string
   readonly partialArtifactRef?: string
+  readonly renderFallback?: 'firecrawl'
 }
 
 interface BuiltFetchPayload {
@@ -382,6 +466,7 @@ function buildBoundedFetchPayload(input: BuildBoundedFetchPayloadInput): BuiltFe
       finalUrl: snapshot.finalUrl,
       status: snapshot.status,
       contentKind: snapshot.contentKind,
+      ...(input.renderFallback === undefined ? {} : { renderFallback: input.renderFallback }),
       ...(responseMeta === undefined ? {} : { responseMeta }),
       ...(snapshot.contentDigest === undefined ? {} : { contentDigest: snapshot.contentDigest }),
       ...(snapshot.contentFingerprint === undefined
@@ -440,7 +525,7 @@ function buildBoundedFetchPayload(input: BuildBoundedFetchPayloadInput): BuiltFe
 
   let base = payload('', true, true)
   let baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8')
-  const metadataTarget = Math.max(0, input.maxPayloadBytes - Math.min(maxTextBytes, 1_024))
+  const metadataTarget = Math.max(0, input.maxPayloadBytes - maxTextBytes)
 
   while (segments.length > 0 && baseBytes > metadataTarget) {
     segments = segments.slice(0, -1)
@@ -472,9 +557,20 @@ function buildBoundedFetchPayload(input: BuildBoundedFetchPayloadInput): BuiltFe
     base = payload('', true, true)
     baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8')
   }
-  if (baseBytes > input.maxPayloadBytes) {
-    segments = []
-    links = []
+  while (
+    baseBytes > input.maxPayloadBytes &&
+    (includeTitle || includeSummary || includeDescription)
+  ) {
+    if (includeSummary) includeSummary = false
+    else if (includeDescription) includeDescription = false
+    else includeTitle = false
+    metadataTrimmed = true
+    base = payload('', true, true)
+    baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8')
+  }
+  while (baseBytes > input.maxPayloadBytes && (segments.length > 0 || links.length > 0)) {
+    if (segments.length > 0) segments = segments.slice(0, -1)
+    else links = links.slice(0, -1)
     metadataTrimmed = true
     base = payload('', true, true)
     baseBytes = Buffer.byteLength(JSON.stringify(base), 'utf8')
@@ -835,7 +931,13 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
           maxCallsPerSnapshot: profileBudget.maxExtractCallsPerSnapshot,
         })
         if (attempt.status === 'budget-exhausted') {
-          return extractBudgetExhaustedToolResult(attempt, baseDiagnostics)
+          return extractBudgetExhaustedFallback(
+            attempt,
+            resolved,
+            snapshotCache,
+            profileBudget.maxExtractBytes,
+            baseDiagnostics,
+          )
         }
       }
 
@@ -1046,6 +1148,15 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
           resolved,
           snapshotCache,
         )
+        if (!extracted.matched && extracted.reason === 'keyword-no-match') {
+          return buildAutomaticExtractionFallback(
+            resolved,
+            snapshotCache,
+            maxBytes,
+            baseDiagnostics,
+            keyword,
+          )
+        }
         return buildStructuredExtractionToolResult(extracted, maxBytes, baseDiagnostics)
       }
 
@@ -1109,6 +1220,15 @@ export function createExtractContentTool(snapshotCache?: PageSnapshotCache): Too
           resolved,
           snapshotCache,
         )
+        if (!extracted.matched && extracted.reason === 'keyword-no-match') {
+          return buildAutomaticExtractionFallback(
+            resolved,
+            snapshotCache,
+            maxBytes,
+            baseDiagnostics,
+            keyword,
+          )
+        }
         return buildStructuredExtractionToolResult(extracted, maxBytes, baseDiagnostics)
       }
 
@@ -1573,6 +1693,52 @@ function resolveExtractMaxBytes(
   return Math.min(Math.floor(inputMaxBytes), profileMaxBytes)
 }
 
+function buildAutomaticExtractionFallback(
+  resolved: ResolvedSnapshotInput,
+  snapshotCache: PageSnapshotCache | undefined,
+  maxBytes: number,
+  baseDiagnostics: Record<string, unknown>,
+  keyword: string | undefined,
+): ToolResult {
+  const contentKind = resolved.contentKind ?? 'html'
+  const snapshot =
+    resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId)
+  const recovery = buildRecoveryHints(
+    resolved,
+    snapshotCache,
+    resolved.structuredText ?? resolved.rawContent ?? '',
+    contentKind,
+    snapshot,
+  )
+  const fallback = {
+    matched: true,
+    fallback: true,
+    fallbackReason: 'keyword-no-match',
+    ...(keyword === undefined ? {} : { keyword }),
+    contentKind,
+    available: recovery.headings,
+    availableHeadings: recovery.headings,
+    outline: recovery.outline,
+    ranges: recovery.ranges,
+    actionHint:
+      'Exact keyword was not found; this bounded fallback returns the available outline and headings. Choose a specific heading or range for the next extraction.',
+  }
+  const content = JSON.stringify(fallback)
+  return {
+    content:
+      Buffer.byteLength(content, 'utf8') > maxBytes
+        ? truncateUtf8(content, maxBytes).text
+        : content,
+    diagnostics: {
+      ...baseDiagnostics,
+      matched: true,
+      fallback: true,
+      fallbackReason: 'keyword-no-match',
+      contentKind,
+    },
+  }
+}
+
 function buildStructuredExtractionToolResult(
   extracted: StructuredRangeExtractionResult,
   maxBytes: number,
@@ -2035,6 +2201,28 @@ function toolError(message: string, errorCode: ToolErrorCode): ToolResult {
   return { content: message, isError: true, errorCode }
 }
 
+function hostCooldownToolResult(cooldown: HostFetchCooldown): ToolResult {
+  const details = {
+    error: 'host-cooldown',
+    message: cooldown.actionHint,
+    hostCooldown: { host: cooldown.host, failures: cooldown.failures },
+    failureKind: 'transient',
+    retryable: false,
+    actionHint: cooldown.actionHint,
+  }
+  return {
+    content: JSON.stringify(details),
+    isError: true,
+    errorCode: 'execution-error',
+    terminationReason: 'error',
+    diagnostics: {
+      status: 'host-cooldown',
+      hostCooldown: { host: cooldown.host, failures: cooldown.failures },
+      actionHint: cooldown.actionHint,
+    },
+  }
+}
+
 function webFetchFailureToolResult(
   failure: RememberedFetchFailure,
   message: string,
@@ -2063,6 +2251,63 @@ function webFetchFailureToolResult(
       failureKind: failure.failureKind,
       retryable: failure.retryable,
       actionHint: failure.actionHint,
+    },
+  }
+}
+
+function extractBudgetExhaustedFallback(
+  claim: Extract<ExtractAttemptClaim, { readonly status: 'budget-exhausted' }>,
+  resolved: ResolvedSnapshotInput,
+  snapshotCache: PageSnapshotCache | undefined,
+  maxBytes: number,
+  baseDiagnostics: Record<string, unknown>,
+): ToolResult {
+  const contentKind = resolved.contentKind ?? 'html'
+  const snapshot =
+    resolved.snapshotId === undefined ? undefined : snapshotCache?.get(resolved.snapshotId)
+  const recovery = buildRecoveryHints(
+    resolved,
+    snapshotCache,
+    resolved.structuredText ?? resolved.rawContent ?? '',
+    contentKind,
+    snapshot,
+  )
+  const hasRecovery =
+    recovery.headings.length > 0 || recovery.outline.length > 0 || recovery.ranges.length > 0
+  if (!hasRecovery) {
+    return extractBudgetExhaustedToolResult(claim, baseDiagnostics)
+  }
+  const actionHint =
+    claim.scope === 'snapshot'
+      ? 'The extract budget for this snapshot is exhausted. This bounded fallback shows the available outline, headings and ranges; synthesize from existing evidence or fetch a different source instead of extracting this snapshot again.'
+      : 'The run extract budget is exhausted. This bounded fallback shows the available outline, headings and ranges; synthesize the best answer from the evidence already collected.'
+  const fallback = {
+    matched: true,
+    fallback: true,
+    fallbackReason: 'extract-budget-exhausted',
+    budgetScope: claim.scope,
+    limit: claim.limit,
+    used: claim.used,
+    contentKind,
+    available: recovery.headings,
+    availableHeadings: recovery.headings,
+    outline: recovery.outline,
+    ranges: recovery.ranges,
+    actionHint,
+  }
+  const content = JSON.stringify(fallback)
+  return {
+    content:
+      Buffer.byteLength(content, 'utf8') > maxBytes
+        ? truncateUtf8(content, maxBytes).text
+        : content,
+    diagnostics: {
+      ...baseDiagnostics,
+      matched: true,
+      fallback: true,
+      fallbackReason: 'extract-budget-exhausted',
+      budgetScope: claim.scope,
+      contentKind,
     },
   }
 }

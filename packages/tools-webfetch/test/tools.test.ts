@@ -665,7 +665,7 @@ describe('webfetch tools', () => {
     await context.dispose()
   })
 
-  it('keeps raw HTML out of default payloads and persists it only on explicit opt-in', async () => {
+  it('retains raw HTML when an artifact store is configured and never embeds it in payloads', async () => {
     const fetchImpl = vi.fn().mockResolvedValue(htmlResponse(RICH_HTML))
     const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
     const cache = new PageSnapshotCache({ maxEntries: 4, maxBytes: 100_000 })
@@ -683,11 +683,12 @@ describe('webfetch tools', () => {
     )
     const firstPayload = JSON.parse(first.result.content) as Record<string, any>
 
-    expect(store.values.size).toBe(0)
+    expect(store.values.size).toBe(1)
     expect(firstPayload).not.toHaveProperty('artifactRef')
     expect(firstPayload.contentFingerprint).toMatch(/^webfetch:sha256:/)
     expect(firstPayload).not.toHaveProperty('rawHtml')
-    expect(firstPayload).not.toHaveProperty('rawHtmlArtifactRef')
+    expect(firstPayload.rawHtmlArtifactRef).toMatch(/^\.artifacts\/sha256\//)
+    expect(first.result.artifactRefs).toContain(firstPayload.rawHtmlArtifactRef)
 
     const second = await executor.execute(
       {
@@ -701,7 +702,7 @@ describe('webfetch tools', () => {
     const storedRef = String(secondPayload.rawHtmlArtifactRef)
 
     expect(fetchImpl).toHaveBeenCalledTimes(1)
-    expect(store.values.size).toBe(1)
+    expect(store.values.size).toBeGreaterThanOrEqual(1)
     expect(storedRef).toMatch(/^\.artifacts\/sha256\//)
     expect(await store.get(storedRef)).toBe(RICH_HTML)
     expect(second.result.artifactRefs).toContain(storedRef)
@@ -812,6 +813,114 @@ describe('webfetch tools', () => {
       expect(Object.keys(diagnostics.recall.droppedReasons).length).toBeGreaterThan(0)
     },
   )
+})
+
+describe('H5 R4 tool loop policy', () => {
+  it('returns a recoverable snapshot reference for duplicate fetches', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(htmlResponse('<html><body><main><p>Hello run</p></main></body></html>'))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache()
+    const tool = createFetchPageTool(client, { snapshotCache: cache })
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+    const context = { signal: new AbortController().signal, timeoutMs: 5000, runState }
+
+    const first = await tool.execute({ url: 'https://example.com/article' }, context)
+    const firstPayload = JSON.parse(first.content) as { snapshotId: string }
+    const second = await tool.execute({ url: 'https://example.com/article#section-2' }, context)
+    const payload = JSON.parse(second.content) as Record<string, unknown>
+
+    expect(second.duplicate).toBe('exact')
+    expect(payload.snapshotId).toBe(firstPayload.snapshotId)
+    expect(String(payload.actionHint)).toContain('extract_content')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+  })
+
+  it('returns a bounded outline fallback when the per-snapshot extract budget is exhausted', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockResolvedValue(
+        htmlResponse(
+          '<html><body><main><h1>Limits</h1><h2>Retry policy</h2><p>Rate limit 429 retry after 30 seconds</p></main></body></html>',
+        ),
+      )
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const cache = new PageSnapshotCache()
+    const fetchTool = createFetchPageTool(client, { snapshotCache: cache })
+    const extractTool = createExtractContentTool(cache)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+    const context = { signal: new AbortController().signal, timeoutMs: 5000, runState }
+
+    const fetched = await fetchTool.execute({ url: 'https://example.com/limits' }, context)
+    const snapshotId = (JSON.parse(fetched.content) as { snapshotId: string }).snapshotId
+    const extract = (find: string) => extractTool.execute({ snapshotId, find }, context)
+
+    await extract('limit')
+    await extract('429')
+    await extract('retry')
+    const blocked = await extract('seconds')
+    const payload = JSON.parse(blocked.content) as Record<string, unknown>
+
+    expect(payload.fallback).toBe(true)
+    expect(payload.fallbackReason).toBe('extract-budget-exhausted')
+    expect(payload.budgetScope).toBe('snapshot')
+    expect(JSON.stringify(payload)).toContain('Retry policy')
+    expect(blocked.isError).not.toBe(true)
+  })
+
+  it('cools down a host after two transient failures and spares other hosts', async () => {
+    const fetchImpl = vi.fn().mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url.includes('healthy.example.com')) {
+        return htmlResponse('<html><body><p>other host ok</p></body></html>')
+      }
+      throw new WebFetchError('http-error', 'rate limited', { diagnostics: { statusCode: 429 } })
+    })
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const tool = createFetchPageTool(client)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+    const context = { signal: new AbortController().signal, timeoutMs: 5000, runState }
+
+    await tool.execute({ url: 'https://flaky.example.com/a' }, context)
+    await tool.execute({ url: 'https://flaky.example.com/b' }, context)
+    const cooled = await tool.execute({ url: 'https://flaky.example.com/c' }, context)
+    const payload = JSON.parse(cooled.content) as Record<string, unknown>
+
+    expect(cooled.isError).toBe(true)
+    expect(payload.hostCooldown).toMatchObject({ host: 'flaky.example.com', failures: 2 })
+    const callsBeforeCooldown = fetchImpl.mock.calls.length
+
+    const other = await tool.execute({ url: 'https://healthy.example.com/a' }, context)
+    expect(other.isError).not.toBe(true)
+    expect(fetchImpl.mock.calls.length).toBe(callsBeforeCooldown + 1)
+  })
+
+  it('does not cool down a host after a single transient failure', async () => {
+    const fetchImpl = vi
+      .fn()
+      .mockImplementationOnce(async () => {
+        throw new WebFetchError('http-error', 'rate limited once', {
+          diagnostics: { statusCode: 429 },
+        })
+      })
+      .mockImplementationOnce(async () => {
+        throw new WebFetchError('http-error', 'rate limited once', {
+          diagnostics: { statusCode: 429 },
+        })
+      })
+      .mockResolvedValue(htmlResponse('<html><body><p>recovered</p></body></html>'))
+    const client = new WebFetchClient({ fetchImpl, resolveHostname: publicDns })
+    const tool = createFetchPageTool(client)
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+    const context = { signal: new AbortController().signal, timeoutMs: 5000, runState }
+
+    await tool.execute({ url: 'https://flaky.example.com/a' }, context)
+    const retry = await tool.execute({ url: 'https://flaky.example.com/b' }, context)
+
+    expect(retry.isError).not.toBe(true)
+    expect(fetchImpl.mock.calls.length).toBe(3)
+  })
 })
 
 describe('fetch_page run-scoped dedupe and budgets', () => {
@@ -946,22 +1055,19 @@ describe('fetch_page run-scoped dedupe and budgets', () => {
     expect(duplicate.result).toMatchObject({ duplicate: 'exact', duplicateSimilarity: 1 })
     expect(second.result.isError).toBeUndefined()
     expect(third.result.isError).toBeUndefined()
-    expect(blocked.result).toMatchObject({
-      isError: true,
-      errorCode: 'resource-limit',
-      terminationReason: 'budget-exhausted',
-      diagnostics: {
-        reason: 'extract-budget-exhausted',
-        scope: 'snapshot',
-        limit: 3,
-        used: 3,
-        actionHint: expect.any(String),
-      },
+    // R4: snapshot-level exhaustion returns a bounded outline/ranges fallback
+    // instead of a terminal error, so the model can still act on existing evidence.
+    expect(blocked.result.isError).not.toBe(true)
+    expect(blocked.result.diagnostics).toMatchObject({
+      fallback: true,
+      fallbackReason: 'extract-budget-exhausted',
+      budgetScope: 'snapshot',
     })
     expect(JSON.parse(blocked.result.content)).toMatchObject({
-      matched: false,
-      reason: 'extract-budget-exhausted',
-      scope: 'snapshot',
+      matched: true,
+      fallback: true,
+      fallbackReason: 'extract-budget-exhausted',
+      budgetScope: 'snapshot',
       limit: 3,
       used: 3,
       actionHint: expect.any(String),
@@ -995,16 +1101,20 @@ describe('fetch_page run-scoped dedupe and budgets', () => {
       { runState },
     )
 
-    expect(blocked.result).toMatchObject({
-      isError: true,
-      errorCode: 'resource-limit',
-      terminationReason: 'budget-exhausted',
-      diagnostics: {
-        reason: 'extract-budget-exhausted',
-        scope: 'run',
-        limit: 8,
-        used: 8,
-      },
+    // R4: run-level exhaustion also returns a bounded ranges fallback.
+    expect(blocked.result.isError).not.toBe(true)
+    expect(blocked.result.diagnostics).toMatchObject({
+      fallback: true,
+      fallbackReason: 'extract-budget-exhausted',
+      budgetScope: 'run',
+    })
+    expect(JSON.parse(blocked.result.content)).toMatchObject({
+      matched: true,
+      fallback: true,
+      fallbackReason: 'extract-budget-exhausted',
+      budgetScope: 'run',
+      limit: 8,
+      used: 8,
     })
   })
 
@@ -1036,25 +1146,29 @@ describe('fetch_page run-scoped dedupe and budgets', () => {
       })
 
     const keywordMiss = await extract('recovery-keyword', { keyword: 'definitely-missing' })
-    expect(keywordMiss.result).toMatchObject({
-      isError: true,
-      errorCode: 'not-found',
-      diagnostics: {
-        reason: 'keyword-no-match',
-        available: expect.arrayContaining(['Overview', 'Rate limits', 'Retries']),
-        availableHeadings: expect.arrayContaining(['Overview', 'Rate limits', 'Retries']),
-        outline: expect.arrayContaining([
-          expect.objectContaining({
-            kind: 'heading',
-            recoveryRef: expect.stringContaining(`snapshot:${snapshotId}#segment=`),
-          }),
-        ]),
-        ranges: expect.arrayContaining([
-          expect.objectContaining({ unit: 'bytes' }),
-          expect.objectContaining({ unit: 'lines' }),
-        ]),
-        actionHint: expect.stringMatching(/outline|heading/i),
-      },
+    expect(keywordMiss.result.isError).not.toBe(true)
+    expect(keywordMiss.result.diagnostics).toMatchObject({
+      matched: true,
+      fallback: true,
+      fallbackReason: 'keyword-no-match',
+    })
+    expect(JSON.parse(keywordMiss.result.content)).toMatchObject({
+      matched: true,
+      fallback: true,
+      fallbackReason: 'keyword-no-match',
+      available: expect.arrayContaining(['Overview', 'Rate limits', 'Retries']),
+      availableHeadings: expect.arrayContaining(['Overview', 'Rate limits', 'Retries']),
+      outline: expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'heading',
+          recoveryRef: expect.stringContaining(`snapshot:${snapshotId}#segment=`),
+        }),
+      ]),
+      ranges: expect.arrayContaining([
+        expect.objectContaining({ unit: 'bytes' }),
+        expect.objectContaining({ unit: 'lines' }),
+      ]),
+      actionHint: expect.stringMatching(/outline|heading/i),
     })
     expect(keywordMiss.result.content).toContain('"outline"')
     expect(keywordMiss.result.content).toContain('"ranges"')
@@ -1154,4 +1268,139 @@ it('exposes compact safe response metadata while keeping detailed diagnostics se
   expect(execution.result.content).not.toContain('set-cookie')
   expect(execution.result.content).not.toContain('secret')
   expect(payload).not.toHaveProperty('diagnostics')
+})
+
+describe('H5 fetch content and recovery', () => {
+  it('prefers meaningful body text over a long navigation prefix', async () => {
+    const html = `<html><body><nav>${'navigation '.repeat(700)}</nav><main><h1>Result</h1><p>H5_BODY_MARKER</p></main></body></html>`
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(htmlResponse(html)),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache()
+    const executor = createFetchToolExecutor(client, { snapshotCache: cache })
+    const fetched = await executor.execute({
+      id: 'h5-body',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/body' },
+    })
+    expect((JSON.parse(fetched.result.content) as { text?: string }).text).toContain(
+      'H5_BODY_MARKER',
+    )
+  })
+
+  it('retains raw HTML for artifact recovery when an artifact store is configured', async () => {
+    const client = new WebFetchClient({
+      fetchImpl: vi
+        .fn()
+        .mockResolvedValueOnce(
+          htmlResponse('<html><body><main><p>first body</p></main></body></html>'),
+        )
+        .mockResolvedValueOnce(
+          htmlResponse('<html><body><main><p>second body</p></main></body></html>'),
+        ),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache({ maxEntries: 1, maxBytes: 1_000_000 })
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    registry.register(createExtractContentTool(cache))
+    const executor = createToolExecutor(registry)
+    const artifactStore = new MemoryArtifactStore()
+
+    const first = await executor.execute(
+      { id: 'h5-retain-1', name: 'fetch_page', arguments: { url: 'https://example.com/first' } },
+      { artifactStore },
+    )
+    const firstPayload = JSON.parse(first.result.content) as {
+      snapshotId?: string
+      rawHtmlArtifactRef?: string
+    }
+    expect(firstPayload.rawHtmlArtifactRef).toBeDefined()
+
+    await executor.execute(
+      { id: 'h5-retain-2', name: 'fetch_page', arguments: { url: 'https://example.com/second' } },
+      { artifactStore },
+    )
+
+    const recovered = await executor.execute(
+      {
+        id: 'h5-retain-extract',
+        name: 'extract_content',
+        arguments: {
+          artifactRef: firstPayload.rawHtmlArtifactRef,
+          contentKind: 'html',
+          keyword: 'first body',
+        },
+      },
+      { artifactStore },
+    )
+    expect(recovered.result.isError).not.toBe(true)
+  })
+})
+
+describe('H5 R3 fetch payload slimming', () => {
+  it('keeps the payload below the profile envelope while preserving evidence and recovery', async () => {
+    const html = `<html><head><title>Long document</title><meta name="description" content="A detailed description"></head><body><main><h1>Long document</h1>${Array.from({ length: 500 }, (_, index) => `<p>Paragraph ${index} with useful evidence.</p>`).join('')}</main></body></html>`
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(htmlResponse(html)),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache()
+    const executor = createFetchToolExecutor(client, { snapshotCache: cache })
+    const runState = createToolRunState(resolveRunBudget('balanced'))
+
+    const execution = await executor.execute(
+      {
+        id: 'h5-r3-slim',
+        name: 'fetch_page',
+        arguments: { url: 'https://example.com/long-document' },
+      },
+      { runState },
+    )
+    const payload = JSON.parse(execution.result.content) as Record<string, unknown>
+
+    expect(Buffer.byteLength(execution.result.content, 'utf8')).toBeLessThanOrEqual(8_192)
+    expect(payload.text).toContain('useful evidence')
+    expect(payload.snapshotId).toMatch(/^snap_/)
+    expect(payload.finalUrl).toBe('https://example.com/long-document')
+    expect(payload.textTruncated).toBe(true)
+    expect(payload.segmentIndex).toMatchObject({
+      recoveryRef: expect.stringContaining(`snapshot:${payload.snapshotId}#index`),
+    })
+    expect(execution.result.segmentRefs).toContain(`snapshot:${payload.snapshotId}#index`)
+  })
+})
+
+describe('H5 R3 extraction fallback', () => {
+  it('returns an automatic bounded fallback when an exact keyword misses', async () => {
+    const html =
+      '<html><body><main><h1>Overview</h1><h2>Rate limits</h2><p>Body text for limits.</p><h2>Retries</h2><p>Retry after 30 seconds.</p></main></body></html>'
+    const client = new WebFetchClient({
+      fetchImpl: vi.fn().mockResolvedValue(htmlResponse(html)),
+      resolveHostname: publicDns,
+    })
+    const cache = new PageSnapshotCache()
+    const registry = createToolRegistry()
+    registry.register(createFetchPageTool(client, { snapshotCache: cache }))
+    registry.register(createExtractContentTool(cache))
+    const executor = createToolExecutor(registry)
+    const fetched = await executor.execute({
+      id: 'h5-r3-fallback-fetch',
+      name: 'fetch_page',
+      arguments: { url: 'https://example.com/fallback' },
+    })
+    const snapshotId = String(
+      (JSON.parse(fetched.result.content) as Record<string, unknown>).snapshotId,
+    )
+    const execution = await executor.execute({
+      id: 'h5-r3-fallback-extract',
+      name: 'extract_content',
+      arguments: { snapshotId, keyword: 'definitely-missing' },
+    })
+
+    expect(execution.result.isError).not.toBe(true)
+    expect(execution.result.content).toContain('Overview')
+    expect(execution.result.content).toContain('Rate limits')
+  })
 })

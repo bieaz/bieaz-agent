@@ -13,6 +13,7 @@ import { formatRunnerResult } from './protocol.js'
 import { sanitizeText, sanitizeValue, truncateUtf8 } from './redaction.js'
 import { parseRunnerBudgetEnv } from './budget.js'
 import { parseRunnerSamplingEnv } from './sampling.js'
+import { createFirecrawlFallback } from '@crawler-agent/tools-webfetch/index.js'
 import { createRunnerSearchClient } from './search.js'
 import { writeRunnerTrace } from './trace.js'
 
@@ -77,6 +78,7 @@ export async function executeRunnerCommand(
       ...(sampling.seed === undefined ? {} : { seed: sampling.seed }),
     })
   const searchClient = dependencies.searchClient ?? createRunnerSearchClient(env)
+  const firecrawlKey = env.FIRECRAWL_API_KEY?.trim() || undefined
   let result: AgentRunResult
   let harness
   try {
@@ -87,7 +89,11 @@ export async function executeRunnerCommand(
       budgetProfile: runtime.budgetProfile,
       ...(runtime.maxSteps === undefined ? {} : { maxSteps: runtime.maxSteps }),
       ...(runtime.toolTimeoutMs === undefined ? {} : { toolTimeoutMs: runtime.toolTimeoutMs }),
+      ...(runtime.toolNames === undefined ? {} : { toolNames: runtime.toolNames }),
       ...(dependencies.fetchClient === undefined ? {} : { fetchClient: dependencies.fetchClient }),
+      ...(firecrawlKey === undefined
+        ? {}
+        : { renderFallback: createFirecrawlFallback({ apiKey: firecrawlKey }) }),
     })
     result = await harness.run(args.prompt)
   } catch (error) {

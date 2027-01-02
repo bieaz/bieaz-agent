@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto'
 import { estimateTextTokens } from '../context/token-estimate.js'
 import { resolveToolProfileBudget } from '../context/tool-profile-budget.js'
 import type {
+  FetchRecoveryReference,
   ExtractAttemptClaim,
   ProcessToolResultOptions,
   ResolvedRunBudget,
@@ -130,7 +131,10 @@ export function createToolRunState(
     readonly digest: string
     readonly features: ReadonlySet<string>
   }> = []
-  const seenUrls = new Map<string, string>()
+  const seenUrls = new Map<
+    string,
+    { readonly digest: string; readonly recovery?: FetchRecoveryReference }
+  >()
   const seenExtracts = new Map<string, string>()
   const extractAttemptsBySnapshot = new Map<string, number>()
   let searches = 0
@@ -241,8 +245,9 @@ export function createToolRunState(
         return {
           status: 'duplicate',
           kind: 'exact',
-          duplicateOf: existing,
+          duplicateOf: existing.digest,
           similarity: 1,
+          ...(existing.recovery === undefined ? {} : { recovery: existing.recovery }),
         }
       }
       for (const resource of [
@@ -259,7 +264,7 @@ export function createToolRunState(
       }
       fetches++
       const digest = budgetDigest('url', canonical)
-      seenUrls.set(canonical, digest)
+      seenUrls.set(canonical, { digest })
       if (seenUrls.size > MAX_SEEN_URLS) {
         const oldest = seenUrls.keys().next()
         if (!oldest.done) {
@@ -270,6 +275,12 @@ export function createToolRunState(
     },
     releaseFetchClaim(url) {
       return seenUrls.delete(canonicalizeToolUrl(url))
+    },
+    recordFetchSnapshot(url, recovery) {
+      const canonical = canonicalizeToolUrl(url)
+      const existing = seenUrls.get(canonical)
+      if (existing === undefined) return
+      seenUrls.set(canonical, { digest: existing.digest, recovery })
     },
     claimExtract(queryKey) {
       const normalized = queryKey.trim()
@@ -355,6 +366,15 @@ export function createToolRunState(
       contextTokens += safeTokens
       return { status: 'allowed' }
     },
+    replaceContextUsage(bytes, tokens) {
+      const safeBytes = normalizeNonNegativeInteger(bytes)
+      const safeTokens = normalizeNonNegativeInteger(tokens)
+      contextBytes = Math.min(limits.maxContextBytes, safeBytes)
+      contextTokens = Math.min(limits.maxContextTokens, safeTokens)
+      if (safeBytes > limits.maxContextBytes) return exhausted('maxContextBytes', contextBytes)
+      if (safeTokens > limits.maxContextTokens) return exhausted('maxContextTokens', contextTokens)
+      return { status: 'allowed' }
+    },
     remainingRedirects() {
       return Math.max(0, limits.maxRedirects - redirects)
     },
@@ -367,10 +387,24 @@ export function createToolRunState(
     remainingWallTimeMs() {
       return Math.max(0, limits.maxWallTimeMs - elapsedMs())
     },
-    recordRetrievalRound() {
-      if (retrievalRounds >= limits.maxRetrievalRounds) {
-        return exhausted('maxRetrievalRounds', retrievalRounds)
+    remainingFetches() {
+      return Math.max(0, limits.maxFetches - fetches)
+    },
+    remainingSummary() {
+      const remainingContext = {
+        bytes: Math.max(0, limits.maxContextBytes - contextBytes),
+        tokens: Math.max(0, limits.maxContextTokens - contextTokens),
       }
+      return {
+        searches: Math.max(0, limits.maxSearches - searches),
+        fetches: Math.max(0, limits.maxFetches - fetches),
+        wallTimeMs: Math.max(0, limits.maxWallTimeMs - elapsedMs()),
+        contextBytes: remainingContext.bytes,
+        contextTokens: remainingContext.tokens,
+      }
+    },
+    recordRetrievalRound() {
+      // Kept for trace/telemetry compatibility; maxRetrievalRounds is advisory only.
       retrievalRounds++
       return { status: 'allowed' }
     },
@@ -388,11 +422,20 @@ export function createToolRunState(
 export function createDuplicateToolResult(
   claim: Extract<ToolRunClaim, { readonly status: 'duplicate' }>,
 ): ToolResult {
+  const recovery = claim.recovery
   const content = JSON.stringify({
     skipped: true,
     reason: claim.kind === 'exact' ? 'duplicate' : 'near-duplicate',
     duplicateOf: claim.duplicateOf,
     similarity: claim.similarity,
+    ...(recovery?.snapshotId === undefined ? {} : { snapshotId: recovery.snapshotId }),
+    ...(recovery?.finalUrl === undefined ? {} : { finalUrl: recovery.finalUrl }),
+    ...(recovery?.snapshotId === undefined
+      ? {}
+      : {
+          actionHint:
+            'This URL was already fetched in this run. Continue with extract_content using the returned snapshotId instead of fetching again.',
+        }),
   })
   const bytes = Buffer.byteLength(content, 'utf8')
   return {

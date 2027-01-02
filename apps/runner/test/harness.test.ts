@@ -260,4 +260,30 @@ describe('Runner harness', () => {
       await harness.dispose()
     }
   })
+
+  describe('H5 Runner tool filtering', () => {
+    it('exposes only the configured retrieval tools when toolNames is provided', async () => {
+      const harness = await createRunnerHarness({
+        provider: createMockProvider({
+          toolCall: {
+            id: 'search-1',
+            name: 'websearch',
+            arguments: { query: 'example query' },
+          },
+          finalAnswer: () => 'final answer',
+        }),
+        searchClient,
+        toolNames: ['websearch', 'fetch_page', 'extract_content'],
+      })
+      try {
+        expect(harness.registry.list().map((tool) => tool.name)).toEqual([
+          'websearch',
+          'fetch_page',
+          'extract_content',
+        ])
+      } finally {
+        await harness.dispose()
+      }
+    })
+  })
 })

@@ -4,12 +4,14 @@ import type { Plugin, ServiceToken } from '@crawler-agent/runtime/index.js'
 import type { ToolRegistry } from '@crawler-agent/core/index.js'
 import type { WebFetchClient } from './client.js'
 import { PageSnapshotCache } from './page-snapshot.js'
+import type { FirecrawlFallback } from './firecrawl-fallback.js'
 import { createExtractContentTool, createFetchPageTool, createParseLinksTool } from './tools.js'
 
 export interface WebFetchPresetOptions {
   readonly client: WebFetchClient
   readonly registryToken?: ServiceToken<ToolRegistry>
   readonly snapshotCache?: PageSnapshotCache
+  readonly renderFallback?: FirecrawlFallback
 }
 
 export function webFetchPreset(options: WebFetchPresetOptions): Plugin {
@@ -22,7 +24,14 @@ export function webFetchPreset(options: WebFetchPresetOptions): Plugin {
       if (!context.has(registryToken)) {
         context.set(registryToken, registry)
       }
-      registry.register(createFetchPageTool(options.client, { snapshotCache }))
+      registry.register(
+        createFetchPageTool(options.client, {
+          snapshotCache,
+          ...(options.renderFallback === undefined
+            ? {}
+            : { renderFallback: options.renderFallback }),
+        }),
+      )
       registry.register(createParseLinksTool(snapshotCache))
       registry.register(createExtractContentTool(snapshotCache))
     },

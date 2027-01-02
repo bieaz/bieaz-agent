@@ -5,7 +5,9 @@ import type {
   RecallObservation,
   RunBudgetLimits,
   RunBudgetProfileName,
+  RunBudgetResource,
   RunCompletionReason,
+  RunFinalizationTrigger,
   RunEventRecord,
   Session,
   TimingBreakdown,
@@ -119,6 +121,9 @@ export interface RunTrace {
   readonly sessionId: string
   readonly status: AgentRunResult['status']
   readonly completionReason?: RunCompletionReason
+  readonly partial?: boolean
+  readonly budgetResource?: RunBudgetResource
+  readonly finalizationTrigger?: RunFinalizationTrigger
   readonly budget?: RunTraceBudget
   readonly startedAt: string
   readonly completedAt: string
